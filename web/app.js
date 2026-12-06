@@ -7,15 +7,16 @@
 
 // web-2: Position lock forces line changes off, rooms carry positions and
 // player picks (an older page would run another simulation).
-import { MODES, PRESET, normCaps, seatRoles, picksAllowed, smoothOn, launchEnv } from './launch_env.js';
-import { parseRoster, myPicks, storePick, validPick as validPickIn, pickName as pickNameIn, initPicker } from './picker.js';
-import { initKeysEditor, keysSummaryHtml, writeKeysIni } from './keys.js';
+import { MODES, PRESET, normCaps, seatRoles, picksAllowed, smoothOn, launchEnv, seatName } from './launch_env.js';
+import { myPicks, storePick, validPick as validPickIn, pickName as pickNameIn, initPicker } from './picker.js';
+import { initControls } from './keys.js';
+import { initRom } from './rom.js';
+import { initMotion, launchGame } from './game.js';
+import { initHeader } from './site.js';
 
 // web-3: server-hosted rooms (launch.server_host shifts every seat's wire slot by one).
 // web-4: Smooth play (rooms carry nhl94.timing; every seat sets NHL94_CPU_HEADROOM).
 const GAME = { game_name: 'nhl94-web', game_version: 'web-4' };
-const ROM_CRC32 = 0x9438f5dd;
-const ROM_SIZE = 0x100000;
 const LOBBY_URL = (() => {
   const q = new URLSearchParams(location.search).get('lobby');
   if (q) return q;
@@ -23,7 +24,6 @@ const LOBBY_URL = (() => {
 })();
 const RELAY_BASE = LOBBY_URL.replace(/\/ws$/, '') + '/relay?t=';
 
-const ROLE_NAME = { C: 'Center', LW: 'Left wing', RW: 'Right wing', LD: 'Left D', RD: 'Right D', G: 'Goalie' };
 
 // MODES, PRESET and the caps helpers live in launch_env.js (shared with the
 // server-hosted room's launcher).
@@ -51,68 +51,6 @@ const state = {
   picks: new Map(),         // host: player_id -> { S, G } tokens from SIG_PICKS
   picksSent: '', picksSentAt: 0,
 };
-
-// ── ROM: checked by size and CRC32, kept in IndexedDB, never uploaded ────────
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-function crc32(bytes) {
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-// The same store the offline page (offline.html) uses, so one pick serves both.
-function idb() {
-  return new Promise((res, rej) => {
-    const r = indexedDB.open('nhl94-web', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('rom');
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
-}
-async function kv(op, val) {
-  const db = await idb();
-  return new Promise((res, rej) => {
-    const tx = db.transaction('rom', op === 'get' ? 'readonly' : 'readwrite');
-    const st = tx.objectStore('rom');
-    const r = op === 'get' ? st.get('NHL94.bin') : op === 'put' ? st.put(val, 'NHL94.bin') : st.delete('NHL94.bin');
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
-}
-async function adoptRom(bytes, save) {
-  if (bytes.length !== ROM_SIZE || crc32(bytes) !== ROM_CRC32) {
-    $('rom-status').textContent = 'That file is not the NHL Hockey ’94 (USA) cartridge image (size or CRC32 differs).';
-    return false;
-  }
-  state.rom = bytes;
-  state.roster = parseRoster(bytes);
-  if (!state.roster) console.warn('nhl94: this ROM’s rosters do not match the game’s table: no player picks');
-  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-  state.romFp = [...h].map((b) => b.toString(16).padStart(2, '0')).join('');
-  if (save) await kv('put', bytes);
-  $('rom-status').textContent = 'ROM ready (NHL Hockey ’94, CRC32 9438F5DD).';
-  $('rom-forget').hidden = false;
-  return true;
-}
-$('rom-file').addEventListener('change', async (e) => {
-  const f = e.target.files[0];
-  if (f) await adoptRom(new Uint8Array(await f.arrayBuffer()), true);
-  e.target.value = '';
-});
-$('rom-forget').addEventListener('click', async () => {
-  await kv('del');
-  state.rom = null;
-  state.romFp = '';
-  $('rom-status').textContent = 'No ROM selected.';
-  $('rom-forget').hidden = true;
-});
 
 // ── lobby connection ─────────────────────────────────────────────────────────
 function send(o) {
@@ -315,10 +253,6 @@ function roomCaps(src) {
 }
 // Every seat one distinct position of the format: the caps' roles, repaired.
 const isGoalieRole = (r) => /:G$/.test(r || '');
-function roleLabel(r) {
-  const [team, role] = r.split(':');
-  return `${team === 'home' ? 'Home' : 'Away'} ${ROLE_NAME[role]}`;
-}
 function seatCount() {
   const l = state.lobby;
   return Math.max(l.max_slots || 0, (l.slots || []).length);
@@ -361,7 +295,7 @@ function renderRoom() {
     const human = !!(s && s.player_id);
     const me = human && s.player_id === state.playerId;
     const tr = document.createElement('tr');
-    const pos = td(lock ? roleLabel(roles[i]) : `Pad ${i + 1}`);
+    const pos = td(lock ? seatName(roles[i]) : `Pad ${i + 1}`);
     const plays = td('');
     plays.className = 'lockcol';
     if (lock && me) {
@@ -370,7 +304,7 @@ function renderRoom() {
       for (const r of PRESET[c.format]) {
         const j = roles.indexOf(r);
         const taken = j >= 0 && j !== i && slots[j] && slots[j].player_id;
-        const o = new Option(roleLabel(r) + (taken ? ` (${slots[j].display_name})` : ''), r, false, r === roles[i]);
+        const o = new Option(seatName(r) + (taken ? ` (${slots[j].display_name})` : ''), r, false, r === roles[i]);
         o.disabled = !!taken;
         sel.append(o);
       }
@@ -554,53 +488,24 @@ function onTicket(t) {
   startGame(env);
 }
 
-// The game is W1's play build (nhl94play.js + .wasm, docs/WEB_BUILD.md): its
-// pre-js reads globalThis.nhl94Boot, writes the ROM into MEMFS, applies env and
-// calls main once the persisted settings are loaded. The relay ticket travels
-// in env only (never in a URL).
+// The game (game.js) with this match's settings; the relay ticket travels in
+// env only (never in a URL).
 function startGame(env) {
   $('lobby-view').hidden = true;
   $('room-view').hidden = true;
   $('game-view').hidden = false;
-  document.body.classList.add('playing');
   $('game-status').textContent = 'Loading the game…';
-  const canvas = $('canvas');
-  const resumeAudio = () => {
-    const ctx = window.Module && Module.SDL2 && Module.SDL2.audioContext;
-    if (ctx && ctx.state === 'suspended') ctx.resume();
-  };
-  for (const ev of ['pointerdown', 'keydown', 'touchend', 'gamepadconnected']) addEventListener(ev, resumeAudio, true);
-  const q = new URLSearchParams(location.search);
-  // Performance HUD (F3 in the game): remembered in this browser.
-  if (localStorage.getItem('nhl94.hud') === '1') env.GENESIS_HUD = '1';
-  // Motion on fast screens (set on the practice page; SMOOTH_PLAY_PLAN.md lever F).
-  const motion = localStorage.getItem('nhl94.motion');
-  if (motion === 'interp' || motion === 'predict') env.GENESIS_VIEW_INTERP = motion;
-  for (const [k, v] of q) if (/^(GENESIS|NHL94|SDL)_/.test(k) && !(k in env)) env[k] = v;   // dev knobs
-  $('keys-line').innerHTML = keysSummaryHtml();
-  window.nhl94Boot = {
-    rom: state.rom, env, args: ['/rom/NHL94.bin'],
-    prepare: (FS) => writeKeysIni(FS),   // your keyboard keys (keys.js) into the game's settings.ini
-    onReady: () => { $('game-status').textContent = ''; resumeAudio(); },
-  };
-  window.Module = {
-    canvas,
-    print: (t) => console.log(t),
-    printErr: (t) => console.warn(t),
-    setStatus: (t) => { if (t) $('game-status').textContent = t; },
-    onExit: () => backToLobby(),
-    onHudToggle: (on) => localStorage.setItem('nhl94.hud', on ? '1' : '0'),
+  launchGame({
+    page: 'online', env, rom: state.rom,
     // 'auto': keep ticking while the tab is hidden (runner/web_host.js); a
     // stopped peer would stall the whole match.
-    webHostPacer: q.get('pacer') || 'auto',
-    webHostLock: q.get('lock') !== '0',   // dev: ?lock=0, no display lock (lever C)
-  };
-  canvas.focus();
-  const s = document.createElement('script');
-  s.src = 'nhl94play.js';
-  s.async = true;
-  s.onerror = () => { $('game-status').textContent = 'The game build is missing on this server.'; };
-  document.body.appendChild(s);
+    pacer: 'auto',
+    onStatus: (t) => { $('game-status').textContent = t; },
+    onReady: () => { $('game-status').textContent = ''; },
+    onExit: () => backToLobby(),
+    measure: { mode: env.NHL94_SEATS ? 'lock' : 'classic', format: env.NHL94_FORMAT || '',
+               seats: state.launch.max_slots, server_host: !!state.launch.server_host },
+  });
 }
 function backToLobby() {
   // A fresh page is the cleanest reset of the game module; the ROM stays in IndexedDB.
@@ -613,8 +518,11 @@ $('name').addEventListener('change', () => {
   localStorage.setItem('nhl94.name', myName());
   send({ op: 'hello', display_name: myName(), ...GAME });
 });
-kv('get').then((b) => b && adoptRom(new Uint8Array(b), false)).catch(() => {});
 connect();
 
+initHeader('lobby');
+initMotion($('motion'));   // this browser's setting, shared with the practice page (game.js)
+initRom($('rom'), (r) => { state.rom = r.bytes; state.roster = r.roster; state.romFp = r.fp; });
+
 // Keyboard keys (keys.js): edited in the lobby, written into the game's settings.ini at launch.
-initKeysEditor($('keys-editor'));
+initControls($('controls'));

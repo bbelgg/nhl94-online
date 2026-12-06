@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NHL '94 Online – smooth play test</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  /* Page-specific bits on top of the lobby's style.css. */
+  main p, main ol, main ul { margin: 0; }
+  main ol, main ul { padding-left: 20px; display: grid; gap: 4px; }
+  .lead { font-size: 15px; }
+  h3 { font-size: 14px; margin: 4px 0 0; }
+  ul.checks { list-style: none; padding: 0; gap: 6px; }
+  ul.checks label.check { align-items: flex-start; gap: 8px; }
+  ul.checks input { margin-top: 3px; flex: none; }
+  ul.checks label.check:has(input:checked) > span { color: var(--muted); }
+  code { font-size: 13px; }
+  .test-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .tag { font-size: 12px; color: var(--muted); }
+  .tag.yes { color: var(--ok); }
+  textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; width: 100%; min-height: 64px; resize: vertical; }
+  .send-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .send-row .hint.ok { color: var(--ok); }
+  .send-row .hint.err { color: #e5534b; }
+  .about { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+  .about input { width: 100%; }
+  table.net { width: auto; }
+  table.net th, table.net td { padding: 4px 10px 4px 0; }
+  table.net input { width: 4.5em; padding: 3px 6px; }
+  #measure-wrap { overflow-x: auto; }
+  table.measure { font-size: 13px; white-space: nowrap; }
+  table.measure td, table.measure th { padding: 4px 10px 4px 0; }
+  table.measure tr.game td { border-top: 2px solid var(--line); font-weight: 600; padding-top: 8px; }
+  table.measure tr.hid td { color: var(--muted); }
+  table.measure td.bad { color: var(--warn); }
+</style>
+</head>
+<body>
+<header></header>
+
+<main>
+  <section class="card">
+    <h2>Smooth play test</h2>
+    <p class="lead">Help check how the game looks and feels on real screens and real connections.
+      The solo tests take about 30 minutes; the online test is one period with as many players as possible.</p>
+    <p class="hint">While you play, the game keeps its own numbers in this browser (frame timing and sound).
+      When you send a test below, they go with it, so you don’t need the browser console.</p>
+  </section>
+
+  <section class="card">
+    <h2>About you</h2>
+    <div class="about">
+      <label>Name or nickname (optional)<input id="tester" maxlength="40" autocomplete="nickname" placeholder="So we can ask you about it"></label>
+      <label>Browser<input id="browser" maxlength="60"></label>
+      <label>Screen refresh rate<input id="screen-hz" maxlength="20"></label>
+    </div>
+    <p class="hint" id="screen-note">Measuring this screen…</p>
+  </section>
+
+  <section class="card">
+    <h2>Before each test</h2>
+    <ol>
+      <li>Reload the game page once with the cache skipped (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd>,
+        on a Mac <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd>), so the newest game files load.</li>
+      <li>Keep the game tab in front and its window visible. A hidden or covered tab is slowed down by the browser,
+        and its numbers mean nothing (the list below marks them).</li>
+      <li>In the game, press <kbd>F3</kbd> for the performance display (top right).</li>
+      <li>Play each part for the time it says, then come back here, tick what you checked, write what you saw and send.</li>
+    </ol>
+  </section>
+
+  <section class="card test" data-test="1">
+    <div class="test-head"><h2>Test 1: practice, 60 Hz screen</h2><span class="tag" data-for="60">Everyone</span></div>
+    <p><a href="offline.html">Practice vs CPU</a> with Clock <b>60 Hz</b> (the default), Motion <b>Standard</b>, Timing <b>Smooth play</b>.</p>
+    <ul class="checks">
+      <li><label class="check"><input type="checkbox" data-check="2min"><span>Played 2 minutes of normal hockey, watching for stutters: a skater or the ice jumping or freezing for a moment.</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="hud"><span>F3 display showed <code>FPS 60 NEW 60 REP 0 MISS 0</code> most of the time, and <code>TICK 60.00 HZ</code>.</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="sound"><span>Listened for sound crackles or gaps (the sound buffer is smaller than before).</span></label></li>
+    </ul>
+    <h3>Then the comparison</h3>
+    <ul class="checks">
+      <li><label class="check"><input type="checkbox" data-check="console"><span>Clock <b>Console, 59.92 Hz</b>, 2 minutes. There should be about 9 repeated frames (one every ~13 s). Could you see them?</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="nolock"><span>Clock 60 Hz again, with the page opened as <a href="offline.html?lock=0">offline.html?lock=0</a> (the old pacing), 2 minutes. On some screens this stutters for a moment every few seconds, on others not at all. Which looked smoother, with or without the lock?</span></label></li>
+    </ul>
+    <label>What you saw<textarea data-notes placeholder="Stutters, sound, which clock or pacing looked smoother…"></textarea></label>
+    <div class="send-row"><button type="button" data-send>Send test 1</button><span class="hint" data-status></span></div>
+  </section>
+
+  <section class="card test" data-test="2">
+    <div class="test-head"><h2>Test 2: practice, 120 Hz screen</h2><span class="tag" data-for="120">For 120 Hz screens (a MacBook Pro with ProMotion counts)</span></div>
+    <ul class="checks">
+      <li><label class="check"><input type="checkbox" data-check="standard"><span>Motion <b>Standard</b>, 2 minutes. Every game frame should show for exactly two refreshes: even motion, no judder.</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="interp"><span>Motion <b>Smooth, 1 frame later</b>, 2 minutes. Smoother? Does control feel later?</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="predict"><span>Motion <b>Smooth, no delay</b>, 2 minutes. Same questions. Did any skater jump back after moving ahead (a wrong guess)?</span></label></li>
+    </ul>
+    <label>What you saw<textarea data-notes placeholder="Which Motion setting looked and felt best, and why…"></textarea></label>
+    <div class="send-row"><button type="button" data-send>Send test 2</button><span class="hint" data-status></span></div>
+  </section>
+
+  <section class="card test" data-test="3">
+    <div class="test-head"><h2>Test 3: practice, 144 or 165 Hz screen</h2><span class="tag" data-for="144">For 144 Hz and faster screens</span></div>
+    <ul class="checks">
+      <li><label class="check"><input type="checkbox" data-check="standard"><span>Motion <b>Standard</b>, 2 minutes. On these screens it shows frames unevenly (2 or 3 refreshes each).</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="interp"><span>Motion <b>Smooth, 1 frame later</b>, 2 minutes.</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="predict"><span>Motion <b>Smooth, no delay</b>, 2 minutes.</span></label></li>
+    </ul>
+    <label>What you saw<textarea data-notes placeholder="Which of the three was best…"></textarea></label>
+    <div class="send-row"><button type="button" data-send>Send test 3</button><span class="hint" data-status></span></div>
+  </section>
+
+  <section class="card test" data-test="4">
+    <div class="test-head"><h2>Test 4: Smooth play timing</h2><span class="tag" data-for="60">On a 60 Hz screen</span></div>
+    <ul class="checks">
+      <li><label class="check"><input type="checkbox" data-check="smooth"><span>Timing <b>Smooth play</b>, 3 minutes, busy play in front of the net. It should never drop a frame.</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="original"><span>Timing <b>Original timing</b>, 3 minutes, the same kind of play. It drops a frame now and then, as on the console.</span></label></li>
+    </ul>
+    <label>What you saw<textarea data-notes placeholder="Apart from the dropped frames, did the game feel the same: speed, skating, passing, shooting?"></textarea></label>
+    <div class="send-row"><button type="button" data-send>Send test 4</button><span class="hint" data-status></span></div>
+  </section>
+
+  <section class="card test" data-test="5">
+    <div class="test-head"><h2>Test 5: online room</h2><span class="tag">Everyone, together</span></div>
+    <p>The room creator picks <b>this server</b> to run the match, 6 vs 6 or 4 vs 4 (Position lock).
+      Everyone has <kbd>F3</kbd> on. Play one period.</p>
+    <p class="hint">Note these numbers from the F3 display near the start and near the end of the period:</p>
+    <table class="net" id="net">
+      <thead><tr><th></th><th title="Round trip to the server, ms">PING</th><th title="Jitter, ms">JIT</th><th title="Input delay, frames">D</th>
+        <th>LATE INPUTS</th><th>HOLD</th><th>BURST</th><th>FIX</th><th title="Rollback depth, MAX">RB MAX</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <ul class="hint">
+      <li><code>D</code> (input delay) is 0 very close to the server, otherwise 1–3. <code>SLACK</code> should not go red.</li>
+      <li><code>LATE INPUTS</code> should stay 0: each one is a lost button press. <code>FIX</code> (a desync repair) should stay 0.</li>
+      <li><code>HOLD</code> and <code>BURST</code>: small numbers after a hiccup are normal; steadily rising means this connection or computer can’t keep up.</li>
+      <li><code>RB MAX</code> above 8 turns yellow: say if it stays yellow.</li>
+    </ul>
+    <ul class="checks">
+      <li><label class="check"><input type="checkbox" data-check="jumps"><span>Watched whether other skaters ever jump or snap to a new place.</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="response"><span>Compared how quickly your own skater responds with practice.</span></label></li>
+      <li><label class="check"><input type="checkbox" data-check="stutter"><span>Watched for stutters, freezes, sound gaps or the game slowing down.</span></label></li>
+    </ul>
+    <label>What you saw<textarea data-notes placeholder="Jumps, delay, stutters, sound… with the time it happened if you can"></textarea></label>
+    <div class="send-row"><button type="button" data-send>Send test 5</button><span class="hint" data-status></span></div>
+  </section>
+
+  <section class="card test" data-test="0">
+    <h2>Anything else</h2>
+    <p class="hint">A bug, an odd moment, an idea: anything about the game or this site.</p>
+    <label>What happened<textarea data-notes placeholder="What you did, what you expected and what happened instead"></textarea></label>
+    <div class="send-row"><button type="button" data-send>Send</button><span class="hint" data-status></span></div>
+  </section>
+
+  <section class="card">
+    <div class="row"><h2>Numbers from your games</h2><button type="button" class="link" id="measure-clear" hidden>Clear the list</button></div>
+    <p class="hint" id="measure-note"></p>
+    <div id="measure-wrap"></div>
+  </section>
+
+  <p class="hint">What a report contains: what you type and tick above, the numbers listed here,
+    and your browser’s name and version. Your IP address is not stored.</p>
+</main>
+
+<script type="module">
+import { loadMeasurements, clearMeasurements } from './measure.js';
+import { initHeader } from './site.js';
+initHeader('test');
+const $ = (id) => document.getElementById(id);
+const STATE_KEY = 'nhl94.testpage', SENT_KEY = 'nhl94.measure.sent';
+const state = JSON.parse(localStorage.getItem(STATE_KEY) || '{}');
+const save = () => localStorage.setItem(STATE_KEY, JSON.stringify(state));
+
+// ---- About you ----
+function browserName() {
+  const ua = navigator.userAgent; let m;
+  if ((m = /Firefox\/(\d+)/.exec(ua))) return `Firefox ${m[1]}`;
+  if ((m = /Edg\/(\d+)/.exec(ua))) return `Edge ${m[1]}`;
+  if ((m = /OPR\/(\d+)/.exec(ua))) return `Opera ${m[1]}`;
+  if ((m = /Chrome\/(\d+)/.exec(ua))) return `Chrome ${m[1]}`;
+  if ((m = /Version\/([\d.]+).*Safari/.exec(ua))) return `Safari ${m[1]}`;
+  return ua.slice(0, 60);
+}
+$('tester').value = state.tester ?? localStorage.getItem('nhl94.name') ?? '';
+$('browser').value = state.browser || browserName();
+for (const id of ['tester', 'browser', 'screen-hz']) $(id).addEventListener('change', (e) => { state[id === 'screen-hz' ? 'screenHz' : id] = e.target.value.trim(); save(); });
+
+// Screen refresh: the median frame interval over ~2 s (this tab must be in front).
+let measuredHz = 0;
+function measureScreen() {
+  const ts = [];
+  const step = (t) => { ts.push(t); if (ts.length < 150) requestAnimationFrame(step); else done(); };
+  const done = () => {
+    const d = ts.slice(1).map((t, i) => t - ts[i]).sort((a, b) => a - b);
+    const med = d[d.length >> 1];
+    measuredHz = med ? Math.round(1000 / med) : 0;
+    const snap = [60, 75, 90, 100, 120, 144, 165, 240].find((h) => Math.abs(h - measuredHz) <= 3);
+    if (snap) measuredHz = snap;
+    if (!state.screenHz) $('screen-hz').value = measuredHz ? `${measuredHz} Hz` : '';
+    const tier = measuredHz >= 140 ? '144' : measuredHz >= 100 ? '120' : '60';
+    for (const t of document.querySelectorAll('.tag[data-for]')) t.classList.toggle('yes', t.dataset.for === tier);
+    $('screen-note').textContent = !measuredHz ? 'Could not measure this screen: type its refresh rate.'
+      : `This screen runs at about ${measuredHz} Hz` + (tier === '60' ? ': tests 1, 4 and 5 are for you.'
+        : tier === '120' ? ': tests 1 (if you also have a 60 Hz screen), 2 and 5 are for you.'
+        : ': tests 3 and 5 are for you (and 1 and 4 on a 60 Hz screen, if you have one).')
+      + ' If this window is on another screen than the one you play on, type that screen’s rate.';
+  };
+  if (document.hidden) { $('screen-note').textContent = 'Type your screen’s refresh rate (this tab was in the background).'; return; }
+  requestAnimationFrame(step);
+  setTimeout(() => { if (!measuredHz && ts.length < 150) $('screen-note').textContent = 'Could not measure this screen: type its refresh rate.'; }, 5000);
+}
+if (state.screenHz) $('screen-hz').value = state.screenHz;
+measureScreen();
+
+// ---- Tests: ticks, notes, the online numbers; all kept in this browser until sent ----
+const NET = ['ping', 'jit', 'd', 'late', 'hold', 'burst', 'fix', 'rb'];
+for (const when of ['start', 'end']) {
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<th>${when === 'start' ? 'Start' : 'End'}</th>` + NET.map((k) => `<td><input inputmode="numeric" maxlength="6" data-net="${when}.${k}"></td>`).join('');
+  $('net').tBodies[0].appendChild(tr);
+}
+const tests = [...document.querySelectorAll('section.test')];
+for (const sec of tests) {
+  const n = sec.dataset.test, st = (state['t' + n] ||= {});
+  for (const c of sec.querySelectorAll('[data-check]')) {
+    c.checked = !!(st.checks && st.checks[c.dataset.check]);
+    c.addEventListener('change', () => { (st.checks ||= {})[c.dataset.check] = c.checked; save(); });
+  }
+  const notes = sec.querySelector('[data-notes]');
+  notes.value = st.notes || '';
+  notes.addEventListener('input', () => { st.notes = notes.value; save(); });
+  for (const i of sec.querySelectorAll('[data-net]')) {
+    i.value = (st.net && st.net[i.dataset.net]) || '';
+    i.addEventListener('input', () => { (st.net ||= {})[i.dataset.net] = i.value.trim(); save(); });
+  }
+  sec.querySelector('[data-send]').addEventListener('click', () => send(sec));
+}
+
+// ---- Measurements: the rows the game pages recorded (measure.js) ----
+const sentUntil = () => localStorage.getItem(SENT_KEY) || '';
+const unsent = () => loadMeasurements().filter((r) => r.t > sentUntil());
+const fmtSettings = (r) => [r.page, r.mode, r.format, r.page === 'practice' ? `clock ${r.clock === '60' ? '60 Hz' : 'console'}` : '',
+  `motion ${r.motion}`, `timing ${r.timing}`, r.lock ? '' : 'lock=0'].filter(Boolean).join(', ');
+function showMeasurements() {
+  const rows = unsent();
+  $('measure-clear').hidden = !loadMeasurements().length;
+  $('measure-note').textContent = rows.length
+    ? 'Recorded every 30 seconds while you played, in this browser only. These go with the next test you send. Greyed rows were measured while the game tab was hidden or covered.'
+    : 'Nothing new yet. Play a game in this browser (practice or online) and the numbers appear here.';
+  const wrap = $('measure-wrap'); wrap.textContent = '';
+  if (!rows.length) return;
+  const t = document.createElement('table'); t.className = 'measure';
+  t.innerHTML = '<thead><tr><th>Time</th><th>Screen</th><th title="Ticks per screen refresh when locked (0 = not locked)">Lock</th><th title="Repeated or skipped frames">Slips</th>'
+    + '<th title="Frame time, 99th percentile">Slow frames</th><th title="Sound buffer underruns">Sound gaps</th><th title="Sound buffer fill / target">Sound buffer</th></tr></thead>';
+  const tb = document.createElement('tbody'); let game = '';
+  for (const r of rows.slice().reverse()) {
+    if (r.game !== game) {
+      game = r.game;
+      const g = document.createElement('tr'); g.className = 'game';
+      g.innerHTML = `<td colspan="7"></td>`; g.firstChild.textContent = `${new Date(r.t).toLocaleString()} · ${fmtSettings(r)}`;
+      tb.appendChild(g);
+    }
+    const tr = document.createElement('tr'); if (r.hidden) tr.className = 'hid';
+    const cells = [new Date(r.t).toLocaleTimeString(), r.screen_hz ? `${Math.round(r.screen_hz)} Hz` : '–', r.lock_k, r.slips,
+      `${r.p99} ms`, r.audio_underruns ?? '–', r.audio_fill_ms != null ? `${r.audio_fill_ms} / ${r.audio_target_ms} ms` : '–'];
+    cells.forEach((v, i) => { const td = document.createElement('td'); td.textContent = v;
+      if ((i === 3 && r.slips > 2) || (i === 4 && r.p99 >= 14) || (i === 5 && r.audio_underruns > 0)) td.className = 'bad';
+      tr.appendChild(td); });
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb); wrap.appendChild(t);
+}
+$('measure-clear').addEventListener('click', () => { clearMeasurements(); localStorage.removeItem(SENT_KEY); showMeasurements(); });
+addEventListener('storage', (e) => { if (e.key === 'nhl94.measure') showMeasurements(); });
+addEventListener('focus', showMeasurements);
+showMeasurements();
+
+// ---- Send ----
+async function send(sec) {
+  const n = +sec.dataset.test, st = state['t' + n] || {};
+  const status = sec.querySelector('[data-status]'), btn = sec.querySelector('[data-send]');
+  const notes = (st.notes || '').trim(), checks = st.checks || {};
+  const net = Object.fromEntries(Object.entries(st.net || {}).filter(([, v]) => v !== ''));
+  if (!notes && !Object.values(checks).some(Boolean) && !Object.keys(net).length) {
+    status.textContent = n ? 'Tick what you checked or write what you saw first.' : 'Write something first.';
+    status.className = 'hint err'; return;
+  }
+  const measurements = n ? unsent() : [];
+  const body = { v: 1, test: n, tester: $('tester').value.trim(), browser: $('browser').value.trim(),
+    screen: $('screen-hz').value.trim(), measured_hz: measuredHz, checks, notes, net, measurements,
+    page: location.pathname.replace(/^.*\//, '') + location.search };
+  btn.disabled = true; status.textContent = 'Sending…'; status.className = 'hint';
+  try {
+    const r = await fetch('api/report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(r.status === 429 ? 'too many reports in a short time, try again in a minute' : `the server answered ${r.status}`);
+    if (measurements.length) localStorage.setItem(SENT_KEY, measurements[measurements.length - 1].t);
+    delete state['t' + n]; save();
+    for (const c of sec.querySelectorAll('[data-check]')) c.checked = false;
+    for (const i of sec.querySelectorAll('textarea, [data-net]')) i.value = '';
+    status.textContent = `Sent, thank you${measurements.length ? ` (with ${measurements.length} measurements)` : ''}.`;
+    status.className = 'hint ok';
+    showMeasurements();
+  } catch (e) {
+    status.textContent = `Not sent: ${e.message}. Your answers are kept here; try again later.`;
+    status.className = 'hint err';
+  } finally { btn.disabled = false; }
+}
+</script>
+</body>
+</html>

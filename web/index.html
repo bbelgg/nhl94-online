@@ -7,23 +7,17 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <h1>NHL '94 Online</h1>
-  <div class="row"><a href="offline.html" class="hint">Practice offline vs CPU</a><div id="conn" class="pill">offline</div></div>
-</header>
+<header><div id="conn" class="pill">offline</div></header>
 
 <main id="lobby-view">
   <section class="card" id="me-card">
-    <label>Your name <input id="name" maxlength="24" autocomplete="nickname"></label>
-    <div id="rom-row">
-      <span id="rom-status">No ROM selected.</span>
-      <label class="button" for="rom-file">Choose ROM…</label>
-      <input type="file" id="rom-file" accept=".bin,.md,.gen,.smd" hidden>
-      <button id="rom-forget" class="link" hidden>forget</button>
+    <div class="me-row">
+      <label>Your name <input id="name" maxlength="24" autocomplete="nickname"></label>
+      <label id="motion"></label>
     </div>
-    <p class="hint">The game runs from your own copy of the NHL Hockey '94 (Genesis, USA) cartridge image.
-      It stays in this browser and is never uploaded.
-      <a href="https://www.nhl94.com/multimedia/apps/nhl94_original_bin.zip" target="_blank" rel="noopener">Get original nhl94 bin</a></p>
+    <p class="hint">Motion is this browser’s own setting, the same as on the practice page.
+      Online games always run the 60 Hz clock, and the room’s creator picks its Timing.</p>
+    <div id="rom"></div>
   </section>
 
   <section class="card" id="rooms-card">
@@ -48,13 +42,7 @@
     </details>
   </section>
 
-  <details class="card" id="keys-card"><summary>Keyboard and gamepad</summary>
-    <p class="hint">Click a button, then press the key you want for it. Your keys stay in this browser
-      and work from the next game you start.</p>
-    <div id="keys-editor"></div>
-    <p class="hint">Gamepad: d-pad or left stick moves; A = pad B / Circle, B = pad A / Cross,
-      C = pad X / Square, Start = Start. Press any pad button once so the browser lets the game see it.</p>
-  </details>
+  <details class="card" id="controls"></details>
 
   <dialog id="create-dlg">
     <form method="dialog" id="create-form">
@@ -131,13 +119,6 @@
 <main id="game-view" hidden>
   <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
   <div id="game-status" class="hint"></div>
-  <details><summary>Controls</summary>
-    <p><span id="keys-line">Arrows: move. A = <kbd>Z</kbd> (pass / check), B = <kbd>X</kbd> (shoot / hook), C = <kbd>C</kbd>, Start = <kbd>Enter</kbd>.</span>
-      A gamepad works too. Change the keys in the lobby (Keyboard and gamepad).</p>
-    <p>View: <kbd>F</kbd> zoom (1x, 1.25x, 1.5x, 2x), <kbd>G</kbd> camera follows you or the puck.
-      On a gamepad: right-stick click and left-stick click. Only your own screen changes.</p>
-    <p>HUD: <kbd>F3</kbd> shows / hides it (frames per second, frame time, ping, rollbacks, late inputs).
-      The game remembers your choice.</p></details>
 </main>
 
 <footer class="hint">Rollback netcode with a host-authoritative clock; every match is relayed through this server.

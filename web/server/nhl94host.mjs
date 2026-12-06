@@ -24,28 +24,14 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import zlib from 'node:zlib';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const ROM_CRC32 = 0x9438f5dd;
-const ROM_SIZE = 0x100000;
 // A room's match never runs longer than this: the lobby kills the process when
 // the room goes, but a stuck match must not hold a core forever either.
 const MAX_HOURS = Number(process.env.NHL94_HOST_MAX_HOURS) || 4;
 
 const log = (...a) => console.log(new Date().toISOString(), 'nhl94host:', ...a);
 const die = (msg) => { log('error:', msg); process.exit(2); };
-
-function crc32(buf) {
-  if (typeof zlib.crc32 === 'function') return zlib.crc32(buf) >>> 0;
-  let c, crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = (crc ^ buf[i]) & 0xff;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    crc = (crc >>> 8) ^ c;
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
 
 async function readStdin() {
   const parts = [];
@@ -64,15 +50,15 @@ const { launch, relay_url: relayUrl, rom, lobby_id: lobbyId, session_id: session
 if (!launch || !relayUrl || !rom) die('the launch request needs launch, relay_url and rom');
 if (!launch.server_host) die('the room is not server-hosted');
 
+const { launchEnv, romProblem } = await loadLaunchEnv();
 const image = readFileSync(rom);
-if (image.length !== ROM_SIZE || crc32(image) !== ROM_CRC32)
-  die(`${rom} is not the NHL Hockey '94 cartridge image (size ${image.length}, CRC ${crc32(image).toString(16)})`);
+const bad = romProblem(image);
+if (bad) die(`${rom} is not the NHL Hockey '94 cartridge image: ${bad}`);
 
 const gameDir = process.env.NHL94_HOST_GAME_DIR || HERE;
 const game = join(gameDir, 'nhl94srv.js');
 if (!existsSync(game)) die(`${game} is missing (build: gen_ninja.py <NHL94Recomp> server)`);
 
-const { launchEnv } = await loadLaunchEnv();
 const env = launchEnv(launch, { slot: 0, relayUrl, sessionId: sessionId ?? launch.session_id });
 // Headless: no window, no audio device, no gamepads; paced to the wall clock
 // (web_host.js 'node' pacer), not run as fast as it can.

@@ -8,20 +8,16 @@
 <style>
   /* Page-specific bits on top of the lobby's style.css. */
   .settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
-  .ok { color: var(--ok); } .err { color: #e5534b; }
+  .settings select, .settings button { width: 100%; min-width: 0; text-overflow: ellipsis; }
   #play { font-size: 16px; padding: 9px 28px; }
   #status:empty { display: none; }
-  kbd { font: 12px/1 ui-monospace, monospace; padding: 2px 5px; border: 1px solid var(--line); border-radius: 4px; }
   /* Until Play, no canvas; then only the canvas (style.css: body.playing #canvas fills the window). */
   body:not(.playing) #canvas { display: none; }
   body.playing main { display: none; }
 </style>
 </head>
 <body>
-<header>
-  <h1>NHL '94 Online</h1>
-  <a href="./" class="hint">Back to the online lobby</a>
-</header>
+<header></header>
 
 <main>
   <section class="card">
@@ -29,17 +25,7 @@
     <p class="hint">Play a game against the computer on this device, without a room.</p>
   </section>
 
-  <section class="card">
-    <div id="rom-row">
-      <span id="romstate">No ROM stored yet.</span>
-      <label class="button" for="romfile">Choose ROM…</label>
-      <input type="file" id="romfile" accept=".bin,.md,.gen,.smd" hidden>
-      <button id="forget" type="button" class="link" hidden>forget</button>
-    </div>
-    <p class="hint">The game runs from your own copy of the NHL Hockey '94 (Genesis, USA) cartridge image
-      (<code>NHL94.bin</code>, CRC32 <code>9438F5DD</code>). It stays in this browser and is never uploaded.
-      <a href="https://www.nhl94.com/multimedia/apps/nhl94_original_bin.zip" target="_blank" rel="noopener">Get original nhl94 bin</a></p>
-  </section>
+  <section class="card" id="rom"></section>
 
   <section class="card">
     <h2>Control</h2>
@@ -52,10 +38,9 @@
       <label id="pick-row">Plays as <button type="button" id="pick-btn">Team default ▾</button></label>
       <label>Timing
         <select id="timing"><option value="smooth">Smooth play</option><option value="original">Original timing</option></select></label>
-      <label title="For 120 Hz and faster screens: extra pictures between the game's 60 frames a second. Nothing changes on a 60 Hz screen.">Motion
-        <select id="motion"><option value="off">Standard</option><option value="interp">Fast screens: smooth (1 frame later)</option><option value="predict">Fast screens: smooth, no delay</option></select></label>
+      <label id="motion"></label>
       <label title="60 Hz: the game runs 0.13 % faster than the console, so its frames meet a 60 or 120 Hz screen evenly (online games always use it). Console: the original 59.92 Hz, with a repeated frame every 12-17 seconds.">Clock
-        <select id="clock"><option value="60">60 Hz (even on 60/120 Hz screens)</option><option value="console">Console (59.92 Hz)</option></select></label>
+        <select id="clock"><option value="60">60 Hz</option><option value="console">Console, 59.92 Hz</option></select></label>
     </div>
     <p class="hint" id="mode-help"></p>
     <div class="row">
@@ -75,81 +60,31 @@
     </form>
   </dialog>
 
-  <details class="card hint">
-    <summary>Controls</summary>
-    <p><span id="keys-line">Arrows: move. A = <kbd>Z</kbd> (pass / check), B = <kbd>X</kbd> (shoot / hook), C = <kbd>C</kbd>,
-      Start = <kbd>Enter</kbd>.</span> A gamepad works once you press one of its buttons. Your settings stay in this browser.</p>
-    <p>Keys: click a button, then press the key you want for it.</p>
-    <div id="keys-editor"></div>
-    <p>Gamepad: d-pad or left stick moves; A = pad B / Circle, B = pad A / Cross, C = pad X / Square, Start = Start.</p>
-    <p>View: <kbd>F</kbd> zoom (1x, 1.25x, 1.5x, 2x), <kbd>G</kbd> camera follows you or the puck.
-      On a gamepad: right-stick click and left-stick click.</p>
-    <p>HUD: <kbd>F3</kbd> shows / hides it (frames per second, frame time). The game remembers your choice.</p>
-  </details>
+  <details class="card" id="controls"></details>
 </main>
 
 <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
 <script type="module">
-import { parseRoster, myPicks, storePick, validPick, pickName, initPicker } from './picker.js';
-import { initKeysEditor, keysSummaryHtml, writeKeysIni } from './keys.js';
-const ROM_SIZE = 0x100000, ROM_CRC = 0x9438F5DD;
+import { myPicks, storePick, validPick, pickName, initPicker } from './picker.js';
+import { initControls } from './keys.js';
+import { initRom } from './rom.js';
+import { initMotion, launchGame } from './game.js';
+import { initHeader } from './site.js';
+import { PRESET, seatName } from './launch_env.js';
+initHeader('practice');
 const $ = (id) => document.getElementById(id);
 const status = (msg, cls) => { const s = $('status'); s.textContent = msg; s.className = cls || ''; };
-
-// ---- CRC32 (zlib) ----
-const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
-function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC_T[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
-
-// ---- ROM store: IndexedDB on this device only ----
-const db = new Promise((res, rej) => { const r = indexedDB.open('nhl94-web', 1);
-  r.onupgradeneeded = () => r.result.createObjectStore('rom'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-async function idb(mode, fn) { const d = await db; return new Promise((res, rej) => {
-  const tx = d.transaction('rom', mode); const q = fn(tx.objectStore('rom')); tx.oncomplete = () => res(q && q.result); tx.onerror = () => rej(tx.error); }); }
-const romGet = () => idb('readonly', (s) => s.get('NHL94.bin'));
-const romPut = (u8) => idb('readwrite', (s) => s.put(u8, 'NHL94.bin'));
-const romDel = () => idb('readwrite', (s) => s.delete('NHL94.bin'));
-
-function checkRom(u8) {
-  if (u8.length !== ROM_SIZE) return `wrong size (${u8.length} bytes, expected ${ROM_SIZE})`;
-  const c = crc32(u8);
-  if (c !== ROM_CRC) return `wrong CRC32 ${c.toString(16).toUpperCase().padStart(8, '0')} (expected 9438F5DD, the USA/EU cartridge)`;
-  return null;
-}
-
-let rom = null, roster = null;
-function setRom(u8) {
-  rom = u8;
-  roster = u8 && parseRoster(u8);
-  if (u8 && !roster) console.warn('nhl94: this ROM’s rosters do not match the game’s table: no player picks');
-}
-async function showRom() {
-  $('romstate').textContent = rom ? 'ROM ready (NHL Hockey ’94, CRC32 9438F5DD).' : 'No ROM stored yet.';
-  $('romstate').className = rom ? 'ok' : '';
-  $('forget').hidden = !rom;
-  $('play').disabled = !rom;
-  showPick();
-}
-$('romfile').addEventListener('change', async (e) => {
-  const f = e.target.files[0]; if (!f) return;
-  const u8 = new Uint8Array(await f.arrayBuffer());
-  const bad = checkRom(u8);
-  e.target.value = '';
-  if (bad) { $('romstate').textContent = 'That file is not the NHL Hockey ’94 cartridge image: ' + bad + '.'; $('romstate').className = 'err'; return; }
-  await romPut(u8); setRom(u8); showRom();
-});
-$('forget').addEventListener('click', async () => { await romDel(); setRom(null); showRom(); });
+let rom = null, roster = null;   // the cartridge image (rom.js) and its rosters
 
 // ---- Settings (localStorage); written into nhl94-control.ini at launch ----
-const SEATS = { '6v6': ['G', 'LD', 'RD', 'LW', 'C', 'RW'], '4v4': ['G', 'LD', 'LW', 'C'] };
-const NAMES = { G: 'Goalie', LD: 'Left D', RD: 'Right D', LW: 'Left wing', C: 'Center', RW: 'Right wing' };
 const KEY = 'nhl94.web.settings';
 const settings = Object.assign({ mode: 'lock', format: '6v6', seat: 'home:C', timing: 'smooth' }, JSON.parse(localStorage.getItem(KEY) || '{}'));
 function fillSeats() {
   const sel = $('seat'); sel.textContent = '';
-  for (const side of ['home', 'away']) for (const r of SEATS[settings.format]) {
-    const o = document.createElement('option'); o.value = `${side}:${r}`; o.textContent = `${side === 'home' ? 'Home' : 'Away'} ${NAMES[r]}`; sel.appendChild(o); }
-  if (!SEATS[settings.format].includes(settings.seat.split(':')[1])) settings.seat = settings.seat.split(':')[0] + ':C';
+  // The format's positions (launch_env.js PRESET), home side first.
+  const seats = ['home', 'away'].flatMap((side) => PRESET[settings.format].filter((x) => x.startsWith(side)));
+  for (const seat of seats) sel.add(new Option(seatName(seat), seat));
+  if (!seats.includes(settings.seat)) settings.seat = settings.seat.split(':')[0] + ':C';
   sel.value = settings.seat;
   // Classic: you run the whole team, so there is no position or player to pick.
   $('seat-row').hidden = settings.mode !== 'lock';
@@ -169,9 +104,8 @@ $('seat').addEventListener('change', (e) => { settings.seat = e.target.value; sh
 // Smooth play: twice the console's CPU time on the ice, no slowdown frames (game/nhl94_spec.c).
 $('timing').value = settings.timing === 'original' ? 'original' : 'smooth';
 $('timing').addEventListener('change', (e) => { settings.timing = e.target.value; saveSettings(); });
-// Motion (SMOOTH_PLAY_PLAN.md lever F): this browser's, for practice and online alike.
-$('motion').value = ['interp', 'predict'].includes(localStorage.getItem('nhl94.motion')) ? localStorage.getItem('nhl94.motion') : 'off';
-$('motion').addEventListener('change', (e) => localStorage.setItem('nhl94.motion', e.target.value));
+// Motion (game.js): this browser's, for practice and online alike.
+initMotion($('motion'));
 // Clock (SMOOTH_PLAY_PLAN.md lever C): practice only; online rooms always run 60 Hz.
 $('clock').value = localStorage.getItem('nhl94.clock') === 'console' ? 'console' : '60';
 $('clock').addEventListener('change', (e) => localStorage.setItem('nhl94.clock', e.target.value));
@@ -209,16 +143,9 @@ function writeControlIni(FS) {
   FS.writeFile(path, lines.filter((l, i, a) => l !== '' || i < a.length - 1).join('\n') + '\n');
 }
 
-// ---- Launch: the Play click is the user gesture that lets audio start ----
-function resumeAudio() {
-  const ctx = window.Module && Module.SDL2 && Module.SDL2.audioContext;
-  if (ctx && ctx.state === 'suspended') ctx.resume();
-}
-for (const ev of ['pointerdown', 'keydown', 'touchend', 'gamepadconnected']) addEventListener(ev, resumeAudio, true);
-
+// ---- Launch (game.js): the Play click is the user gesture that lets sound start ----
 $('play').addEventListener('click', () => {
   if (!rom) return;
-  const q = new URLSearchParams(location.search);
   const env = {};
   // Position lock: your seat plays as your pick ("default" spelled out, so an
   // older pick saved in the game's own ini is not used instead).
@@ -227,30 +154,13 @@ $('play').addEventListener('click', () => {
     env.NHL94_BUILDS = `${settings.seat}=${tok === '--' ? 'default' : '@' + tok}`;
   }
   env.NHL94_CPU_HEADROOM = settings.timing === 'original' ? '1' : '2';
-  if (localStorage.getItem('nhl94.hud') === '1') env.GENESIS_HUD = '1';   // F3 in the game
-  const motion = localStorage.getItem('nhl94.motion');
-  if (motion === 'interp' || motion === 'predict') env.GENESIS_VIEW_INTERP = motion;
   if (localStorage.getItem('nhl94.clock') !== 'console') env.GENESIS_TICK_HZ = '60';
-  for (const [k, v] of q) if (/^(GENESIS|NHL94|SDL)_/.test(k)) env[k] = v;   // dev knobs, e.g. ?GENESIS_RB_PROBE=30:8
-  window.nhl94Boot = { rom, env, args: ['/rom/NHL94.bin'], prepare: (FS) => { writeControlIni(FS); writeKeysIni(FS); }, onReady: () => resumeAudio() };
-  window.Module = { canvas: $('canvas'),
-    print: (t) => console.log(t), printErr: (t) => console.warn(t),
-    setStatus: (t) => { if (t) status(t); },
-    onHudToggle: (on) => localStorage.setItem('nhl94.hud', on ? '1' : '0'),
-    webHostPacer: q.get('pacer') === 'timer' ? 'timer' : 'raf',      // dev: see runner/web_host.js
-    webHostLock: q.get('lock') !== '0' };                            // dev: ?lock=0, no display lock
-  document.body.classList.add('playing');
-  $('canvas').focus();
-  const s = document.createElement('script'); s.src = 'nhl94play.js'; s.async = true;
-  s.onerror = () => { document.body.classList.remove('playing'); status('Could not load nhl94play.js', 'err'); };
-  document.body.appendChild(s);
+  launchGame({ page: 'practice', env, rom, prepare: writeControlIni, pacer: 'raf',
+               onStatus: (t, err) => status(t, err ? 'err' : ''), measure: { mode: settings.mode, format: settings.format } });
 });
 
-// Keyboard keys (keys.js): written into the game's settings.ini at launch.
-initKeysEditor($('keys-editor'), () => { $('keys-line').innerHTML = keysSummaryHtml(); });
-$('keys-line').innerHTML = keysSummaryHtml();
-
-romGet().then((u8) => { if (u8 && !checkRom(u8)) setRom(u8); showRom(); }).catch((e) => status('IndexedDB unavailable: ' + e, 'err'));
+initControls($('controls'));   // keyboard keys (keys.js), written into the game's settings.ini at launch
+initRom($('rom'), (r) => { rom = r.bytes; roster = r.roster; $('play').disabled = !rom; showPick(); });
 </script>
 </body>
 </html>

@@ -89,42 +89,82 @@ export function writeKeysIni(FS, keys = loadKeys()) {
   FS.writeFile(path, lines.join('\n').replace(/\n*$/, '\n'));
 }
 
-// One line for the Controls help: "Move ↑ ↓ ← →, A = Z (pass / check), ...".
-export function keysSummaryHtml(keys = loadKeys()) {
-  const k = (b) => `<kbd>${escapeHtml(keyName(keys[b]))}</kbd>`;
-  return `Move: ${k('Up')} ${k('Down')} ${k('Left')} ${k('Right')}. A = ${k('A')} (pass / check), `
-    + `B = ${k('B')} (shoot / hook), C = ${k('C')}, Start = ${k('Start')}.`;
-}
 function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
-// The editor: a row per button (click, then press the new key), and a reset.
-// `root` gets the rows; onChange(keys) runs after every change.
-export function initKeysEditor(root, onChange = () => {}) {
+// The gamepad's button for each game button (the game's own pad mapping).
+const PAD = {
+  Up: 'D-pad or left stick', Down: 'D-pad or left stick', Left: 'D-pad or left stick', Right: 'D-pad or left stick',
+  A: 'B / Circle', B: 'A / Cross', C: 'X / Square', Start: 'Start',
+};
+// Keys the game itself uses (not changeable), with their gamepad buttons.
+const GAME_KEYS = [
+  ['F', 'Zoom: 1x, 1.25x, 1.5x, 2x', 'Right stick click'],
+  ['G', 'Camera follows you or the puck', 'Left stick click'],
+  ['F3', 'Performance display on / off', ''],
+];
+
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+
+// The controls section, the same on the lobby and the practice page: one table
+// of the game's buttons with their keyboard key (click it, then press the new
+// key) and gamepad button, then the keys the game uses itself. `root` is the
+// page's empty <details class="card">: it gets its title and the content.
+// onChange(keys) runs after every change.
+export function initControls(root, onChange = () => {}) {
   let keys = loadKeys();
   let waiting = null;          // the button being rebound
-  const note = document.createElement('p');
-  note.className = 'hint';
-  const grid = document.createElement('div');
-  grid.className = 'keys-grid';
-  const reset = document.createElement('button');
+  const table = el('table', 'controls');
+  const head = el('tr');
+  for (const h of ['Button', 'Keyboard', 'Gamepad']) head.append(el('th', null, h));
+  table.createTHead().append(head);
+  const body = table.createTBody();
+  // The keys the game uses itself, in the same columns.
+  const gbody = table.createTBody();
+  gbody.className = 'game-keys';
+  const ghead = el('tr');
+  const gth = el('th', null, 'In the game (fixed keys)');
+  gth.colSpan = 3;
+  ghead.append(gth);
+  gbody.append(ghead);
+  for (const [key, what, pad] of GAME_KEYS) {
+    const tr = el('tr');
+    const k = el('td'); k.append(el('kbd', null, key));
+    tr.append(el('td', null, what), k, el('td', 'pad', pad || '–'));
+    gbody.append(tr);
+  }
+  const note = el('p', 'controls-note');
+  note.setAttribute('role', 'status');
+  const reset = el('button', 'link', 'Reset keys to defaults');
   reset.type = 'button';
-  reset.textContent = 'Reset to defaults';
-  root.replaceChildren(grid, note, reset);
+  const foot = el('div', 'controls-foot');
+  foot.append(el('p', 'hint', 'Click a key to change it, then press the new key. Your keys stay in this browser '
+    + 'and apply from the next game you start.'), reset);
+
+  const padHint = el('p', 'hint', 'A gamepad works once you press one of its buttons: the browser only shows a '
+    + 'gamepad to the page after that.');
+  const content = el('div', 'controls-body');
+  content.append(table, note, foot, padHint);
+  root.replaceChildren(el('summary', null, 'Controls (keyboard and gamepad)'), content);
 
   const render = () => {
-    grid.replaceChildren(...BUTTONS.flatMap(([b, label]) => {
-      const name = document.createElement('span');
-      name.textContent = label;
-      const btn = document.createElement('button');
+    body.replaceChildren(...BUTTONS.map(([b, label]) => {
+      const btn = el('button', 'key-btn', waiting === b ? 'Press a key…' : keyName(keys[b]));
       btn.type = 'button';
-      btn.className = 'key-btn';
       btn.dataset.button = b;
-      btn.textContent = waiting === b ? 'Press a key…' : keyName(keys[b]);
+      btn.title = `Change the key for ${label}`;
       btn.classList.toggle('waiting', waiting === b);
       btn.onclick = () => { waiting = waiting === b ? null : b; note.textContent = waiting ? 'Press the new key (Esc cancels).' : ''; render(); };
-      return [name, btn];
+      const tr = el('tr');
+      const k = el('td'); k.append(btn);
+      tr.append(el('td', null, label), k, el('td', 'pad', PAD[b]));
+      return tr;
     }));
-    reset.disabled = isDefault(keys);
+    reset.hidden = isDefault(keys);
   };
   const changed = () => { saveKeys(keys); render(); onChange(keys); };
 

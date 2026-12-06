@@ -6,12 +6,43 @@
 //
 // Plain ES module with no DOM use: it runs in the browser and under Node.
 
+// The cartridge image every seat runs: NHL Hockey '94 (Genesis, USA/Europe),
+// identified by size and CRC32. The players' pages and the server-hosted
+// room's launcher check it the same way.
+export const ROM_SIZE = 0x100000;
+export const ROM_CRC32 = 0x9438f5dd;
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+export function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+// Why `bytes` is not that image, or null when it is.
+export function romProblem(bytes) {
+  if (bytes.length !== ROM_SIZE) return `wrong size (${bytes.length} bytes, expected ${ROM_SIZE})`;
+  const c = crc32(bytes);
+  if (c !== ROM_CRC32) return `wrong CRC32 ${c.toString(16).toUpperCase().padStart(8, '0')} (expected 9438F5DD, the USA/Europe cartridge)`;
+  return null;
+}
+
 // Seat orders the desktop presets use (docs/PLAYER_LOCK.md): seat 1 the host.
 export const PRESET = {
   '6v6': ['home:C', 'away:C', 'home:LW', 'away:LW', 'home:RW', 'away:RW',
           'home:LD', 'away:LD', 'home:RD', 'away:RD', 'home:G', 'away:G'],
   '4v4': ['home:C', 'away:C', 'home:LW', 'away:LW', 'home:LD', 'away:LD', 'home:G', 'away:G'],
 };
+
+// A position's name, and a seat's ("home:LW" -> "Home Left wing").
+export const ROLE_NAME = { C: 'Center', LW: 'Left wing', RW: 'Right wing', LD: 'Left D', RD: 'Right D', G: 'Goalie' };
+export const seatName = (seat) => { const [team, role] = seat.split(':'); return `${team === 'home' ? 'Home' : 'Away'} ${ROLE_NAME[role]}`; };
 
 // The room modes. Classic = the cartridge's own control (a pad runs a team);
 // Position lock = one position per seat, CPU in the empty ones, line changes off

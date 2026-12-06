@@ -26,7 +26,12 @@ input, select { background: var(--bg); border: 1px solid var(--line); border-rad
 button, .button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 7px 14px; cursor: pointer; display: inline-block; }
 button:disabled { opacity: .45; cursor: default; }
 button.link { background: none; color: var(--accent); padding: 0; }
-#rom-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.me-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 220px); gap: 12px; }
+.me-row select { width: 100%; text-overflow: ellipsis; }
+.ok { color: var(--ok); } .err { color: #e5534b; }
+/* The ROM row (rom.js initRom). */
+.rom-body { display: grid; gap: 12px; }
+.rom-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-weight: 500; font-size: 13px; }
@@ -62,7 +67,30 @@ body.playing #game-view details { display: none; }
 #pick-list .pl .d { color: var(--muted); font-size: 12px; white-space: nowrap; }
 #pick-list .pl.cur { font-weight: 600; }
 
-/* Keyboard keys editor (keys.js) */
-.keys-grid { display: grid; grid-template-columns: auto auto; gap: 6px 12px; justify-content: start; align-items: center; }
-button.key-btn { min-width: 9em; background: var(--bg); color: var(--fg); border: 1px solid var(--line); }
-button.key-btn.waiting { border-color: var(--accent); color: var(--accent); }
+/* Collapsible cards: the summary is the card's title. */
+details.card > summary { font-weight: 600; cursor: pointer; border-radius: 4px; }
+details.card:not([open]) { gap: 0; }
+details.card > summary:focus { outline: none; }
+details.card > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+button.link:hover { text-decoration: underline; }
+kbd, button.key-btn {
+  font: 500 13px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg);
+  border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px;
+  display: inline-block; min-width: 2.2em; padding: 3px 8px; text-align: center;
+}
+
+/* Controls (keys.js initControls): game button, keyboard key, gamepad button. */
+.controls-body { display: grid; gap: 12px; margin-top: 12px; }
+table.controls { width: auto; border-collapse: collapse; }
+table.controls th { font-size: 12px; padding: 0 24px 4px 0; border-bottom: 1px solid var(--line); }
+table.controls tbody.game-keys th { padding-top: 16px; }
+table.controls td { padding: 4px 24px 4px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
+table.controls tbody tr:last-child td { border-bottom: 0; }
+table.controls td.pad { color: var(--muted); font-size: 13px; }
+button.key-btn { min-width: 6.5em; cursor: pointer; }
+button.key-btn:hover { border-color: var(--accent); }
+button.key-btn.waiting { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
+.controls-note { margin: 0; font-size: 13px; color: var(--accent); }
+.controls-note:empty { display: none; }
+.controls-foot { display: flex; gap: 6px 16px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
+.controls-foot button.link { font-size: 13px; white-space: nowrap; }

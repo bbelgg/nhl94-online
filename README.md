@@ -43,6 +43,9 @@ The site has two pages:
     the host, best for big rooms) or **me** (the creator's browser).
 - **Practice vs CPU** (`offline.html`): the same game mode on your own, with
   any position and any player, no room needed.
+- **Testing** (`test.html`): a checklist for testers. While you play, the page
+  keeps the frame timing and sound numbers in your browser; when you send a
+  test from this page, they go with your answers.
 
 Controls: the keyboard (keys can be changed on the page) or a gamepad (after its
 first button press). F3 shows a small performance and network display.
@@ -54,7 +57,8 @@ Three settings are worth knowing:
   timing** keeps the cartridge's exact behavior. A room uses one setting for
   everyone.
 - **Motion** (off by default) draws extra pictures between the game's 60 frames
-  a second on 120 Hz and faster screens.
+  a second on 120 Hz and faster screens. It is your browser's own setting, on the lobby
+  and the practice page.
 - **Clock** (practice page): **60 Hz** (the default) runs the game 0.13 % faster
   than the console's 59.92 frames a second, so every frame meets a 60 or 120 Hz
   screen evenly; the music is about 2 cents higher, which nobody hears.
@@ -189,13 +193,18 @@ determinism check, are in `docs/WEB_BUILD.md`.
 
 ### Serve it
 
-- The site is static files: `index.html`, `offline.html`, the `.js` and `.css`
-  files from `web/`, and the built `nhl94play.js` and `nhl94play.wasm`. Serve
+- The site is static files: `index.html`, `offline.html`, `test.html`, the
+  `.js` and `.css` files from `web/`, and the built `nhl94play.js` and
+  `nhl94play.wasm`. Serve
   `.wasm` as `application/wasm` and compress it (about 10 MB raw, 1-2 MB
   compressed). No special headers are needed.
 - Run the lobby server from `server/` and forward the paths `/ws` and `/relay`
   on your site to it (port 8765 by default). The page connects to the same host
   it was loaded from, or to `?lobby=wss://host/ws`.
+- Optional: test reports from `test.html` are POSTed to `/api/report`. Run
+  `web/server/nhl94reports.mjs` (Node 22, no dependencies, port 8766) and
+  forward that path to it; it appends each report to a JSON-lines file and
+  stores no IP addresses.
 - **Never put a ROM on a public server.** For server-hosted rooms, the lobby
   server needs its operator's own ROM in a private path; see `docs/WEB_BUILD.md`.
 
@@ -233,8 +242,10 @@ The ROM: the USA/EU *NHL Hockey '94* cartridge dump, 1,048,576 bytes, CRC32
   code (the generated C is never edited). Positions: `nhl94_seats.c`; builds:
   `nhl94_builds.c`; views and their smoothing: `nhl94_view.c`; name tags:
   `nhl94_tags.c`; 4v4: `nhl94_format.c`.
-- `web/`: the browser pages and the server-hosted room launcher
-  (`web/server/nhl94host.mjs`).
+- `web/`: the browser pages (shared parts in `rom.js`, `game.js`, `keys.js`,
+  `site.js` and `launch_env.js`), the server-hosted room launcher
+  (`web/server/nhl94host.mjs`) and the test report service
+  (`web/server/nhl94reports.mjs`).
 - `segagenesisrecomp/`: the recompiler and runtime, with `external/recomp-net`
   (netplay, including the authority model) and the CPU cores.
 - `recomp-ui/`: the desktop launcher and lobby UI.
