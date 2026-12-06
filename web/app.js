@@ -593,6 +593,7 @@ function startGame(env) {
     // 'auto': keep ticking while the tab is hidden (runner/web_host.js); a
     // stopped peer would stall the whole match.
     webHostPacer: q.get('pacer') || 'auto',
+    webHostLock: q.get('lock') !== '0',   // dev: ?lock=0, no display lock (lever C)
   };
   canvas.focus();
   const s = document.createElement('script');

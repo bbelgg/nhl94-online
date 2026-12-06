@@ -125,11 +125,11 @@ head-of-line stalls (roadmap W2 already says so).
 |---|---|---|---|---|
 | A | **Performance HUD** (on/off key, both builds) | makes every number below visible to players and tests | no | S |
 | B | **CPU headroom in play** (`GameSpec.main_cpu_divisor`, the engine's opt-in from Sonic 2) | 1.1 hitches, half of 1.2's third ticks | timing only: no lag frames, game speed identical | S to build, M to validate |
-| C | **Display-locked presentation** | 1.3 | no (a room clock option, see below) | M |
+| C | **Display-locked presentation** (built) | 1.3 | no (online rooms run 60.000 Hz, see below) | M |
 | D | **Cheaper per-seat views** | 1.2, LOD drops on slow machines | no | M-L |
 | E | **Draw-side correction smoothing** | 1.4 remote snaps | no (presentation only) | M |
 | F | **High-refresh interpolation** for displays that are not a multiple of 60 | 1.3 at 144/165 Hz | no, adds about half a tick of latency, so opt-in | L |
-| G | **Latency trims** | 1.5 | no | S each |
+| G | **Latency trims** (built) | 1.5 | no | S each |
 
 ### A. Performance HUD (built 2026-12-05)
 
@@ -215,7 +215,7 @@ Same run as 1.1 (`lock12.input`, 12 bot seats, 6000 ticks, views off):
 Recommendation: 2, now the default (see "As built" above). Still open: a visible run
 judged by a player.
 
-### C. Display-locked presentation
+### C. Display-locked presentation (built 2026-12-06)
 
 Present every tick exactly once per refresh (60 Hz) or exactly twice (120 Hz),
 never a beat pattern:
@@ -236,6 +236,50 @@ never a beat pattern:
   does.
 - **VRR displays** (G-Sync / FreeSync / ProMotion): present as soon as the tick is
   ready, vsync off; the display follows.
+
+As built, 2026-12-06:
+
+- **Room clock 60.000 Hz.** `GENESIS_TICK_HZ` (50-70) sets the tick rate, native and
+  web (`main.c` `tick_hz_from_env`, `web_host.js` `host_set_hz`). Every online room
+  sets 60 for every seat and the server-hosted authority (`web/launch_env.js`); it is
+  pacing only, not part of the session config image. The practice page has a
+  "Clock" setting, 60 Hz by default, "Console (59.92 Hz)" the other choice. The DRC
+  bridge's nominal input rate is scaled by tick rate / 59.9227 (`audio_set_tick_scale`),
+  so its +-0.5 % stays for the steering and the sound card; the pitch rises about
+  2 cents. The time sync's authority estimate already counted 60 ticks/s.
+- **Browser display lock** (`web_host.js`). The refresh period is measured over
+  spans of 120 refreshes (a single rAF interval jitters by ~10 % at 120 Hz). When the
+  refresh is k x the tick rate within 0.6 % (k = 1 at 60 Hz, 2 at 120 Hz, up to 4;
+  1 % to stay locked), every k-th rAF runs one tick. `lag`, the ideal clock's
+  position minus the ticks run, may wander over [-0.25, 1.25] ticks; outside that a
+  rAF runs one tick more or one fewer (a slip, counted). On the timer clocks (hidden
+  tab, Node authority) and at 144 Hz it runs unlocked as before. In-between pictures
+  (lever F) at k >= 2 get the phase rAF index / k, so a 120 Hz display shows exactly
+  one picture between ticks. `Module.webHost.stats()` shows `refresh_hz`, `lock_k`,
+  `locked_rafs`, `slips_behind`, `slips_ahead`, `lag`; `?lock=0` turns it off.
+  Simulated with 1 ms rAF jitter for 120 s (unlocked -> locked):
+  60 Hz ticks on 60 Hz, worst phase: 3600 stutter rAFs (0 or 2 ticks) -> 0;
+  59.92 Hz ticks on 60 Hz: ~320 -> 9 single repeats (one every 12.8 s);
+  60 Hz on a 59.95 Hz display: ~290 -> 5; 60 on 120: 0 slips; 59.92 on 120: 18 half-tick slips.
+- **Time sync with a locked clock.** Locked, the tick count moves in whole steps
+  within that 1.5-tick window while the sync's proportional steering moves the clock
+  (t0) smoothly. The browser now reports its clock against the tick being admitted
+  (`host_clock_skew_q8`, recomp-net `rnet_rb_driver_set_clock_skew_q8`), and the sync
+  filters the clock's position instead of the stepped count. Simulated, 600 s,
+  authority at 60.000 Hz, display at 60.02 / 59.97 Hz: the slips are the same either
+  way (11 / 21, set by the rate difference), and the mean steering nudge drops from
+  about 440 to 150 ppm. Native seats do not report a skew (0, as before). 4 native
+  seats, auth, links of 64-115 ms RTT, 60 Hz clock: 0 desyncs, 0 substitutions,
+  nudges within +-0.33 %.
+- **Native.** With vsync on and a display mode refresh within 0.5 % of k x the tick
+  rate, the pacer runs at refresh / k (`[pacer] display lock` in the log; checked every
+  128 ticks; not online, where peers' rates would differ; `GENESIS_DISPLAY_LOCK=0`
+  off). The deadlines then keep one place against the vblanks instead of crossing
+  one every 12-17 s. SDL2 reports whole-Hz refresh rates, so a 59.94 Hz mode may not
+  lock. This is a rate match, not vblank-timestamp scheduling: the phase drifts with
+  the two crystals (a crossing every few minutes).
+- **VRR:** nothing to build. Native with vsync off presents at the pacer's deadlines
+  and the display follows; a ProMotion browser gives 120 Hz rAFs (k = 2).
 
 ### D. Cheaper per-seat views
 
@@ -416,7 +460,7 @@ Memory had not grown.
   with and without the fix must not play each other online (deploy page and host
   together).
 
-### G. Latency trims
+### G. Latency trims (built 2026-12-06)
 
 - Sample the local pad as late as possible: right before the tick runs, not at the
   start of the host frame.
@@ -425,6 +469,29 @@ Memory had not grown.
 - Browser audio: shrink the ring from ~100 ms towards 40-60 ms where the device allows.
 - Runahead is already in effect for the own view (the view ticks run ahead), so no
   separate runahead.
+
+As built, 2026-12-06:
+
+- **Input right before the tick.** The browser already did this: DOM events reach SDL
+  before the rAF callback, and the tick runs at the start of it. Native read input at
+  the loop top too, but waited for the tick's deadline between drawing and presenting.
+  Now it presents first and waits after (`present_first` in `main.c`;
+  `GENESIS_PRESENT_FIRST=0` restores the old order). The ticks start at the same
+  times, so input is still read right before each one; the picture reaches the
+  display up to a period sooner (about 13 ms with a 3 ms tick).
+- **`d` = 0 for low-ping seats** (recomp-net `au_pick_delay`): measured RTT <= 45 ms
+  -> 0, <= 60 -> 1, <= 140 -> 2, else 3. The measured RTT includes about two ticks of
+  message handling (33-36 ms on loopback), so 45 ms is a network round trip of about
+  10 ms: a LAN or a nearby server. Cost, 4 busy seats on loopback, D pinned 1 vs 0:
+  re-simulated ticks 2.5 -> 10.5 per second and corrections of other skaters about
+  150 -> 270 a minute per seat; with auto D on loopback all seats picked 0, no
+  desync, no substitution, rollback depth <= 4. The saving is one tick (16.7 ms) of
+  own-input latency. `GENESIS_NET_DELAY` still pins D.
+- **Browser audio ring 50 -> 40 ms** (`audio.c`, `cfg.target_ms` on Emscripten). The
+  device buffer stays 1024 samples (21 ms): WebAudio's callback runs on the main
+  thread with the game, and a smaller one would underrun whenever a tick runs long.
+  `GENESIS_AUDIO_TARGET_MS` (20-150) sets the target on either build. Not yet
+  measured on a real visible page (the test page here was a background page).
 
 ## 4. Order
 

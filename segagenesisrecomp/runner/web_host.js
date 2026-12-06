@@ -12,9 +12,11 @@
 // only the fiber, inside one host frame, with Emscripten's Asyncify state
 // Normal. host_frame_yield is only ever reached outside the fiber.
 //
-// Pacing: one guest tick per 1/59.92 s of requestAnimationFrame time. A rAF
-// callback runs every tick that is due (at most maxPerRaf); a tab that was
-// hidden or stalled resyncs instead of fast-forwarding.
+// Pacing: one guest tick per 1/59.92 s of requestAnimationFrame time (or the
+// GENESIS_TICK_HZ rate, host_set_hz: 60 in online rooms). A rAF callback runs
+// every tick that is due (at most maxPerRaf); a tab that was hidden or stalled
+// resyncs instead of fast-forwarding. On a display whose refresh is a whole
+// multiple of the tick rate the ticks lock to the refresh (lever C, below).
 addToLibrary({
   $webHost: {
     hz: 53693175 / (3420 * 262),   // NTSC Genesis frame rate, 59.9227 Hz
@@ -39,7 +41,52 @@ addToLibrary({
     // the latest rAF fell, in ticks since the newest due tick's boundary.
     // Only on a display clearly faster than the tick rate (rafMs, the rAF
     // period's running mean): at ~60 Hz an in-between picture never fits.
-    interp: false, phase: 0, pictureOnly: false, ipFrames: 0, ipMs: 0, lastT: 0, rafMs: 0,
+    interp: false, phase: 0, pictureOnly: false, ipFrames: 0, ipMs: 0, lastT: 0, rafMs: 0, rafOdd: 0,
+    // Display lock (SMOOTH_PLAY_PLAN.md lever C). Unlocked, a rAF runs the
+    // ticks whose boundaries the wall clock crossed since the last one. When
+    // the tick rate is close to the refresh that beats: while a boundary falls
+    // near a vsync, timing jitter puts it before one rAF and after the next,
+    // and the picture stutters (0 then 2 ticks) for a second or so, every
+    // 12-17 s at 59.92 Hz on a 60 Hz display. Locked (refresh = k x tick rate
+    // within 0.6 %: 60 Hz k = 1, 120 Hz k = 2), every k-th rAF runs one tick,
+    // and `lag`, the ideal clock's position minus the ticks run, may wander
+    // over a window 1.5 ticks wide. Only when it leaves the window does a rAF
+    // run one tick more or fewer (a slip, counted). At a 60.000 Hz tick rate
+    // on a 60 Hz display that comes every few minutes. Off on the timer clocks
+    // and with Module.webHostLock = false (?lock=0).
+    lockK: 0, lockRafs: 0, slipsBehind: 0, slipsAhead: 0, lockedRafs: 0, lag: 0, lockOff: false,
+    // The refresh period, ms. rafMs: a running mean of the rAF intervals (a
+    // dropped frame, an interval of 2-4 periods, counts as that many periods);
+    // after 30 intervals in a row that fit no multiple it starts over (another
+    // display, a timer stretch). rafPeriod, for the lock: the span of 120
+    // periods over their count, averaged with the previous span's (one
+    // interval's jitter is ~10 % of a 120 Hz period, a span's ~0.1 %).
+    rafPeriod: 0, spanMs: 0, spanN: 0,
+    measureRaf(t) {
+      const dt = t - this.lastT;
+      if (this.lastT && dt > 1 && dt < 100) {
+        const n = this.rafMs ? Math.round(dt / this.rafMs) : 0;
+        if (n >= 1 && n <= 4 && Math.abs(dt / n - this.rafMs) < 0.25 * this.rafMs) {
+          this.rafMs += (dt / n - this.rafMs) * 0.05;
+          this.rafOdd = 0;
+          this.spanMs += dt; this.spanN += n;
+          if (this.spanN >= 120) {
+            const m = this.spanMs / this.spanN;
+            this.rafPeriod = this.rafPeriod && Math.abs(m / this.rafPeriod - 1) < 0.02 ? (this.rafPeriod + m) / 2 : m;
+            this.spanMs = 0; this.spanN = 0;
+          }
+        } else if (!this.rafMs || ++this.rafOdd > 30) {
+          if (dt < 50) { this.rafMs = dt; this.rafOdd = 0; this.rafPeriod = 0; this.spanMs = 0; this.spanN = 0; }
+        }
+      }
+      this.lastT = t;
+    },
+    lockKNow() {
+      if (this.lockOff || this.mode === 'node' || this.onTimer || !this.rafPeriod) return 0;
+      const r = 1000 / this.hz / this.rafPeriod, k = Math.round(r);
+      if (k < 1 || k > 4) return 0;
+      return Math.abs(r / k - 1) < (this.lockK === k ? 0.01 : 0.006) ? k : 0;
+    },
     fastDisplay() { return this.interp && !this.onTimer && this.rafMs > 0 && this.rafMs < 1000 / 75; },
     record(ms) { if (!this.ring) this.ring = new Float64Array(4096); this.ring[this.ringN++ % this.ring.length] = ms; this.frames++; },
     stats() {
@@ -48,11 +95,14 @@ addToLibrary({
       const q = (p) => n ? a[Math.min(n - 1, Math.floor(p * n))] : 0;
       return { frames: this.frames, rafs: this.rafs, resyncs: this.resyncs, late: this.late,
                rate_net_ms: this.rateNet,
-               raf_hz: this.rafMs ? 1000 / this.rafMs : 0, picture_only: this.ipFrames, picture_only_mean: this.ipFrames ? this.ipMs / this.ipFrames : 0,
+               raf_hz: this.rafMs ? 1000 / this.rafMs : 0, refresh_hz: this.rafPeriod ? 1000 / this.rafPeriod : 0, picture_only: this.ipFrames, picture_only_mean: this.ipFrames ? this.ipMs / this.ipFrames : 0,
+               tick_hz: this.hz, lock_k: this.lockK, locked_rafs: this.lockedRafs,
+               slips_behind: this.slipsBehind, slips_ahead: this.slipsAhead, lag: this.lag,
                samples: n, mean: n ? a.reduce((s, x) => s + x, 0) / n : 0,
                p50: q(0.5), p99: q(0.99), max: n ? a[n - 1] : 0 };
     },
-    resetStats() { this.ringN = 0; this.frames = 0; this.rafs = 0; this.resyncs = 0; this.late = 0; this.ipFrames = 0; this.ipMs = 0; },
+    resetStats() { this.ringN = 0; this.frames = 0; this.rafs = 0; this.resyncs = 0; this.late = 0; this.ipFrames = 0; this.ipMs = 0;
+                   this.slipsBehind = 0; this.slipsAhead = 0; this.lockedRafs = 0; },
     wake(v) {
       const r = this.resolve;
       if (!r) return;
@@ -64,22 +114,37 @@ addToLibrary({
     raf(t) {
       this.next();
       this.rafs++;
-      if (this.lastT && t - this.lastT > 1 && t - this.lastT < 50)
-        this.rafMs = this.rafMs ? this.rafMs * 0.95 + (t - this.lastT) * 0.05 : t - this.lastT;
-      this.lastT = t;
-      let due = Math.floor((t - this.t0) * this.hz / 1000) - this.ticks;
+      this.measureRaf(t);
+      let pos = (t - this.t0) * this.hz / 1000;   // the ideal clock, in ticks
+      let due = Math.floor(pos) - this.ticks;
+      if (due > this.maxPerRaf) {          // hidden tab / long stall: resync
+        if (due > 2 * this.maxPerRaf) { this.resyncs++; } else { this.late++; }
+        this.t0 = t - (this.ticks + 1) * 1000 / this.hz;
+        pos = this.ticks + 1;
+        due = 1;
+        this.lockRafs = 0;
+      } else {
+        const k = this.lockK = this.lockKNow();
+        if (k) {                           // display lock (above)
+          this.lockedRafs++;
+          const nominal = ++this.lockRafs >= k ? 1 : 0;
+          let n = nominal, lag = pos - this.ticks - n;
+          while (lag > 1.25 && n < this.maxPerRaf) { n++; lag--; }
+          while (lag < -0.25 && n > 0) { n--; lag++; }
+          if (n > nominal) this.slipsBehind++; else if (n < nominal) this.slipsAhead++;
+          due = n;
+        }
+      }
       if (due <= 0) {
+        this.lag = pos - this.ticks;
         if (this.resolve && this.fastDisplay()) {
-          this.phase = Math.max(0, Math.min(0.999, (t - this.t0) * this.hz / 1000 - this.ticks));
+          this.phase = this.lockK ? Math.min(0.999, this.lockRafs / this.lockK)
+                                  : Math.max(0, Math.min(0.999, pos - this.ticks));
           this.wake(1);
         }
         return;
       }
-      if (due > this.maxPerRaf) {          // hidden tab / long stall: resync
-        if (due > 2 * this.maxPerRaf) { this.resyncs++; } else { this.late++; }
-        this.t0 = t - (this.ticks + 1) * 1000 / this.hz;
-        due = 1;
-      }
+      this.lockRafs = 0;
       this.ticks += due;                   // wall-clock ticks only
       if (this.bonus > 0) {                // + catch-up ticks, on top of the clock
         const b = Math.min(this.bonus, this.bonusPerRaf);
@@ -88,7 +153,8 @@ addToLibrary({
         due += b;
       }
       this.budget += due;
-      this.phase = Math.max(0, Math.min(0.999, (t - this.t0) * this.hz / 1000 - this.ticks));
+      this.lag = pos - this.ticks;
+      this.phase = this.lockK ? 0 : Math.max(0, Math.min(0.999, pos - this.ticks));
       if (this.resolve) { this.budget--; this.wake(0); }
     },
     // Clock source. 'raf' (default): requestAnimationFrame, which also stops
@@ -135,6 +201,7 @@ addToLibrary({
       this.t0 = performance.now();
       const want = Module['webHostPacer'];
       if (Module['webHostMaxPerRaf'] > 0) this.maxPerRaf = Module['webHostMaxPerRaf'];
+      if (Module['webHostLock'] === false) this.lockOff = true;
       if (want === 'node') this.mode = 'node';
       if (want === 'timer' || want === 'auto') {
         this.mode = want;
@@ -180,6 +247,23 @@ addToLibrary({
     const ms = (1000 / h.hz) * ppm / 1e6;
     h.t0 -= ms;
     h.rateNet += ms;
+  },
+
+  // Lever C: the tick rate (main.c, GENESIS_TICK_HZ), before the clock starts.
+  host_set_hz__deps: ['$webHost'],
+  host_set_hz: (hz) => { if (hz >= 50 && hz <= 70) webHost.hz = hz; },
+
+  // For the time sync (auth mode): where the ideal clock stands against the
+  // tick about to run, minus the half tick it averages, in 1/256 ticks. Ticks
+  // run on rAFs, so the tick count alone moves in whole steps (and, locked,
+  // within a 1.5-tick window); the sync steers the clock (t0), so it is fed
+  // the clock. `budget` ticks of this rAF are still to run after this one.
+  host_clock_skew_q8__deps: ['$webHost'],
+  host_clock_skew_q8: () => {
+    const h = webHost;
+    if (!h.started) return 0;
+    const v = Math.round((h.lag + h.budget - 0.5) * 256);
+    return Math.max(-1024, Math.min(1024, v));
   },
 
   // Is the tick about to run one of the paid-out catch-up extras?

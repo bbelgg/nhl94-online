@@ -1549,6 +1549,12 @@ int genesis_netplay_rate_ppm(void)
     return genesis_netplay_rb_rate_ppm();
 }
 
+void genesis_netplay_set_clock_skew_q8(int q8)
+{
+    if (!genesis_netplay_active() || !g_np.rollback) return;
+    genesis_netplay_rb_set_clock_skew_q8(q8);
+}
+
 int genesis_netplay_hud_stats(GenesisNetHudStats *out, int reset_window)
 {
     if (!out) return 0;

@@ -94,6 +94,12 @@ export function launchEnv(m, { slot, relayUrl, sessionId }) {
   env.NHL94_FORMAT = c.format;
   // Spelled out either way, so no seat falls back to a local setting of its own.
   env.NHL94_CPU_HEADROOM = smoothOn(c) ? '2' : '1';
+  // The room's clock: 60.000 ticks/s, 0.13 % above the console's 59.92, so the
+  // ticks meet a 60 or 120 Hz display without a repeat every 12-17 s
+  // (docs/SMOOTH_PLAY_PLAN.md lever C); the sound's pitch rises ~2 cents.
+  // Pacing only: not part of the session config image, and a seat on another
+  // rate is steered to the authority's like any clock difference.
+  env.GENESIS_TICK_HZ = '60';
   if (c.control === 'lock') {
     // Position lock: each seat's position, and every seat's pick spelled out
     // ("default" too), so no peer falls back to a local setting of its own.

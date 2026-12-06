@@ -54,6 +54,8 @@
         <select id="timing"><option value="smooth">Smooth play</option><option value="original">Original timing</option></select></label>
       <label title="For 120 Hz and faster screens: extra pictures between the game's 60 frames a second. Nothing changes on a 60 Hz screen.">Motion
         <select id="motion"><option value="off">Standard</option><option value="interp">Fast screens: smooth (1 frame later)</option><option value="predict">Fast screens: smooth, no delay</option></select></label>
+      <label title="60 Hz: the game runs 0.13 % faster than the console, so its frames meet a 60 or 120 Hz screen evenly (online games always use it). Console: the original 59.92 Hz, with a repeated frame every 12-17 seconds.">Clock
+        <select id="clock"><option value="60">60 Hz (even on 60/120 Hz screens)</option><option value="console">Console (59.92 Hz)</option></select></label>
     </div>
     <p class="hint" id="mode-help"></p>
     <div class="row">
@@ -170,6 +172,9 @@ $('timing').addEventListener('change', (e) => { settings.timing = e.target.value
 // Motion (SMOOTH_PLAY_PLAN.md lever F): this browser's, for practice and online alike.
 $('motion').value = ['interp', 'predict'].includes(localStorage.getItem('nhl94.motion')) ? localStorage.getItem('nhl94.motion') : 'off';
 $('motion').addEventListener('change', (e) => localStorage.setItem('nhl94.motion', e.target.value));
+// Clock (SMOOTH_PLAY_PLAN.md lever C): practice only; online rooms always run 60 Hz.
+$('clock').value = localStorage.getItem('nhl94.clock') === 'console' ? 'console' : '60';
+$('clock').addEventListener('change', (e) => localStorage.setItem('nhl94.clock', e.target.value));
 
 // ---- Player pick (loadout): the same picker and stored picks as the lobby ----
 // A goalie seat plays as the goalie pick, every other seat as the skater pick.
@@ -225,13 +230,15 @@ $('play').addEventListener('click', () => {
   if (localStorage.getItem('nhl94.hud') === '1') env.GENESIS_HUD = '1';   // F3 in the game
   const motion = localStorage.getItem('nhl94.motion');
   if (motion === 'interp' || motion === 'predict') env.GENESIS_VIEW_INTERP = motion;
+  if (localStorage.getItem('nhl94.clock') !== 'console') env.GENESIS_TICK_HZ = '60';
   for (const [k, v] of q) if (/^(GENESIS|NHL94|SDL)_/.test(k)) env[k] = v;   // dev knobs, e.g. ?GENESIS_RB_PROBE=30:8
   window.nhl94Boot = { rom, env, args: ['/rom/NHL94.bin'], prepare: (FS) => { writeControlIni(FS); writeKeysIni(FS); }, onReady: () => resumeAudio() };
   window.Module = { canvas: $('canvas'),
     print: (t) => console.log(t), printErr: (t) => console.warn(t),
     setStatus: (t) => { if (t) status(t); },
     onHudToggle: (on) => localStorage.setItem('nhl94.hud', on ? '1' : '0'),
-    webHostPacer: q.get('pacer') === 'timer' ? 'timer' : 'raf' };   // dev: see runner/web_host.js
+    webHostPacer: q.get('pacer') === 'timer' ? 'timer' : 'raf',      // dev: see runner/web_host.js
+    webHostLock: q.get('lock') !== '0' };                            // dev: ?lock=0, no display lock
   document.body.classList.add('playing');
   $('canvas').focus();
   const s = document.createElement('script'); s.src = 'nhl94play.js'; s.async = true;

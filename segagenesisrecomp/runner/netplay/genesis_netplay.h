@@ -138,6 +138,9 @@ int  genesis_netplay_poll_admit(void);
 /* Auth mode time sync: ticks to run ahead (> 0) or hold back (< 0); taken. */
 int  genesis_netplay_pace_take(void);
 int  genesis_netplay_rate_ppm(void);   /* auth: tick-rate nudge, ppm */
+/* auth: the host clock's position against the next admitted tick, 1/256 ticks
+ * (rnet_rb_driver_set_clock_skew_q8); before genesis_netplay_poll_admit. */
+void genesis_netplay_set_clock_skew_q8(int q8);
 void genesis_netplay_wait_recv(int timeout_ms);
 void genesis_netplay_finish_frame(void);
 

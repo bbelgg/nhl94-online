@@ -256,8 +256,14 @@ static void au_adapt_h(RNetRbDriver *d, uint32_t now)
 
 /* Per-seat input delay (wire v8): our own D from our own link, once. A client
  * measures its path to the authority (seat 0); the authority, the median of its
- * guests. RTT <= 60 ms -> 1, <= 140 ms -> 2, else 3. A raise back-fills the
- * rows in between (prepare_local_tip); a lower skips one sample. */
+ * guests. RTT <= 45 ms -> 0, <= 60 ms -> 1, <= 140 ms -> 2, else 3. A raise
+ * back-fills the rows in between (prepare_local_tip); a lower skips one sample.
+ * The RTT measured here includes about two ticks of message handling (33-36 ms
+ * on a loopback link), so 45 ms is a network round trip of about 10 ms.
+ * D = 0 (a seat near its authority) saves the seat a tick of input latency and
+ * costs the other seats more corrections of it: 4 busy seats on a LAN, D 1 -> 0,
+ * re-simulated ticks 2.5 -> 10.5 per second and corrections 150 -> 270 a
+ * minute per seat (docs/SMOOTH_PLAY_PLAN.md lever G). */
 static void au_pick_delay(RNetRbDriver *d)
 {
     RNetSession *s = rb_session(d);
@@ -292,7 +298,7 @@ static void au_pick_delay(RNetRbDriver *d)
         d->au.delay_pick_at = d->sim + AU_DELAY_RETRY;
         return;
     }
-    want = rtt <= 60u ? 1u : rtt <= 140u ? 2u : 3u;
+    want = rtt <= 45u ? 0u : rtt <= 60u ? 1u : rtt <= 140u ? 2u : 3u;
     d->au.delay_picked = 1;
     rb_log(d, "AUTH input delay: own D=%u (link rtt=%u ms%s)\n", (unsigned)want, (unsigned)rtt,
            d->au.authority ? ", median guest" : " to the authority");
@@ -714,8 +720,9 @@ static int au_pace_gate(RNetRbDriver *d)
         return 0;
     }
     /* Within the rate's reach: filter (the estimate jitters by a tick with
-     * every SEAL's arrival) and steer proportionally. */
-    d->au.err_q8 += ((err * 256) - d->au.err_q8) / AU_ERR_FILTER;
+     * every SEAL's arrival) and steer proportionally. The host's clock skew
+     * (set_clock_skew_q8) turns the tick count into its clock's position. */
+    d->au.err_q8 += ((err * 256 + d->au.skew_q8) - d->au.err_q8) / AU_ERR_FILTER;
     rate = -(int32_t)(((int64_t)d->au.err_q8 * AU_RATE_PPM_PER_TICK) / 256);
     if (rate > AU_RATE_MAX_PPM) rate = AU_RATE_MAX_PPM;
     if (rate < -AU_RATE_MAX_PPM) rate = -AU_RATE_MAX_PPM;

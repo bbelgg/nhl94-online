@@ -47,7 +47,7 @@ The site has two pages:
 Controls: the keyboard (keys can be changed on the page) or a gamepad (after its
 first button press). F3 shows a small performance and network display.
 
-Two settings are worth knowing:
+Three settings are worth knowing:
 
 - **Timing: Smooth play** (the default) gives the game's own code more CPU time,
   so the busy moments where the cartridge drops a frame play smoothly. **Original
@@ -55,6 +55,10 @@ Two settings are worth knowing:
   everyone.
 - **Motion** (off by default) draws extra pictures between the game's 60 frames
   a second on 120 Hz and faster screens.
+- **Clock** (practice page): **60 Hz** (the default) runs the game 0.13 % faster
+  than the console's 59.92 frames a second, so every frame meets a 60 or 120 Hz
+  screen evenly; the music is about 2 cents higher, which nobody hears.
+  **Console** keeps 59.92 Hz. Online rooms always run at 60 Hz.
 
 Saves and settings stay in your browser.
 
@@ -114,6 +118,15 @@ pick a position and play that skater or goalie all game.
 - When the netcode corrects a remote player's position, the correction is
   eased in over a few frames on screen instead of snapping.
 - In-between pictures for fast screens (the Motion setting).
+- Frames locked to the screen: on a 60 Hz screen every refresh shows one new
+  frame, on 120 Hz every frame shows for exactly two refreshes. Before, the game's
+  59.92 Hz drifted against the screen and stuttered for a moment every 12-17
+  seconds. Rooms run at 60 Hz (the Clock setting) so the two match; a leftover
+  difference shows as a single repeated frame every few minutes.
+- Less input delay: a player close to the authority (a LAN or a nearby server)
+  plays with no extra input delay frame; the browser keeps less sound buffered
+  (40 instead of 50 ms); the desktop build shows each frame as soon as it is
+  drawn instead of holding it until the next frame starts.
 
 ## The netcode: what changed and how it plays
 
@@ -139,7 +152,10 @@ timeline. It is either the room creator's browser or the server.
 - Each player's clock is steered so their inputs arrive just in time for the
   seal, by running at most 0.4 % faster or slower. That stays inside what the
   sound can follow, so it is not heard. There is no room-wide input delay any
-  more: each player gets their own (1 to 3 frames) from their own ping.
+  more: each player gets their own (0 to 3 frames) from their own ping.
+- The authority's clock runs at 60.000 frames a second, so each player's frames
+  can lock to their screen's refresh. The clock steering follows the steady
+  clock rather than the frame count, so the lock and the steering do not fight.
 - A player whose game drifts out of sync is repaired by a copy of the
   authority's state, while everyone else plays on.
 

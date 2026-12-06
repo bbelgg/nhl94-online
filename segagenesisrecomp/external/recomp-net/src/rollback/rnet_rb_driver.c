@@ -87,6 +87,9 @@ typedef struct RbAuth {
      * the host applies (|rate_ppm| <= AU_RATE_MAX_PPM); bursts/burst_ticks the
      * silent catch-ups asked for, holds the ticks held while far ahead. */
     int32_t err_q8, rate_ppm, rate_min, rate_max;
+    /* client: the host's clock against the tick being admitted, 1/256 ticks
+     * (rnet_rb_driver_set_clock_skew_q8); 0 when the host does not say. */
+    int32_t skew_q8;
     uint32_t settled_since;               /* client: tick the rate loop reached its target (0 = not there) */
     uint32_t resyncs;                     /* desync repairs applied (client) / served (authority) */
     uint32_t bursts, burst_ticks, holds;
@@ -5006,6 +5009,15 @@ int rnet_rb_driver_rate_ppm(const RNetRbDriver *d)
     if (!d || !d->au.on || d->au.authority)
         return 0;
     return (int)d->au.rate_ppm;
+}
+
+void rnet_rb_driver_set_clock_skew_q8(RNetRbDriver *d, int32_t q8)
+{
+    if (!d)
+        return;
+    if (q8 > 1024) q8 = 1024;
+    if (q8 < -1024) q8 = -1024;
+    d->au.skew_q8 = q8;
 }
 
 int rnet_rb_driver_auth_mode(const RNetRbDriver *d)

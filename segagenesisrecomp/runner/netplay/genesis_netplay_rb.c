@@ -709,6 +709,11 @@ int genesis_netplay_rb_rate_ppm(void)
     return g_rb.drv ? rnet_rb_driver_rate_ppm(g_rb.drv) : 0;
 }
 
+void genesis_netplay_rb_set_clock_skew_q8(int q8)
+{
+    if (g_rb.drv) rnet_rb_driver_set_clock_skew_q8(g_rb.drv, (int32_t)q8);
+}
+
 int genesis_netplay_rb_hud_stats(GenesisNetHudStats *out, int reset_window)
 {
     RNetRbHudStats st;

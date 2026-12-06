@@ -14,6 +14,9 @@ void audio_close(void);
 /* Host-device request for the next audio_init; internal emulation/mix rate
  * and WAV capture are unchanged. SDL may negotiate another supported rate. */
 void audio_set_output_rate(int hz);
+/* Tick rate / the console's 59.9227 Hz, for the next audio_init (main.c,
+ * GENESIS_TICK_HZ): the DRC bridge expects that much more sound per second. */
+void audio_set_tick_scale(double scale);
 
 /* Master output volume, 0..100 (settings.ini / launcher). Speaker stream only;
  * the WAV capture tap stays bit-exact. */

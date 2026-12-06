@@ -35,6 +35,7 @@
 #include "backend_decls.h"   /* own decls â€” native builds have no clownmdemu paths */
 #include "genesis_clocks.h"
 #include "frame_pacer.h"
+#include <math.h>
 #include "audio/mixer.h"
 #include "host_wait.h"
 #include "host_stream.h"
@@ -205,7 +206,25 @@ extern void host_pace(int ticks);     /* web_host.js: extra catch-up ticks (auth
 extern void host_rate(int ppm);       /* web_host.js: one tick's share of the rate nudge */
 extern int  host_tick_is_bonus(void); /* web_host.js: this tick is a catch-up extra */
 extern int  host_tick_pending(void);  /* web_host.js: another tick is due in this same rAF */
+extern void host_set_hz(double hz);   /* web_host.js: the tick rate (lever C, GENESIS_TICK_HZ) */
+extern int  host_clock_skew_q8(void); /* web_host.js: ideal clock - this tick, 1/256 ticks */
 #endif
+
+/* The console's own frame rate, 53693175 / (3420 * 262) = 59.9227 Hz: the rate
+ * the sound chips' output assumes (one tick's worth of samples per frame). */
+#define GENESIS_CONSOLE_HZ_NTSC ((double)GENESIS_MASTER_CLOCK_NTSC / (3420.0 * 262.0))
+
+/* Lever C (docs/SMOOTH_PLAY_PLAN.md): GENESIS_TICK_HZ sets the tick rate.
+ * Online rooms run 60 so the ticks meet a 60 or 120 Hz display (and the room
+ * authority's clock is the 60 ticks/s the time sync assumes). 50-70 Hz, else
+ * 0 (not set). The sound follows the rate: its pitch rises with it (60 vs
+ * 59.92: about 2 cents). */
+static double tick_hz_from_env(void)
+{
+    const char *v = getenv("GENESIS_TICK_HZ");
+    double hz = v && *v ? atof(v) : 0.0;
+    return hz >= 50.0 && hz <= 70.0 ? hz : 0.0;
+}
 
 const char *exe_relative(const char *filename)
 {
@@ -4109,6 +4128,10 @@ int main(int argc, char *argv[])
      * PSG never needs resampling; FM is upsampled to this rate. */
     if (!benchmark_frames && !capture_mode) {
         audio_set_output_rate(g_app_config.audio_freq);
+        /* A tick rate other than the console's makes that much more (or less)
+         * sound per second: the DRC bridge's nominal input rate follows, so its
+         * +-0.5 % stays for the clock steering and the sound card. */
+        audio_set_tick_scale(tick_hz_from_env() > 0.0 ? tick_hz_from_env() / GENESIS_CONSOLE_HZ_NTSC : 1.0);
         int audio_status = audio_init(GENESIS_PSG_SAMPLE_RATE_NTSC);
         if (runtime_measure_frames && audio_status != 0) {
             fprintf(stderr, "--measure-runtime requires a working audio device/mixer\n");
@@ -4271,11 +4294,18 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[display] interlace_display=%s\n",
                 s_interlace_display_mode == INTERLACE_DISPLAY_RAW ? "raw" : "tv");
     }
-    /* --target-fps wins over debug.ini, which wins over default 59.94. */
+    /* --target-fps wins over GENESIS_TICK_HZ, then debug.ini, then the
+     * default 59.94. */
     double target_fps = (target_fps_cli > 0.0)     ? target_fps_cli :
+                        (tick_hz_from_env() > 0.0) ? tick_hz_from_env() :
                         (target_fps_from_ini > 0.0) ? target_fps_from_ini :
                                                        (60000.0 / 1001.0);  /* NTSC */
     fprintf(stderr, "[pacer] target frame rate: %.4f fps\n", target_fps);
+#if defined(__EMSCRIPTEN__)
+    /* The browser's clock (web_host.js) keeps the console's 59.9227 Hz unless
+     * the tick rate is set. */
+    if (tick_hz_from_env() > 0.0) host_set_hz(tick_hz_from_env());
+#endif
     {
         /* Performance HUD (F3): settings.ini [video] perf_hud, GENESIS_HUD=0/1 wins. */
         const char *e = getenv("GENESIS_HUD");
@@ -4509,6 +4539,26 @@ session_begin:;
     const Uint64 perf_frequency = SDL_GetPerformanceFrequency();
     FramePacer frame_pacer;
     frame_pacer_init(&frame_pacer, perf_frequency, target_fps);
+    /* Lever C, native (docs/SMOOTH_PLAY_PLAN.md): with vsync on and a display
+     * whose refresh is k x the tick rate within 0.5 % (60 Hz vs 59.94: k = 1,
+     * 120 Hz: k = 2), the pacer runs at refresh / k, so the tick deadlines keep
+     * one place against the vblanks instead of crossing one every 12-17 s (a
+     * stutter while they cross). Checked every 128 ticks (the window may move
+     * to another display). Not online (the peers' clocks would differ) and not
+     * with GENESIS_DISPLAY_LOCK=0. A VRR display needs nothing: with vsync off
+     * the presents follow the pacer and the display follows them. */
+    double pacer_hz = target_fps;
+    const int display_lock_allowed = !(getenv("GENESIS_DISPLAY_LOCK") && getenv("GENESIS_DISPLAY_LOCK")[0] == '0');
+#if !defined(__EMSCRIPTEN__)
+    /* Lever G, native: present a tick's picture as soon as it is drawn and wait
+     * for the next tick's deadline after it (was: wait, then present). The
+     * ticks start at the same times, so input is still read right before each
+     * tick, but its picture reaches the display up to a period sooner.
+     * GENESIS_PRESENT_FIRST=0 restores the old order. */
+    const int present_first = !(getenv("GENESIS_PRESENT_FIRST") && getenv("GENESIS_PRESENT_FIRST")[0] == '0');
+#else
+    const int present_first = 0;   /* the browser presents at the end of its rAF */
+#endif
     PresentationClock presentation_clock={0};
     uint32_t *interpolation_image=NULL;size_t interpolation_capacity=0;
     uint64_t presentation_count=0,interpolation_count=0;
@@ -4551,6 +4601,29 @@ session_begin:;
         if (max_frames && frame_num >= max_frames) break;
 #if GENESIS_HAS_RECOMP_NET
         if (s_offline_after_netplay && frame_num >= s_netplay_match_frames) break;
+#endif
+#if !defined(__EMSCRIPTEN__)
+        if (display_lock_allowed && (frame_num & 127u) == 0u) {
+            double want = target_fps;
+            SDL_DisplayMode dm;
+            const int di = SDL_GetWindowDisplayIndex(window);
+            if (original_vsync && !turbo && !runtime_uncapped && target_fps > 40 && target_fps < 70
+#if GENESIS_HAS_RECOMP_NET
+                && !genesis_netplay_active()
+#endif
+                && di >= 0 && SDL_GetCurrentDisplayMode(di, &dm) == 0 && dm.refresh_rate > 0) {
+                const int k = (int)((double)dm.refresh_rate / target_fps + 0.5);
+                if (k >= 1 && k <= 4 && fabs((double)dm.refresh_rate / (k * target_fps) - 1.0) < 0.005)
+                    want = (double)dm.refresh_rate / k;
+            }
+            if (want != pacer_hz) {
+                fprintf(stderr, "[pacer] display lock: tick rate %.4f Hz (%s)\n", want,
+                        want == target_fps ? "off" : "refresh / k");
+                pacer_hz = want;
+                frame_pacer_init(&frame_pacer, perf_frequency, pacer_hz);
+                perf_hud_set_tick_hz(pacer_hz);
+            }
+        }
 #endif
         Uint64 phase_start=SDL_GetPerformanceCounter();
         Uint64 frame_start=phase_start;
@@ -4961,6 +5034,10 @@ session_begin:;
                 }
             }
             Uint64 admit_poll_start = SDL_GetPerformanceCounter();
+#if defined(__EMSCRIPTEN__)
+            /* The rAF clock against this tick (web_host.js), for the time sync. */
+            if (web_paced) genesis_netplay_set_clock_skew_q8(host_clock_skew_q8());
+#endif
             int admitted_now = genesis_netplay_poll_admit();
             pacer_note_admission(admitted_now, admit_poll_start,
                                  !genesis_netplay_is_spectator());
@@ -5617,7 +5694,7 @@ session_begin:;
             presentation_clock_begin(&presentation_clock,perf_frequency,display_rate,guest_deadline);
             Uint64 at;double phase;
             while(presentation_clock_next(&presentation_clock,guest_deadline,
-                    (double)perf_frequency/target_fps,&at,&phase)) {
+                    (double)perf_frequency/pacer_hz,&at,&phase)) {
                 /* A late draw drops an output deadline rather than queuing
                  * overdue pictures or changing the guest clock. */
                 if(now>at && now-at>(Uint64)((double)perf_frequency/display_rate))continue;
@@ -5690,7 +5767,7 @@ session_begin:;
             Uint64 now=SDL_GetPerformanceCounter();
             perf_hud_note_work(now-frame_start,perf_frequency);
             perf_hud_set_lod(s_lod.enabled?s_lod.level:0);
-            if(!turbo && !runtime_uncapped && now<guest_deadline) {
+            if(!present_first && !turbo && !runtime_uncapped && now<guest_deadline) {
                 const GenesisStage s = gstage_enter(GSTAGE_PACER);
                 genesis_host_wait_until(guest_deadline,perf_frequency);
                 gstage_leave(s);
@@ -5728,6 +5805,11 @@ session_begin:;
         SDL_RenderPresent(renderer);++presentation_count;
         perf_hud_note_present(SDL_GetPerformanceCounter(),perf_frequency);
         gunit_add(GUNIT_PRESENTS, 1);
+        if(present_first && !turbo && !runtime_uncapped && SDL_GetPerformanceCounter()<guest_deadline) {
+            const GenesisStage s = gstage_enter(GSTAGE_PACER);
+            genesis_host_wait_until(guest_deadline,perf_frequency);
+            gstage_leave(s);
+        }
         }
         FRAME_PHASE(8);
 #if defined(__EMSCRIPTEN__)

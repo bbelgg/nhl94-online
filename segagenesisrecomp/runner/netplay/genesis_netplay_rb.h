@@ -75,6 +75,7 @@ void genesis_netplay_rb_print_summary(void);
 
 int genesis_netplay_rb_pace_take(void);
 int genesis_netplay_rb_rate_ppm(void);
+void genesis_netplay_rb_set_clock_skew_q8(int q8);
 struct GenesisNetHudStats;
 int genesis_netplay_rb_hud_stats(struct GenesisNetHudStats *out, int reset_window);
 #endif

@@ -210,7 +210,9 @@ by running slightly fast or slow, not by stalling. The rate limit is ±0.4 %, no
   a raw lead, so clients need not know H.
 - Per-seat `d` is implemented: a guest no longer adopts the host's D. Each seat
   picks its own from its measured link RTT once, about 3 s into the session (still in
-  the menus): RTT <= 60 ms -> 1, <= 140 ms -> 2, else 3. `GENESIS_NET_DELAY` pins it.
+  the menus): RTT <= 45 ms -> 0, <= 60 ms -> 1, <= 140 ms -> 2, else 3 (the measured
+  RTT includes about two ticks of message handling: 33-36 ms on loopback).
+  `GENESIS_NET_DELAY` pins it.
 
 ## 3a. The audio-safe clock (2026-12-04)
 

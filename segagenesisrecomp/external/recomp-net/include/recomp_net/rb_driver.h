@@ -319,6 +319,15 @@ int rnet_rb_driver_pace_take(RNetRbDriver *d);
  * 1 / (1 + v / 1e6) for the next ticks. Always 0 for the authority and outside
  * auth mode. */
 int rnet_rb_driver_rate_ppm(const RNetRbDriver *d);
+/* Auth mode, optional: where the host's tick clock (the one rate_ppm steers)
+ * stands against the tick about to be admitted, in 1/256 ticks, minus its
+ * average. A host whose ticks run on display refreshes (a browser rAF, a
+ * display-locked loop) lets the tick count trail its clock by a fraction of a
+ * tick that changes in steps; the time sync then steers the clock itself,
+ * which it moves smoothly, instead of the stepped count, and its nudges stay
+ * smaller (simulated, a display-locked browser: mean 440 -> 150 ppm). Clamped
+ * to +-4 ticks; call before each admission. */
+void rnet_rb_driver_set_clock_skew_q8(RNetRbDriver *d, int32_t q8);
 int rnet_rb_driver_auth_mode(const RNetRbDriver *d);
 void rnet_rb_driver_finish_frame(RNetRbDriver *d);
 

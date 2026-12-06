@@ -2,6 +2,7 @@
 #include "host_stream.h"
 #include <SDL2/SDL.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Shared clock-domain bridge: persistent band-limited polyphase resampler + a
@@ -142,6 +143,9 @@ static int s_output_rate = 48000;
 void audio_set_extra_source(AudioExtraSource source) { s_extra_source = source; }
 void audio_set_output_rate(int hz)
 { s_output_rate = hz >= 8000 && hz <= 192000 ? hz : 48000; }
+static double s_tick_scale = 1.0;
+void audio_set_tick_scale(double scale)
+{ s_tick_scale = scale > 0.9 && scale < 1.1 ? scale : 1.0; }
 
 int audio_init(int psg_sample_rate)
 {
@@ -184,8 +188,22 @@ int audio_init(int psg_sample_rate)
     rab_config cfg;
     rab_config_defaults(&cfg);
     cfg.channels    = 2;
-    cfg.source_rate = (double)psg_sample_rate; /* internal FM+PSG mix rate */
+    /* internal FM+PSG mix rate, times the tick rate's share (60 Hz ticks
+     * make 0.13 % more of it per second than the console's 59.92) */
+    cfg.source_rate = (double)psg_sample_rate * s_tick_scale;
     cfg.host_rate   = (double)got.freq;         /* device rate (48 kHz) */
+#if defined(__EMSCRIPTEN__)
+    /* Browser (lever G): a 40 ms ring instead of 50. The game pushes a tick's
+     * 16.7 ms at a time and WebAudio pulls the 1024-sample (21 ms) device
+     * buffer, so the fill swings about 20 ms around the target; 40 still keeps
+     * a refresh of margin under a dropped frame. */
+    cfg.target_ms = 40.0;
+#endif
+    {   /* GENESIS_AUDIO_TARGET_MS (20-150) sets the ring target. */
+        const char *t = getenv("GENESIS_AUDIO_TARGET_MS");
+        double ms = t && *t ? atof(t) : 0.0;
+        if (ms >= 20.0 && ms <= 150.0) cfg.target_ms = ms;
+    }
     /* Phase-1 stall concealment: a ~200 ms boot pre-roll hides the cold-start
      * hitch for free (the servo drains the excess down to target over time),
      * and stretch_enable (default 1) conceals brief producer stalls by a
@@ -208,9 +226,9 @@ int audio_init(int psg_sample_rate)
     /* No manual silence prime: the bridge holds output muted until its ring
      * reaches the pre-roll fill, then fades in (clean startup, no edge click). */
     SDL_PauseAudioDevice(s_dev, 0);
-    fprintf(stderr, "[audio] DRC bridge: %d Hz internal -> %d Hz device "
-            "(preroll %.0f ms, conceal %s)\n",
-            psg_sample_rate, got.freq, cfg.preroll_ms,
+    fprintf(stderr, "[audio] DRC bridge: %.0f Hz internal -> %d Hz device "
+            "(target %.0f ms, preroll %.0f ms, conceal %s)\n",
+            cfg.source_rate, got.freq, cfg.target_ms, cfg.preroll_ms,
             cfg.stretch_enable ? "on" : "off");
     return 0;
 }
