@@ -60,7 +60,7 @@ foreach(_hd_planes 0 1)
     add_test(NAME vdp_hd_jobs_${_hd_planes} COMMAND vdp_hd_jobs_${_hd_planes}_test)
 endforeach()
 add_executable(vdp_hd_machine_restore_test runtime/vdp_hd_machine_restore_test.c
-    ../runner/video/genesis_machine.c ../runner/video/genesis_vdp.c ../runner/video/genesis_raster_jobs.c)
+    ../runner/video/genesis_machine.c ../runner/genesis_stage.c ../runner/video/genesis_vdp.c ../runner/video/genesis_raster_jobs.c)
 target_include_directories(vdp_hd_machine_restore_test PRIVATE ../runner/video ../runner ../runner/include ../runner/external/superzazu)
 target_compile_features(vdp_hd_machine_restore_test PRIVATE c_std_11)
 target_compile_definitions(vdp_hd_machine_restore_test PRIVATE GENESIS_HD_JOBS=1 GENESIS_BATCHED_PLANES=1)
@@ -84,12 +84,12 @@ endif()
 add_test(NAME game_video_frame COMMAND game_video_frame_test)
 add_subdirectory(segacd)
 enable_language(CXX)
-add_executable(sim_step_test runtime/sim_step_test.c "${CMAKE_CURRENT_LIST_DIR}/../runner/sim_step.c")
+add_executable(sim_step_test runtime/sim_step_test.c "${CMAKE_CURRENT_LIST_DIR}/../runner/sim_step.c" "${CMAKE_CURRENT_LIST_DIR}/../runner/genesis_stage.c")
 target_include_directories(sim_step_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner" "${CMAKE_CURRENT_LIST_DIR}/../runner/include" "${CMAKE_CURRENT_LIST_DIR}/../runner/external/superzazu" "${CMAKE_CURRENT_LIST_DIR}/../runner/external/clowncommon")
 add_test(NAME sim_step COMMAND sim_step_test)
 
 set(_psg_wrapper "${CMAKE_CURRENT_LIST_DIR}/../runner/audio/sn76489.c")
-add_library(psg_scalar_test_model OBJECT "${_psg_wrapper}")
+add_library(psg_scalar_test_model OBJECT "${RECOMP_SHARED_CORE_ROOT}/sega-psg-core/tests/oracles/genesis/sn76489.c")
 target_include_directories(psg_scalar_test_model PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner" "${CMAKE_CURRENT_LIST_DIR}/../runner/include")
 target_compile_definitions(psg_scalar_test_model PRIVATE GENESIS_PSG_SILENT_SPANS=0)
 foreach(_psg_api init advance write render render_pair set_audition_channels peek_audition samples_available sample_rate reset_leftover save_state load_state cosim_hash rb_save rb_load)
@@ -331,13 +331,8 @@ add_test(NAME input_script_party COMMAND input_script_party_test
     "${CMAKE_CURRENT_LIST_DIR}/runtime/input_script_invalid_a7.input"
     "${CMAKE_CURRENT_LIST_DIR}/runtime/input_script_invalid_restart.input")
 
-add_executable(sonic1_video_test runtime/sonic1_video_test.c
-    "${CMAKE_CURRENT_LIST_DIR}/../sonicthehedgehog/sonic1_video.c")
-target_include_directories(sonic1_video_test PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/../runner"
-    "${CMAKE_CURRENT_LIST_DIR}/../runner/include"
-    "${CMAKE_CURRENT_LIST_DIR}/../sonicthehedgehog")
-add_test(NAME sonic1_video COMMAND sonic1_video_test)
+# Shared GameVideo behavior is covered by game_video_frame_test's neutral
+# synthetic adapter. Title renderers and their tests belong to their titles.
 add_executable(tile_row_test runtime/tile_row_test.c)
 target_include_directories(tile_row_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner")
 add_test(NAME tile_row COMMAND tile_row_test)
@@ -402,6 +397,7 @@ add_test(NAME vdp_sprite_limit COMMAND vdp_sprite_limit_test)
 add_executable(vdp_host_sprite_test runtime/vdp_host_sprite_test.c
     "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_vdp.c"
     "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_machine.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/genesis_stage.c"
     "${CMAKE_CURRENT_LIST_DIR}/../runner/external/superzazu/z80.c")
 target_include_directories(vdp_host_sprite_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner/video"
     "${CMAKE_CURRENT_LIST_DIR}/../runner" "${CMAKE_CURRENT_LIST_DIR}/../runner/external/superzazu")
@@ -409,6 +405,7 @@ add_test(NAME vdp_host_sprite COMMAND vdp_host_sprite_test)
 add_executable(vdp_host_sprite_batched_test runtime/vdp_host_sprite_test.c
     "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_vdp.c"
     "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_machine.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/genesis_stage.c"
     "${CMAKE_CURRENT_LIST_DIR}/../runner/external/superzazu/z80.c")
 target_include_directories(vdp_host_sprite_batched_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner/video"
     "${CMAKE_CURRENT_LIST_DIR}/../runner" "${CMAKE_CURRENT_LIST_DIR}/../runner/external/superzazu")
@@ -431,7 +428,8 @@ add_test(NAME genesis_bus_sram COMMAND genesis_bus_sram_test)
 
 add_executable(genesis_machine_sram_state_test
     runtime/genesis_machine_sram_state_test.c
-    "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_machine.c")
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_machine.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/genesis_stage.c")
 target_include_directories(genesis_machine_sram_state_test PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/../runner"
     "${CMAKE_CURRENT_LIST_DIR}/../runner/video"
@@ -483,6 +481,14 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/recomp-ui/src/recomp_launcher.h")
         "${CMAKE_SOURCE_DIR}/recomp-ui/src")
     add_test(NAME video_mod COMMAND video_mod_test "${CMAKE_CURRENT_BINARY_DIR}/video-mod-test.ini")
 endif()
+
+add_executable(console_capture_test runtime/console_capture_test.c "${CMAKE_CURRENT_LIST_DIR}/../runner/console_capture.c")
+target_include_directories(console_capture_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner")
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(console_capture_test PRIVATE Threads::Threads)
+endif()
+add_test(NAME console_capture COMMAND console_capture_test "${CMAKE_CURRENT_BINARY_DIR}/console-capture-test.txt")
 
 set(RECOMP_SRC "${CMAKE_CURRENT_LIST_DIR}/../recompiler/src")
 add_executable(main_cpu_clock_test runtime/main_cpu_clock_test.c)
@@ -597,3 +603,30 @@ if(GENESIS_ENGINE_WORK_TESTS)
     include("${CMAKE_CURRENT_LIST_DIR}/runtime/engine_work.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/runtime/audio_work.cmake")
 endif()
+
+# The frozen pre-extraction PSG is an independent scalar reference. The live
+# wrapper and matching producer fixtures use the same providers as the game.
+get_property(_integration_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_target IN LISTS _integration_targets)
+  get_target_property(_sources ${_target} SOURCES)
+  if("${_sources}" MATCHES "runner/audio/sn76489[.]c")
+    target_link_libraries(${_target} PRIVATE sega-psg::core)
+  endif()
+  if("${_sources}" MATCHES "replay_writer[.]c")
+    target_link_libraries(${_target} PRIVATE recomp-diagnostics-core::core)
+  endif()
+  if("${_sources}" MATCHES "(host_atomic_file|persist_writer)[.](c|cpp)")
+    target_link_libraries(${_target} PRIVATE recomp-persistence-core::core)
+  endif()
+  if("${_sources}" MATCHES "runner/audio[.]c")
+    target_link_libraries(${_target} PRIVATE recomp-audio::core)
+  endif()
+  if("${_sources}" MATCHES "gamepad[.]c")
+    target_link_libraries(${_target} PRIVATE recomp-input::core)
+  endif()
+  if("${_sources}" MATCHES "mod_transaction[.]c")
+    target_link_libraries(${_target} PRIVATE recomp-mod-core::core)
+  endif()
+endforeach()
+target_link_libraries(frame_pacer_test PRIVATE retro-runtime::presentation)
+target_link_libraries(audio_drc_test PRIVATE recomp-audio::core)

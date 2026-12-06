@@ -139,7 +139,7 @@ static void wire_roundtrip(void)
     RNetDecodedPacket dec;
     RNetOccWire ev[2] = { { 3306u, 2, 0, 1 }, { 4000u, 2, 1, 2 } };
     int n;
-    EXPECT(RNET_WIRE_VERSION == 6u, "wire version is 6");
+    EXPECT(RNET_WIRE_VERSION >= 6u, "wire version is at least 6 (v7 adds the auth seal)");
     n = rnet_proto_encode_occ_event(buf, sizeof buf, MAGIC, 7u, 0, ev, 2);
     EXPECT(n > 0 && rnet_proto_decode(buf, (size_t)n, MAGIC, &dec) == 0, "occ_event round trips");
     EXPECT(dec.type == RNET_PKT_OCC_EVENT && dec.local_slot == 0 && dec.occ_count == 2 &&

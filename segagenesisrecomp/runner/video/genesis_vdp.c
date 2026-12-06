@@ -181,6 +181,16 @@ int gvdp_display_enabled(const GVDP *v){ return MODE2_DISPLAY_ON(v) ? 1 : 0; }
 int gvdp_interlace_double(const GVDP *v){ return MODE4_IM2(v) ? 1 : 0; }
 int gvdp_output_height(const GVDP *v) { return gvdp_screen_height(v) << gvdp_interlace_double(v); }
 
+/* CPU writes that can change a picture, counted while armed (a tick's
+ * logic and active lines, gvdp_picture_writes_arm). Host-side bookkeeping for
+ * display-raster views (multiview.c); not machine state. DMA set-up
+ * registers (15, 19-23) and reg 1's DMA / V-int enable bits do not count. */
+static int      s_pw_armed;
+static uint32_t s_pw_count;
+void     gvdp_picture_writes_arm(int on) { s_pw_armed = on; }
+void     gvdp_picture_writes_reset(void) { s_pw_count = 0; }
+uint32_t gvdp_picture_writes(void)       { return s_pw_count; }
+
 /* ---- VRAM/CRAM/VSRAM word access ------------------------------------------ */
 /* VRAM word write carries the documented byte-swap on odd addresses. */
 static void vram_write_word(GVDP *v, uint16_t addr, uint16_t value)
@@ -320,6 +330,7 @@ static void dma_run_vram_fill_data(GVDP *v, uint16_t value)
 static void maybe_start_dma(GVDP *v)
 {
     if (!(v->code & CODE_DMA_BIT)) return;
+    if (s_pw_armed && MODE2_DMA_ON(v)) s_pw_count++;
     if (!MODE2_DMA_ON(v)) {
         evt_push(v, GVDP_EVT_DMA_SKIP, v->code, v->address, 0, REG_AUTOINC(v),
                  (uint16_t)dma_length(v), dma_source_68k(v), GVDP_SKIP_DMA_OFF);
@@ -351,7 +362,12 @@ static void maybe_start_dma(GVDP *v)
 /* ---- 68K port interface --------------------------------------------------- */
 static void set_register(GVDP *v, unsigned index, uint8_t value)
 {
-    if (index < GVDP_NUM_REGISTERS) v->reg[index] = value;
+    if (index < GVDP_NUM_REGISTERS) {
+        if (s_pw_armed && v->reg[index] != value && index != 15 && (index < 19 || index > 23) &&
+            !(index == 1 && !((v->reg[1] ^ value) & ~0x30u)))
+            s_pw_count++;
+        v->reg[index] = value;
+    }
 }
 
 void gvdp_write_control(GVDP *v, uint16_t value)
@@ -382,6 +398,7 @@ void gvdp_write_control(GVDP *v, uint16_t value)
 void gvdp_write_data(GVDP *v, uint16_t value)
 {
     v->control_pending = 0;
+    if (s_pw_armed) s_pw_count++;
     evt_push(v, GVDP_EVT_DATA, v->code, v->address, value, REG_AUTOINC(v), 0, 0,
              v->dma_fill_pending ? GVDP_SKIP_FILL_TRIGGER : 0);
     if (v->dma_fill_pending) { dma_run_vram_fill_data(v, value); return; }
@@ -698,6 +715,21 @@ void gvdp_set_ws_bar_black(int black) { s_ws_bar_black = black ? 1 : 0; }
  * column where Plane B sampling wraps (511->0) with a shadowed vertical line. */
 static int s_ws_bgdiag = 0;
 void gvdp_set_bgdiag(int on) { s_ws_bgdiag = on; }
+
+void gvdp_present_save(GVDPPresent *p)
+{
+    p->ws_extra = s_ws_extra; p->ws_canvas = s_ws_canvas_w; p->vrows = s_virtual_rows; p->hud = s_virtual_hud;
+    p->abox_on = s_abox_on; p->abox_x0 = s_abox_x0; p->abox_y0 = s_abox_y0; p->abox_w = s_abox_w;
+    p->abox_h = s_abox_h; p->abox_dx = s_abox_dx; p->abox_dy = s_abox_dy;
+    p->bar_black = s_ws_bar_black; p->bgdiag = s_ws_bgdiag;
+}
+void gvdp_present_load(const GVDPPresent *p)
+{
+    s_ws_extra = p->ws_extra; s_ws_canvas_w = p->ws_canvas; s_virtual_rows = p->vrows; s_virtual_hud = p->hud;
+    s_abox_on = p->abox_on; s_abox_x0 = p->abox_x0; s_abox_y0 = p->abox_y0; s_abox_w = p->abox_w;
+    s_abox_h = p->abox_h; s_abox_dx = p->abox_dx; s_abox_dy = p->abox_dy;
+    s_ws_bar_black = p->bar_black; s_ws_bgdiag = p->bgdiag;
+}
 
 int gvdp_active_width(const GVDP *v)
 {

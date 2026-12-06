@@ -3,7 +3,7 @@
 /*
  * genesis_netplay.h -- N-seat netplay facade over recomp-net.
  *
- * Seats: 1..GENESIS_NETPLAY_MAX_SLOTS (12) session slots, each mapped to a
+ * Seats: 1..GENESIS_NETPLAY_MAX_SLOTS (13) session slots, each mapped to a
  * Genesis logical player (0/1 = the two controller ports, 2..11 = adapter
  * players such as the Sonic 2 party or NHL 94's seats 5-12, read through
  * genesis_sim_pad) through slot_port[] (recomp-ui HOST_FIRST policy:
@@ -44,7 +44,11 @@ extern "C" {
 #endif
 
 #define GENESIS_NETPLAY_PAD_BYTES 4
-#define GENESIS_NETPLAY_MAX_SLOTS GENESIS_SIM_MAX_PLAYERS
+/* Session slots: the game's 12 logical players, plus one for a server-hosted
+ * room's match authority (wire slot 0, mapped to no player: slot_port 255).
+ * Every slot -> player use goes through slot_port[] and skips ports past
+ * GENESIS_SIM_MAX_PLAYERS. */
+#define GENESIS_NETPLAY_MAX_SLOTS (GENESIS_SIM_MAX_PLAYERS + 1)
 #define GENESIS_NETPLAY_PAD_MASK  0x0FFFu
 
 typedef enum {
@@ -53,7 +57,9 @@ typedef enum {
     GENESIS_NET_TRANSPORT_LAN   = 2,
     GENESIS_NET_TRANSPORT_HUB   = 3,
     GENESIS_NET_TRANSPORT_RELAY = 4,
-    GENESIS_NET_TRANSPORT_ICE_HUB = 5
+    GENESIS_NET_TRANSPORT_ICE_HUB = 5,
+    /* One WebSocket per player to a relay server (recomp_net/relay.h). */
+    GENESIS_NET_TRANSPORT_WSRELAY = 6
 } GenesisNetTransport;
 
 typedef struct GenesisNetplayConfig {
@@ -69,6 +75,7 @@ typedef struct GenesisNetplayConfig {
     uint32_t session_id;
     char     bind_hostport[64];
     char     peer_hostport[64];
+    char     relay_url[512];   /* wsrelay: ws(s)://host[:port]/relay?t=<ticket> */
     int      transport;        /* GenesisNetTransport */
     int      force_turn;       /* ICE relay-only through the lobby's TURN
                                 * (GENESIS_NET_FORCE_TURN=1; the room's
@@ -111,6 +118,11 @@ int      genesis_netplay_slot_count(void);
 int      genesis_netplay_input_player(void);
 int      genesis_netplay_is_host(void);
 uint32_t genesis_netplay_sim_tick(void);
+/* Rollback replays (each follows a remote input that differed from its
+ * prediction), cumulative for the match; 0 offline and in delay-sync.
+ * Presentation code compares it between frames to tell a corrected
+ * timeline from ordinary motion. */
+uint32_t genesis_netplay_corrections(void);
 uint32_t genesis_netplay_session_id(void);
 const char *genesis_netplay_transport_name(void);
 
@@ -123,6 +135,9 @@ void genesis_netplay_shutdown(void);
 int  genesis_netplay_needs_local_sample(void);
 void genesis_netplay_stage_local(uint16_t buttons);
 int  genesis_netplay_poll_admit(void);
+/* Auth mode time sync: ticks to run ahead (> 0) or hold back (< 0); taken. */
+int  genesis_netplay_pace_take(void);
+int  genesis_netplay_rate_ppm(void);   /* auth: tick-rate nudge, ppm */
 void genesis_netplay_wait_recv(int timeout_ms);
 void genesis_netplay_finish_frame(void);
 
@@ -250,6 +265,32 @@ int  genesis_netplay_sram_writes_allowed(void);
 
 /* Diagnostics. */
 void genesis_netplay_print_summary(void);
+
+/* Live numbers for the performance HUD (runner/perf_hud.c). Counters are
+ * cumulative for the match; the HUD differences them over its own window.
+ * Returns 0 (and zeroes *out) when no rollback session runs. */
+typedef struct GenesisNetHudStats {
+    int auth, authority, spectator;
+    int slots, local_slot;
+    uint32_t rtt_ms, jitter_ms;   /* client: to the match host; host: median guest */
+    uint32_t delay, H, P;         /* own input delay; seal horizon (host only); prediction cap */
+    int32_t slack;                /* own rows' ticks before the seal; -128 = unknown */
+    int32_t rate_ppm;
+    uint32_t rollbacks, depth_win_max;
+    uint64_t depth_sum, resim_ticks, replay_us;
+    uint32_t subs_own, subs_total;
+    uint32_t holds, bursts, burst_ticks, resyncs, desyncs;
+} GenesisNetHudStats;
+int genesis_netplay_hud_stats(GenesisNetHudStats *out, int reset_window);
+
+/* Link status lines on stderr, for player diagnostics (captured by
+ * runner/console_capture.c into the Online diagnostics file). Call once per
+ * main-loop pass with whether this pass admitted a tick. Always printed:
+ * "link up" with the time to the first admitted tick, a status line every
+ * second while the first tick has not been admitted (the black screen after
+ * Play), and every second during a stall over one second. `periodic` adds a
+ * status line every 10 s during play. */
+void genesis_netplay_link_status(int admitted, int periodic);
 
 #ifdef __cplusplus
 }

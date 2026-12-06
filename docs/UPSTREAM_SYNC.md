@@ -9,7 +9,7 @@ newest upstream, building, testing, and only then switching over.
 |---|---|---|
 | `NHL94Recomp` (this repo) | `feat/netplay` | `origin/master` (Mhopkinsinc/NHL94Recomp) |
 | `segagenesisrecomp` | `nhl94-rollback` | `upstream/master` (mstan/segagenesisrecomp) |
-| `segagenesisrecomp/external/recomp-net` | `nhl94-no-signin` | `origin/main` (its own tip, see `follow-tip.txt`) |
+| `segagenesisrecomp/external/recomp-net` | `auth-netcode` | `origin/main` (its own tip, see `follow-tip.txt`) |
 | `segagenesisrecomp/external/m68k-recomp-core` | `nhl94-rollback` | the commit the upstream engine pins |
 | `segagenesisrecomp/external/rbengine`, `z80-recomp-core` | none (no changes) | the commit the upstream engine pins |
 | `recomp-ui` | `nhl94-no-signin` | `origin/master` (RetroPortingToolKit/recomp-ui) |

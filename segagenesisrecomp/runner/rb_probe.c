@@ -52,11 +52,17 @@
 /* Cost of the rollback primitives, measured on every probe pass (the
  * capability matrix's "snapshot fast path" row). */
 #include <SDL2/SDL.h>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+/* SDL's performance counter has 1 ms resolution on Emscripten. */
+static double now_ms(void) { return emscripten_get_now(); }
+#else
 static double now_ms(void)
 {
     return (double)SDL_GetPerformanceCounter() * 1000.0 /
            (double)SDL_GetPerformanceFrequency();
 }
+#endif
 #define RB_PROBE_TIMES 8192
 typedef struct { double v[RB_PROBE_TIMES]; unsigned n; } TimeSet;
 static TimeSet s_t_save, s_t_load, s_t_digest, s_t_tick;
@@ -121,7 +127,7 @@ int rb_probe_armed(void)
 
 /* ---- carrier finders ------------------------------------------------------- */
 
-#if defined(__linux__) && defined(__GNUC__)
+#if defined(__linux__) && defined(__GNUC__) && !defined(__ANDROID__)
 #define RB_PROBE_HAVE_IMAGE 1
 extern char __data_start[], _edata[], __bss_start[], _end[];
 static uint8_t *s_img;
@@ -307,8 +313,20 @@ void rb_probe_post_tick(void)
     else fprintf(stderr, "rb_probe: pass=%u tick=%u depth=%d OK\n", pass, at, s_depth);
 }
 
+#if defined(__EMSCRIPTEN__)
+void fiber_wasm_report(void);   /* fiber_compat_emscripten.inc (spike) */
+#endif
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+/* Browser: main never returns, so the page asks for the summary
+ * (Module.ccall('rb_probe_summary')); it is cumulative. */
+EMSCRIPTEN_KEEPALIVE
+#endif
 void rb_probe_summary(void)
 {
+#if defined(__EMSCRIPTEN__)
+    fiber_wasm_report();
+#endif
     if (s_period <= 0) return;
     tset_print("save", &s_t_save);
     tset_print("load", &s_t_load);

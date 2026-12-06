@@ -98,6 +98,10 @@ void genesis_sim_input_restore(const GenesisSimInput *in);
 
 /* Ticks completed since process start / the last genesis_sim_reset(). */
 uint32_t genesis_sim_tick_count(void);
+/* CPU writes that could change the picture (gvdp_picture_writes) made by the
+ * last non-speculative tick before its last active line: the game draws
+ * from its main loop in this scene (multiview.c display rasters). */
+uint32_t genesis_sim_last_picture_writes(void);
 void     genesis_sim_set_tick_count(uint32_t n);
 
 #ifdef __cplusplus

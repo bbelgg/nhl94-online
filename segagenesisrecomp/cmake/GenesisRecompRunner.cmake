@@ -26,6 +26,9 @@
 # game repository can migrate.
 
 include_guard(GLOBAL)
+include("${CMAKE_CURRENT_LIST_DIR}/GenesisBuildProfile.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/GenesisRecompWindows.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/SharedCoreIntegration.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/GenesisRecompZ80.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/GenesisRecompOptimization.cmake")
 option(GENESIS_FM_BLOCK_SAMPLES "Batch faithful FM samples between register writes" ON)
@@ -50,12 +53,15 @@ endif()
 
 set(GENESIS_RUNNER_CORE_SOURCES
     main.c
+    android_host.c
+    genesis_stage.c
     host_wait.c
     sim_step.c
     engine_worker.c
     host_stream.c
     host_atomic_file.c
     persist_writer.c
+    mod_transaction.c
     rb_state.c
     rb_capture.c
     rb_probe.c
@@ -63,11 +69,14 @@ set(GENESIS_RUNNER_CORE_SOURCES
     local_states.c
     load_hold.c
     overlay_draw.c
+    perf_hud.c
     audio.c
     glue.c
     runtime_evidence.c
     diagnostic_replay.c
     replay_writer.c
+    console_capture.c
+    online_diagnostics.c
     fiber_compat.c
     crash_report.c
     input_script.c
@@ -86,6 +95,7 @@ set(GENESIS_RUNNER_CORE_SOURCES
     audio/mixer.c
     audio/observability.c
     audio/audio_shadow.c
+    sound/clone_driver_runtime.c
     audio/fm_shadow.cpp
     video/color_lut.c
     video/genesis_raster_jobs.c
@@ -101,7 +111,9 @@ set(GENESIS_RUNNER_CORE_SOURCES
 # and is listed by every consumer; a consumer lacking one of those is a
 # deliberate divergence the reconciler must not paper over.
 set(GENESIS_RUNNER_RECONCILED_SOURCES
+    android_host.c
     rb_capture.c
+    genesis_stage.c
     host_wait.c
     cosim_state.c
     sim_step.c
@@ -109,22 +121,24 @@ set(GENESIS_RUNNER_RECONCILED_SOURCES
     host_stream.c
     host_atomic_file.c
     persist_writer.c
+    mod_transaction.c
     rb_state.c
     rb_probe.c
     multiview.c
     local_states.c
     load_hold.c
     overlay_draw.c
+    perf_hud.c
     runtime_evidence.c
     diagnostic_replay.c
-    replay_writer.c)
-list(APPEND GENESIS_RUNNER_RECONCILED_SOURCES video/genesis_raster_jobs.c video/genesis_hd_gpu.c)
+    replay_writer.c
+    console_capture.c
+    online_diagnostics.c)
+list(APPEND GENESIS_RUNNER_RECONCILED_SOURCES video/genesis_raster_jobs.c video/genesis_hd_gpu.c sound/clone_driver_runtime.c)
 
 function(genesisrecomp_runner_sources out_var)
     cmake_parse_arguments(GRS "" "TRACE;REVERSE_DEBUG" "" ${ARGN})
-    if(NOT DEFINED GRS_TRACE)
-        set(GRS_TRACE ON)
-    endif()
+    set(GRS_TRACE "${GENESIS_DEBUG_RINGS}")
     set(_root "${GENESIS_RUNNER_ENGINE_ROOT}/runner")
     set(_list "")
     foreach(_s IN LISTS GENESIS_RUNNER_CORE_SOURCES)
@@ -148,6 +162,10 @@ endfunction()
 function(genesisrecomp_runner_target target)
     genesisrecomp_z80_target(${target})
     target_compile_definitions(${target} PRIVATE
+        GENESIS_BUILD_PROFILE="${GENESIS_BUILD_PROFILE}"
+        GENESIS_EXECUTION_PROFILE="${GENESIS_EXECUTION_PROFILE}"
+        GENESIS_LLE_BUILD=$<STREQUAL:${GENESIS_EXECUTION_PROFILE},lle>
+        GENESIS_QA_STOP=$<STREQUAL:${GENESIS_EXECUTION_PROFILE},qa-stop>
         GENESIS_HD_JOBS=1
         GENESIS_FM_BLOCK_SAMPLES=$<BOOL:${GENESIS_FM_BLOCK_SAMPLES}>
         GENESIS_FAST_RB_DIGEST=$<BOOL:${GENESIS_FAST_RB_DIGEST}>
@@ -158,7 +176,8 @@ function(genesisrecomp_runner_target target)
         return()
     endif()
     set_property(TARGET ${target} PROPERTY GENESIS_RUNNER_REQUIREMENTS ON)
-    target_link_libraries(${target} PRIVATE retcomm_rbengine)
+    set_property(TARGET ${target} PROPERTY RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    target_link_libraries(${target} PRIVATE retcomm_rbengine recomp-audio::core recomp-persistence-core::core recomp-input::core sega-psg::core retro-runtime::presentation recomp-diagnostics-core::core recomp-mod-core::core)
     if(WIN32)
         target_link_libraries(${target} PRIVATE ws2_32)
     endif()
@@ -250,7 +269,7 @@ function(_genesisrecomp_reconcile_runner_targets)
     get_property(_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
     foreach(_t IN LISTS _targets)
         get_target_property(_type ${_t} TYPE)
-        if(NOT _type STREQUAL "EXECUTABLE")
+        if(NOT _type STREQUAL "EXECUTABLE" AND NOT _type STREQUAL "SHARED_LIBRARY")
             continue()
         endif()
         get_target_property(_srcs ${_t} SOURCES)
@@ -276,6 +295,9 @@ function(_genesisrecomp_reconcile_runner_targets)
         endforeach()
         genesisrecomp_runner_target(${_t})
         genesisrecomp_native_optimization(${_t})
+        if(MINGW)
+            genesisrecomp_windows_runtime(${_t})
+        endif()
         if(_added)
             string(REPLACE ";" ", " _added_s "${_added}")
             message(STATUS "genesis runner: ${_t} did not list ${_added_s}; added "
@@ -291,3 +313,12 @@ if(NOT _genesis_runner_deferred)
     cmake_language(DEFER CALL _genesisrecomp_reconcile_runner_targets)
 endif()
 unset(_genesis_runner_deferred)
+
+# Android loads the same runner as an SDL library. Desktop uses an executable.
+function(genesisrecomp_add_program target)
+    if(ANDROID)
+        add_library(${target} SHARED ${ARGN})
+    else()
+        add_executable(${target} ${ARGN})
+    endif()
+endfunction()

@@ -70,6 +70,40 @@ recomp_target_launcher_ui(recomp-ui-launcher CONSOLE all)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(recomp-ui-file-types-test tests/launcher_file_types_test.c)
+    target_include_directories(recomp-ui-file-types-test PRIVATE src/common)
+    add_test(NAME recomp-ui-file-types COMMAND recomp-ui-file-types-test)
+    if(WIN32)
+        add_executable(recomp-ui-file-filter-test tests/launcher_file_filter_test.c src/common/launcher_files.c)
+        target_include_directories(recomp-ui-file-filter-test PRIVATE src/common src)
+        add_test(NAME recomp-ui-file-filter COMMAND recomp-ui-file-filter-test)
+    endif()
+    foreach(_filter_test recomp-ui-file-types-test recomp-ui-file-filter-test)
+        if(TARGET ${_filter_test})
+            if(MSVC)
+                target_compile_options(${_filter_test} PRIVATE /UNDEBUG)
+            else()
+                target_compile_options(${_filter_test} PRIVATE -UNDEBUG)
+            endif()
+        endif()
+    endforeach()
+endif()
+add_executable(recomp-ui-input-report tools/input_report.c src/common/launcher_input_report.c)
+target_include_directories(recomp-ui-input-report PRIVATE src src/common)
+target_compile_definitions(recomp-ui-input-report PRIVATE ${RUI_SDL_DEFS})
+target_link_libraries(recomp-ui-input-report PRIVATE ${RUI_SDL_TARGET})
+if(BUILD_TESTING)
+    add_executable(recomp-ui-input-report-test tests/launcher_input_report_test.c src/common/launcher_input_report.c)
+    target_include_directories(recomp-ui-input-report-test PRIVATE src src/common)
+    target_compile_definitions(recomp-ui-input-report-test PRIVATE ${RUI_SDL_DEFS})
+    target_link_libraries(recomp-ui-input-report-test PRIVATE ${RUI_SDL_TARGET})
+    if(MSVC)
+        target_compile_options(recomp-ui-input-report-test PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(recomp-ui-input-report-test PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME recomp-ui-input-report COMMAND recomp-ui-input-report-test
+        "${CMAKE_CURRENT_BINARY_DIR}/input-report-test.jsonl")
     if(EXISTS "${RECOMP_UI_PSXRECOMP_ROOT}/recompiler/src/player_settings.h")
         add_executable(recomp-ui-psx-settings-draw tests/psx_settings_draw_test.cpp)
         target_link_libraries(recomp-ui-psx-settings-draw PRIVATE ${RUI_SDL_TARGET} ${RUI_GL_LIBS})
@@ -129,10 +163,32 @@ if(BUILD_TESTING)
     target_include_directories(recomp-ui-launcher-debug-pending-test PRIVATE src src/common)
     target_compile_definitions(recomp-ui-launcher-debug-pending-test PRIVATE ${RUI_SDL_DEFS})
     target_link_libraries(recomp-ui-launcher-debug-pending-test PRIVATE ${RUI_SDL_TARGET} ${RUI_GL_LIBS})
-    foreach(_rui_pending_case wait model launch)
+    foreach(_rui_pending_case wait model launch netplay netplay-refused netplay-unavailable netplay-launched netplay-sync-launch)
         add_test(NAME recomp-ui-launcher-debug-pending-${_rui_pending_case}
             COMMAND $<TARGET_FILE:recomp-ui-launcher-debug-pending-test> ${_rui_pending_case})
     endforeach()
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    add_executable(recomp-ui-launcher-tab-strip-test
+        tests/launcher_player_tabs_strip_test.cpp
+        src/third_party/imgui/imgui.cpp src/third_party/imgui/imgui_draw.cpp
+        src/third_party/imgui/imgui_tables.cpp src/third_party/imgui/imgui_widgets.cpp)
+    target_include_directories(recomp-ui-launcher-tab-strip-test PRIVATE
+        src/common/backends/imgui src/third_party/imgui)
+    target_compile_features(recomp-ui-launcher-tab-strip-test PRIVATE cxx_std_17)
+    add_test(NAME recomp-ui-launcher-tab-strip
+        COMMAND $<TARGET_FILE:recomp-ui-launcher-tab-strip-test>)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME recomp-ui-netplay-start
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/netplay_start_test.py
+                --compiler ${CMAKE_CXX_COMPILER})
+        add_test(NAME recomp-ui-netplay-local-seat
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/netplay_local_seat_test.py
+                --compiler ${CMAKE_CXX_COMPILER})
+        add_test(NAME recomp-ui-netplay-chat-unread
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/netplay_chat_unread_test.py
+                --compiler ${CMAKE_CXX_COMPILER})
+    endif()
 
     # Real desktop/backend evidence is opt-in, not a headless CI requirement.
     add_executable(recomp-ui-worker-commit-probe EXCLUDE_FROM_ALL
@@ -582,6 +638,34 @@ if(BUILD_TESTING)
         NAME recomp-ui-launcher-cycle-labels
         COMMAND $<TARGET_FILE:recomp-ui-launcher-cycle-labels-test>)
 
+    add_executable(recomp-ui-launcher-presets-test
+        tests/launcher_presets_test.c
+        src/common/crc32.c
+        src/common/sha1.c
+        src/common/sha256.c
+        src/common/ips_patch.c
+        src/consoles/psx/memcard_format.c)
+    target_include_directories(recomp-ui-launcher-presets-test PRIVATE
+        src src/common src/consoles/psx)
+    target_link_libraries(recomp-ui-launcher-presets-test PRIVATE ${RUI_SDL_TARGET})
+    add_test(
+        NAME recomp-ui-launcher-presets
+        COMMAND $<TARGET_FILE:recomp-ui-launcher-presets-test>)
+
+    add_executable(recomp-ui-launcher-custom-content-test
+        tests/launcher_custom_content_test.c
+        src/common/crc32.c
+        src/common/sha1.c
+        src/common/sha256.c
+        src/common/ips_patch.c
+        src/consoles/psx/memcard_format.c)
+    target_include_directories(recomp-ui-launcher-custom-content-test PRIVATE
+        src src/common src/consoles/psx)
+    target_link_libraries(recomp-ui-launcher-custom-content-test PRIVATE ${RUI_SDL_TARGET})
+    add_test(
+        NAME recomp-ui-launcher-custom-content
+        COMMAND $<TARGET_FILE:recomp-ui-launcher-custom-content-test>)
+
     # First-run wizard: staging a retail BIOS that has no linked backend.
     # Same include-the-TU shape as the discs test above.
     add_executable(recomp-ui-launcher-setup-bios-test
@@ -758,6 +842,18 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:recomp-ui-launcher-cover-test>
                 ${CMAKE_CURRENT_BINARY_DIR})
 
+    if(UNIX AND NOT APPLE AND NOT ANDROID)
+        add_executable(recomp-ui-launcher-cover-api24-test tests/launcher_cover_test.c)
+        target_include_directories(recomp-ui-launcher-cover-api24-test PRIVATE src src/common)
+        target_compile_definitions(recomp-ui-launcher-cover-api24-test PRIVATE
+            LAUNCHER_COVER_TEST_API24=1 __ANDROID__=1 __ANDROID_API__=24)
+        target_link_libraries(recomp-ui-launcher-cover-api24-test PRIVATE Threads::Threads)
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cover-api24")
+        add_test(NAME recomp-ui-launcher-cover-api24
+            COMMAND $<TARGET_FILE:recomp-ui-launcher-cover-api24-test>
+                    "${CMAKE_CURRENT_BINARY_DIR}/cover-api24")
+    endif()
+
     # The title's own folder and the cover template as the model holds them.
     add_executable(recomp-ui-launcher-user-dir-test
         tests/launcher_user_dir_test.c
@@ -774,19 +870,6 @@ if(BUILD_TESTING)
     add_test(NAME recomp-ui-launcher-user-dir
              COMMAND $<TARGET_FILE:recomp-ui-launcher-user-dir-test>
                      "${CMAKE_CURRENT_BINARY_DIR}/user-dir-test")
-
-    # The desktop icon file: the square picture, the .ico and the .png as
-    # written, and the save icon read from a memory-card image the test
-    # builds itself.
-    add_executable(recomp-ui-launcher-icon-test
-        tests/launcher_icon_test.c
-        src/common/launcher_icon.c
-        src/common/crc32.c)
-    target_include_directories(recomp-ui-launcher-icon-test PRIVATE src src/common)
-    add_test(
-        NAME recomp-ui-launcher-icon
-        COMMAND $<TARGET_FILE:recomp-ui-launcher-icon-test>
-                ${CMAKE_CURRENT_BINARY_DIR})
 
     add_executable(recomp-ui-launcher-mouse-source-test
         tests/launcher_mouse_source_test.c src/common/crc32.c src/common/sha1.c
@@ -842,6 +925,17 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:recomp-ui-psx-start-from-test>
                 ${CMAKE_CURRENT_BINARY_DIR})
 
+    add_executable(recomp-ui-launcher-pak-kind-test
+        tests/launcher_pak_kind_test.c
+        src/common/crc32.c src/common/sha1.c src/common/sha256.c
+        src/common/ips_patch.c src/consoles/psx/memcard_format.c)
+    target_include_directories(recomp-ui-launcher-pak-kind-test PRIVATE
+        src src/common src/consoles/psx)
+    target_link_libraries(recomp-ui-launcher-pak-kind-test PRIVATE ${RUI_SDL_TARGET})
+    target_compile_definitions(recomp-ui-launcher-pak-kind-test PRIVATE ${RUI_SDL_DEFS})
+    add_test(NAME recomp-ui-launcher-pak-kind
+             COMMAND $<TARGET_FILE:recomp-ui-launcher-pak-kind-test>)
+
     # Memory-card slot facts the Save panel paints: block-usage source order
     # (real inspect beats placeholder; a wired inspector never shows a made-up
     # pattern) and the tri-state enabled flag. Includes launcher_model.c like
@@ -859,6 +953,26 @@ if(BUILD_TESTING)
     add_test(
         NAME recomp-ui-launcher-memcard
         COMMAND $<TARGET_FILE:recomp-ui-launcher-memcard-test>)
+
+    # Host-managed memory cards (SAVE_HOST_MEMCARD): a host without the
+    # optional Enabled switch / inspector keeps the earlier model; with them,
+    # the PlayStation meaning of enabled/disabled/empty and the launch check.
+    add_executable(recomp-ui-launcher-host-card-test
+        tests/launcher_host_card_test.c
+        src/common/crc32.c
+        src/common/sha1.c
+        src/common/sha256.c
+        src/common/ips_patch.c
+        src/consoles/psx/memcard_format.c)
+    target_include_directories(recomp-ui-launcher-host-card-test PRIVATE
+        src src/common src/consoles/psx)
+    target_link_libraries(recomp-ui-launcher-host-card-test PRIVATE ${RUI_SDL_TARGET})
+    set_target_properties(recomp-ui-launcher-host-card-test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/launcher-host-card-test")
+    add_test(NAME recomp-ui-launcher-host-card
+             COMMAND $<TARGET_FILE:recomp-ui-launcher-host-card-test>)
+    set_tests_properties(recomp-ui-launcher-host-card PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/launcher-host-card-test")
 
     # SNES first-launch input defaults: a gamepad slot with no GUID binds the
     # live pad (so the Input source box names it instead of reading "Gamepad"),
@@ -899,6 +1013,15 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME recomp-ui-cdi-profile COMMAND recomp-ui-cdi-profile-test)
 
+    add_executable(recomp-ui-3ds-profile-test tests/3ds_profile_test.c)
+    target_include_directories(recomp-ui-3ds-profile-test PRIVATE src src/common)
+    if(MSVC)
+        target_compile_options(recomp-ui-3ds-profile-test PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(recomp-ui-3ds-profile-test PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME recomp-ui-3ds-profile COMMAND recomp-ui-3ds-profile-test)
+
     add_executable(recomp-ui-nds-profile-test
         tests/nds_profile_test.c)
     target_include_directories(recomp-ui-nds-profile-test PRIVATE
@@ -911,10 +1034,29 @@ if(BUILD_TESTING)
     target_include_directories(recomp-ui-gb-profile-test PRIVATE src src/common)
     add_test(NAME recomp-ui-gb-profile COMMAND $<TARGET_FILE:recomp-ui-gb-profile-test>)
 
+    add_executable(recomp-ui-smsgg-profile-test tests/smsgg_profile_test.c)
+    target_include_directories(recomp-ui-smsgg-profile-test PRIVATE src src/common)
+    add_test(NAME recomp-ui-smsgg-profile COMMAND $<TARGET_FILE:recomp-ui-smsgg-profile-test>)
+
     add_executable(recomp-ui-3do-profile-test tests/3do_profile_test.c)
     target_include_directories(recomp-ui-3do-profile-test PRIVATE src src/common)
     add_test(NAME recomp-ui-3do-profile COMMAND $<TARGET_FILE:recomp-ui-3do-profile-test>)
     set_tests_properties(recomp-ui-3do-profile PROPERTIES TIMEOUT 0)
+    add_executable(recomp-ui-dreamcast-profile-test tests/dreamcast_profile_test.c)
+    target_include_directories(recomp-ui-dreamcast-profile-test PRIVATE src src/common)
+    add_test(NAME recomp-ui-dreamcast-profile COMMAND $<TARGET_FILE:recomp-ui-dreamcast-profile-test>)
+
+    add_executable(recomp-ui-pad-binds-clear-test
+        tests/pad_binds_explicit_clear_test.c src/common/launcher_input.c
+        src/common/pad_binds.c)
+    target_include_directories(recomp-ui-pad-binds-clear-test PRIVATE src src/common)
+    target_compile_definitions(recomp-ui-pad-binds-clear-test PRIVATE ${RUI_SDL_DEFS})
+    target_link_libraries(recomp-ui-pad-binds-clear-test PRIVATE ${RUI_SDL_TARGET})
+    add_test(NAME recomp-ui-pad-binds-clear
+             COMMAND $<TARGET_FILE:recomp-ui-pad-binds-clear-test>
+                     "${CMAKE_CURRENT_BINARY_DIR}/pad-binds-clear-input.ini")
+    set_tests_properties(recomp-ui-pad-binds-clear PROPERTIES ENVIRONMENT
+        "SDL_JOYSTICK_HIDAPI=0;SDL_JOYSTICK_RAWINPUT=0;SDL_JOYSTICK_WGI=0;SDL_XINPUT_ENABLED=0;SDL_DIRECTINPUT_ENABLED=0")
 
     add_executable(recomp-ui-assist-pad-capture-test
         tests/launcher_assist_pad_capture_test.c
@@ -980,6 +1122,16 @@ if(BUILD_TESTING)
         src/common/ips_patch.c src/consoles/psx/memcard_format.c)
     target_include_directories(recomp-ui-netplay-view-test PRIVATE src src/common src/consoles/psx)
     add_test(NAME recomp-ui-netplay-view COMMAND $<TARGET_FILE:recomp-ui-netplay-view-test>)
+    add_executable(recomp-ui-netplay-delay-test tests/netplay_delay_test.c)
+    target_include_directories(recomp-ui-netplay-delay-test PRIVATE src/common)
+    add_test(NAME recomp-ui-netplay-delay COMMAND $<TARGET_FILE:recomp-ui-netplay-delay-test>)
+    add_executable(recomp-ui-sram-import-test tests/launcher_sram_import_test.c
+        src/common/launcher_model.c src/common/crc32.c src/common/sha1.c
+        src/common/sha256.c src/common/ips_patch.c src/consoles/psx/memcard_format.c)
+    target_include_directories(recomp-ui-sram-import-test PRIVATE src src/common src/consoles/psx)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sram-import-fixtures")
+    add_test(NAME recomp-ui-sram-import COMMAND recomp-ui-sram-import-test
+        "${CMAKE_CURRENT_BINARY_DIR}/sram-import-fixtures")
     target_include_directories(recomp-ui-launcher-model-cache-test PRIVATE
         src src/common src/consoles/psx)
     # Readers also probe beside their executable. Keep them out of the setup

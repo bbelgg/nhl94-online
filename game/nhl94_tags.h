@@ -36,5 +36,9 @@ void nhl94_tags_view_capture(int view);
 
 /* GameSpec.present_overlay (view_index -1 = the main frame). */
 void nhl94_tags_present_overlay(uint32_t *pixels, int w, int h, int stride, int view_index);
+/* The same for a high-refresh view picture (nhl94_view.c): each tag moved by
+ * the screen shift (sdx, sdy; +y down) its object's sprites got. */
+void nhl94_tags_present_overlay_shifted(uint32_t *pixels, int w, int h, int stride, int view_index,
+                                        const int *sdx, const int *sdy, int nobj);
 
 #endif

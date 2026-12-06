@@ -231,6 +231,14 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
     let config = Config::from_env().context("invalid configuration")?;
+    if config.server_host_available {
+        info!(
+            launcher = config.host_launcher.as_deref().unwrap_or(""),
+            "server-hosted rooms: available"
+        );
+    } else {
+        info!(why = %config.server_host_note, "server-hosted rooms: not available");
+    }
     let db_url = config.effective_database_url();
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
@@ -275,10 +283,12 @@ async fn main() -> anyhow::Result<()> {
         config: Arc::new(config.clone()),
         rooms: Arc::new(Mutex::new(RoomRegistry::default())),
         signals: Arc::new(Mutex::new(SignalStore::default())),
+        ws_relay: recomp_net_server::ws_relay::RelayHub::default(),
         ws_lobby: recomp_net_server::ws_lobby::WsLobbyHub::with_geoip(
             config.geoip_db_path.as_deref(),
         )
-        .with_require_login(config.discord_required),
+        .with_require_login(config.discord_required)
+        .with_server_host(config.server_host_available),
         debug: debug_cli,
     };
 
@@ -369,6 +379,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .merge(routes::api_router())
         .merge(recomp_net_server::ws_lobby::ws_router())
+        .merge(recomp_net_server::ws_relay::relay_router())
         .layer(prometheus_layer)
         .with_state(state);
 
@@ -387,6 +398,12 @@ async fn main() -> anyhow::Result<()> {
 
     info!(%addr, "listening");
     info!("usage: GET /stats  GET /stats/ui  GET /metrics");
+    /* No Nagle: the match relay (ws_relay.rs) moves one small frame per
+     * datagram, and a 40 ms coalescing delay is most of an input deadline. */
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),

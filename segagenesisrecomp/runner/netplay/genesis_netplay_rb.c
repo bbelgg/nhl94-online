@@ -25,6 +25,7 @@
  * device stream is never rewound. resim_begin/end only bracket that.
  */
 #include "genesis_netplay_rb.h"
+#include "genesis_netplay.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -58,6 +59,7 @@ static struct {
 #define RB_COST_N 16384
 typedef struct { uint32_t us[RB_COST_N]; uint32_t n; uint64_t total; } RbCost;
 static RbCost s_cost_live, s_cost_replay, s_cost_save, s_cost_load;
+static uint64_t s_replay_us_total;   /* every replayed tick's cost (HUD) */
 static void cost_add(RbCost *c, uint32_t us) { c->total++; if (c->n < RB_COST_N) c->us[c->n++] = us; }
 static int u32cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return (x > y) - (x < y); }
 static void cost_pct(RbCost *c, uint32_t *p50, uint32_t *p99)
@@ -101,13 +103,41 @@ static const RbeSnapVTable g_snap_vt = { NULL, NULL, rb_snap_deserialize };
 static uint64_t rb_now_us(void);
 /* Timed: the ring path as the driver uses it (serialize into unpublished capacity,
  * ring store / ring peek + restore), NETPLAY_FIELDS snap_save/snap_load. */
+/* Validation (GENESIS_NET_RB_CORRUPT=<seat>:<tick>:<wram offset hex>): on that
+ * seat, flip one work-RAM byte every time tick is admitted (live or replayed),
+ * so the machine really diverges from everyone else's -- the case the desync
+ * detector and the auth repair exist for. A repair that is adopted ends it. */
+static void rb_pin_note_capture(uint32_t t);
+extern uint8_t g_ram[65536];   /* host_state.h (not self-contained) */
+static int s_corrupt_seat = -1, s_corrupt_done;
+static uint32_t s_corrupt_tick, s_corrupt_addr;
+
+static void rb_corrupt_parse(void)
+{
+    const char *v = getenv("GENESIS_NET_RB_CORRUPT");
+    unsigned seat = 0, tick = 0, addr = 0;
+    s_corrupt_seat = -1;
+    s_corrupt_done = 0;
+    if (v && sscanf(v, "%u:%u:%x", &seat, &tick, &addr) == 3 &&
+        g_rb.b.local_slot && seat == (unsigned)*g_rb.b.local_slot) {
+        s_corrupt_seat = (int)seat;
+        s_corrupt_tick = tick;
+        s_corrupt_addr = addr & 0xffffu;
+        fprintf(stderr, "genesis_netplay: VALIDATION: corrupting wram[%04x] at tick %u on this seat\n",
+                (unsigned)s_corrupt_addr, (unsigned)s_corrupt_tick);
+    }
+}
+
 static int h_snap_save(void *c, uint32_t t)
 {
     (void)c;
+    if (s_corrupt_seat >= 0 && !s_corrupt_done && t == s_corrupt_tick)
+        g_ram[s_corrupt_addr] ^= 0x5au;
     if (!g_rb.snaps) return 0;
     uint64_t t0 = rb_now_us();
     int ok = rbe_snap_ring_capture(g_rb.snaps, t, genesis_rb_capture, NULL);
     cost_add(&s_cost_save, (uint32_t)(rb_now_us() - t0));
+    if (ok) rb_pin_note_capture(t);
     return ok;
 }
 static int h_snap_load(void *c, uint32_t t)
@@ -128,6 +158,97 @@ static int  h_snap_oldest(void *c, uint32_t *o)
     return 1;
 }
 static void h_snap_drop_after(void *c, uint32_t t) { (void)c; if (g_rb.snaps) (void)rbe_snap_ring_drop_after(g_rb.snaps, t); }
+
+/* ---- auth desync repair: pinned snapshots (HOST_AUTHORITY_PLAN.md section 5) -------
+ * A client reports the digest of the state before tick T = 60k+1 once T is
+ * confirmed; the authority compares. To repair a mismatch both need that
+ * state after the ring (40 ticks) has moved on, so each pins it. The fiber
+ * part of a snapshot holds this process's host addresses: the authority's
+ * cannot be loaded here. So each pin also records the fiber's ADDRESS-FREE
+ * digest (yield site, resume PC, tail-frame chain), taken when the ring
+ * snapshot was captured; a client adopts the authority's other sections over
+ * its own pinned state only when both fibers stand at the same place. */
+#define RB_PIN_SLOTS 6u
+#define RB_PIN_EVERY 60u
+typedef struct { uint32_t tick; int valid; uint8_t *blob; size_t len, cap; uint32_t exec; } RbPin;
+static RbPin s_pins[RB_PIN_SLOTS];
+static uint32_t s_exec_tick[RB_PIN_SLOTS], s_exec_dig[RB_PIN_SLOTS];
+static int s_exec_valid[RB_PIN_SLOTS];
+
+static uint32_t rb_exec_digest_now(void)
+{
+    return genesis_rb_fold32(glue_rb_exec_digest(2166136261u));
+}
+
+static void rb_pins_reset(void)
+{
+    for (unsigned i = 0; i < RB_PIN_SLOTS; i++) { s_pins[i].valid = 0; s_exec_valid[i] = 0; }
+}
+
+/* Called right after the ring captured tick t (live machine = state before t). */
+static void rb_pin_note_capture(uint32_t t)
+{
+    if (t % RB_PIN_EVERY != 1u) return;
+    unsigned i = (t / RB_PIN_EVERY) % RB_PIN_SLOTS;
+    s_exec_tick[i] = t;
+    s_exec_dig[i] = rb_exec_digest_now();
+    s_exec_valid[i] = 1;
+}
+
+static int h_snap_pin(void *c, uint32_t t)
+{
+    (void)c;
+    size_t n = 0;
+    unsigned i = (t / RB_PIN_EVERY) % RB_PIN_SLOTS;
+    const uint8_t *src = g_rb.snaps ? rbe_snap_ring_peek(g_rb.snaps, t, &n) : NULL;
+    if (!src || !n || !s_exec_valid[i] || s_exec_tick[i] != t) return 0;
+    RbPin *p = &s_pins[i];
+    if (p->cap < n) {
+        uint8_t *nb = (uint8_t *)realloc(p->blob, n);
+        if (!nb) return 0;
+        p->blob = nb; p->cap = n;
+    }
+    memcpy(p->blob, src, n);
+    p->len = n; p->tick = t; p->exec = s_exec_dig[i]; p->valid = 1;
+    return 1;
+}
+
+static int h_snap_export(void *c, uint32_t t, const void **data, size_t *len, uint32_t *exec)
+{
+    (void)c;
+    const RbPin *p = &s_pins[(t / RB_PIN_EVERY) % RB_PIN_SLOTS];
+    if (!p->valid || p->tick != t) return 0;
+    *data = p->blob; *len = p->len; *exec = p->exec;
+    return 1;
+}
+
+static int h_snap_adopt(void *c, uint32_t t, uint32_t exec, const void *data, size_t len)
+{
+    (void)c;
+    const RbPin *p = &s_pins[(t / RB_PIN_EVERY) % RB_PIN_SLOTS];
+    if (!p->valid || p->tick != t) {
+        fprintf(stderr, "genesis_netplay: repair at tick %u refused: no pinned state of our own\n", (unsigned)t);
+        return 0;
+    }
+    if (p->exec != exec) {
+        fprintf(stderr, "genesis_netplay: repair at tick %u refused: our game fiber stands elsewhere "
+                        "(exec %08x, authority %08x)\n", (unsigned)t, (unsigned)p->exec, (unsigned)exec);
+        return 0;
+    }
+    /* Ours first (the fiber is valid only in this process), then theirs over
+     * every portable section. Both come from the same build (the lobby checks
+     * the build identity), so the layouts agree. */
+    if (!genesis_rb_load(p->blob, p->len)) return 0;
+    s_corrupt_done = 1;
+    if (!genesis_rb_load_portable(data, len)) {
+        /* A malformed blob may have stopped part-way: put our own state at t
+         * back whole. The driver replays from it to the tip. */
+        fprintf(stderr, "genesis_netplay: repair at tick %u: the authority's state did not load; "
+                        "kept our own\n", (unsigned)t);
+        return genesis_rb_load(p->blob, p->len) ? -1 : 0;
+    }
+    return 1;
+}
 
 /* ---- one tick --------------------------------------------------------------------- */
 
@@ -199,7 +320,11 @@ static int h_run_tick(void *ctx, uint32_t tick)
     if (!g_rb.b.run_tick) return 0;
     uint64_t t0 = rb_now_us();
     g_rb.b.run_tick();
-    cost_add(&s_cost_replay, (uint32_t)(rb_now_us() - t0));
+    {
+        uint32_t us = (uint32_t)(rb_now_us() - t0);
+        cost_add(&s_cost_replay, us);
+        s_replay_us_total += us;
+    }
     g_rb.replayed_ticks++;
     timeline_record(tick + 1u);   /* the state after tick = before tick+1 */
     return 1;
@@ -417,6 +542,21 @@ int genesis_netplay_rb_start(void)
      * and B (jump in gameplay). The driver's historical 0x0040 is GPAD_A,
      * also read, but START is what an attract/title scene samples. */
     cfg.inject_flip_bits = 0x0090u;
+    {
+        const char *m = getenv("GENESIS_NET_MODE");
+        if (m && !strcmp(m, "auth")) {
+            cfg.auth_mode = 1;
+            /* A substituted row keeps the d-pad, releases A/B/C/START/XYZ/MODE:
+             * repeating a press would repeat a shot, pass or check. */
+            cfg.auth_hold_mask = 0x000Fu;
+            /* Per-seat input delay: picked from this seat's link unless
+             * GENESIS_NET_DELAY pins it. */
+            {
+                const char *pin = getenv("GENESIS_NET_DELAY");
+                cfg.auth_delay_auto = !(pin && pin[0]);
+            }
+        }
+    }
 
     memset(&host, 0, sizeof host);
     host.snap_save = h_snap_save;
@@ -424,6 +564,11 @@ int genesis_netplay_rb_start(void)
     host.snap_has = h_snap_has;
     host.snap_oldest = h_snap_oldest;
     host.snap_drop_after = h_snap_drop_after;
+    host.snap_pin = h_snap_pin;
+    host.snap_export = h_snap_export;
+    host.snap_adopt = h_snap_adopt;
+    rb_pins_reset();
+    rb_corrupt_parse();
     host.publish = h_publish;
     host.run_tick = h_run_tick;
     host.resim_begin = h_resim_begin;
@@ -449,6 +594,7 @@ int genesis_netplay_rb_start(void)
     s_last_tick = 0;
     memset(&s_cost_live, 0, sizeof s_cost_live);
     memset(&s_cost_replay, 0, sizeof s_cost_replay);
+    s_replay_us_total = 0;
     memset(&s_cost_save, 0, sizeof s_cost_save);
     memset(&s_cost_load, 0, sizeof s_cost_load);
     return 1;
@@ -512,6 +658,7 @@ void genesis_netplay_rb_finish_frame(void)
     timeline_flush();
 }
 int  genesis_netplay_rb_in_resim(void) { return g_rb.in_resim; }
+uint32_t genesis_netplay_rb_corrections(void) { return g_rb.replays; }
 uint32_t genesis_netplay_rb_sim_tick(void) { return g_rb.drv ? rnet_rb_driver_sim_tick(g_rb.drv) : 0; }
 const char *genesis_netplay_rb_refusal(void) { return g_rb.drv ? rnet_rb_driver_refusal(g_rb.drv) : NULL; }
 
@@ -550,4 +697,43 @@ void genesis_netplay_rb_print_summary(void)
             (unsigned)rnet_rb_driver_rtt_estimate_ms(g_rb.drv),
             (unsigned)rnet_rb_driver_confirmed_through(g_rb.drv),
             rnet_rb_driver_refusal(g_rb.drv) ? rnet_rb_driver_refusal(g_rb.drv) : "none");
+}
+
+int genesis_netplay_rb_pace_take(void)
+{
+    return g_rb.drv ? rnet_rb_driver_pace_take(g_rb.drv) : 0;
+}
+
+int genesis_netplay_rb_rate_ppm(void)
+{
+    return g_rb.drv ? rnet_rb_driver_rate_ppm(g_rb.drv) : 0;
+}
+
+int genesis_netplay_rb_hud_stats(GenesisNetHudStats *out, int reset_window)
+{
+    RNetRbHudStats st;
+    if (!g_rb.drv || !rnet_rb_driver_hud_stats(g_rb.drv, &st, reset_window))
+        return 0;
+    out->auth = st.auth;
+    out->authority = st.authority;
+    out->rtt_ms = st.rtt_ms;
+    out->jitter_ms = st.jitter_ms;
+    out->delay = st.delay;
+    out->H = st.H;
+    out->P = st.P;
+    out->slack = st.slack;
+    out->rate_ppm = st.rate_ppm;
+    out->rollbacks = st.rollbacks;
+    out->depth_win_max = st.depth_win_max;
+    out->depth_sum = st.depth_sum;
+    out->resim_ticks = st.resim_ticks;
+    out->replay_us = s_replay_us_total;
+    out->subs_own = st.subs_own;
+    out->subs_total = st.subs_total;
+    out->holds = st.holds;
+    out->bursts = st.bursts;
+    out->burst_ticks = st.burst_ticks;
+    out->resyncs = st.resyncs;
+    out->desyncs = st.desyncs;
+    return 1;
 }

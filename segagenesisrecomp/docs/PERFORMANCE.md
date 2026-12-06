@@ -268,15 +268,17 @@ constant static-screen hash. Fresh controls built from the candidate's exact
 parent revision matched the candidate, so those obsolete baselines were not
 used as evidence of a renderer regression.
 
-Puyo Puyo is excluded: neither the authenticated repository inventory nor
-public-remote search found a title repository. Its engine-local bring-up is
-not a reproducible public regression target.
+Puyo Puyo was excluded from this historical measurement set because it
+had no title repository at that time. Its source and supported inputs now
+belong to [PuyoPuyoRecomp](https://github.com/mstan/PuyoPuyoRecomp); the results
+above do not qualify the current Puyo title.
 
-For the pattern-cache gate, `zone_smoke.py --benchmark --max-frames N` ran
-these routes through the finite uncapped path. Version 2 of the smoke snapshot
-also records and compares interpreter call/miss totals and any strict JSR-stack
-mismatch lines. All seven native/widescreen comparisons matched diagnostics
-and reported no stack mismatches.
+The historical pattern-cache measurements used finite uncapped workloads.
+Snapshot format version 2 included interpreter call/miss totals and strict
+JSR-stack mismatch lines. The seven native/widescreen comparisons matched
+diagnostics and reported no stack mismatches. The former per-zone comparison
+helper has been retired. Current build commands are in
+[BUILDING.md](BUILDING.md).
 
 ### Benchmark end-state fingerprints
 
@@ -595,10 +597,11 @@ timing was accepted:
 Both calibration runs preserved the expected benchmark fingerprints
 (`state_fnv1a64=B73909CF3B280638`,
 `audio_state_fnv1a64=5F095FF7D29387A5`), so they are evidence of host timing
-noise rather than state divergence. Raw logs and executable hashes are under
-`scratch/perf_reports/`. Because the calibration gate failed twice, no
-end-to-end speedup is accepted from the finite benchmark, and no original Xbox
-hardware validation has been performed locally.
+noise rather than state divergence. The historical machine-specific logs
+and executable inventories have been retired from the current engine tree;
+their source revision retains them. Because the calibration gate failed twice,
+no end-to-end speedup is accepted from the finite benchmark, and no original
+Xbox hardware validation has been performed locally.
 
 A duplicated native renderer fastpath was rejected from retention. The
 replacement structural renderer keeps one compositor path: it pre-fills pillar
@@ -613,10 +616,11 @@ stayed 4,558,848 bytes; `.text` virtual size moved from `0x3E333F` to
 grew by 32 bytes with raw size unchanged, and `.rdata` virtual shrank by 6
 bytes with raw size unchanged.
 
-Final Sonic 1 cross-state validation passed with
-`tests/runtime/run_sonic1_cross_state.py`; the retained summary is
-`build/runtime-validation/sonic1-cross-state-final2/summary.txt`. The matrix
-created baseline and candidate save states, loaded each save state in both
+Historical Sonic 1 cross-state validation passed at the recorded revision;
+its summary was `build/runtime-validation/sonic1-cross-state-final2/summary.txt`.
+The title-specific compatibility helper has since been retired. Save-state
+compatibility between builds is not required. That historical matrix created
+baseline and candidate save states, loaded each save state in both
 executables, and then repeated the candidate-on-baseline load with linear
 filtering and with `linear_filter = 0` plus `SDL_RENDER_SCALE_QUALITY=1`. All
 main runs ended `PASS` with matching final RAM (`149d63...e87a`) and screenshot

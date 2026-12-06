@@ -104,6 +104,12 @@ typedef struct GVDP {
 
 /* ---- Lifecycle ------------------------------------------------------------ */
 void gvdp_init(GVDP *v);
+/* Display-raster views (multiview.c): count CPU writes to VRAM / CRAM /
+ * VSRAM / display registers while armed; armed from the start of a tick to
+ * its last active line (sim_step.c, genesis_machine.c). Host bookkeeping. */
+void     gvdp_picture_writes_arm(int on);
+void     gvdp_picture_writes_reset(void);
+uint32_t gvdp_picture_writes(void);
 void gvdp_reset(GVDP *v);
 /* Draw the complete SAT without per-scanline sprite/pixel dropout. Sprite
  * ordering, priority and deliberate X=0 masking remain intact. Default off. */
@@ -296,6 +302,17 @@ void gvdp_set_virtual_plane_a_box(int x0, int y0, int w, int h, int dx, int dy);
 /* Current values (save/restore around speculative view ticks). */
 int  gvdp_ws_extra(void);
 int  gvdp_ws_canvas(void);
+/* Every presentation-only render parameter above (margin, canvas, virtual
+ * rows, HUD anchor and box, bar colour, diagnostic), as one value: a saved
+ * view picture is re-rastered later with the parameters it was drawn with
+ * (multiview.c, high-refresh view pictures). */
+typedef struct GVDPPresent {
+    int ws_extra, ws_canvas, vrows, hud;
+    int abox_on, abox_x0, abox_y0, abox_w, abox_h, abox_dx, abox_dy;
+    int bar_black, bgdiag;
+} GVDPPresent;
+void gvdp_present_save(GVDPPresent *p);
+void gvdp_present_load(const GVDPPresent *p);
 /* Pillarbox bar colour: 0 = per-scanline backdrop colour (seamless, looks like
  * one wider background); 1 = opaque black (classic letterbox). The host picks
  * the user-facing default (see GENESIS_WS_BARS in main.c). */

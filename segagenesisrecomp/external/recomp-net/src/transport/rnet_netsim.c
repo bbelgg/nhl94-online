@@ -40,6 +40,12 @@ struct RNetNetSim
     rnet_u64 dropped_total;
     rnet_u32 live;
     rnet_u32 live_peak;
+    /* Compact mirrors of slot[].in_use / due_ms, and one past the highest
+     * used index: a scan over the 1.2 KB slots touched ~10 MB per delivered
+     * datagram, which at 12 seats starved the hub (and fed its own backlog). */
+    rnet_u32 hi;
+    rnet_u64 due[RNET_NETSIM_SLOTS];
+    rnet_u8 used[RNET_NETSIM_SLOTS];
 };
 
 static rnet_u32 env_u32(const char *name, rnet_u32 fallback)
@@ -68,6 +74,15 @@ static rnet_u32 netsim_rand(RNetNetSim *sim)
     x ^= x << 5;
     sim->rng = x;
     return x;
+}
+
+static void netsim_release(RNetNetSim *sim, rnet_u32 i)
+{
+    sim->used[i] = 0u;
+    while ((sim->hi > 0u) && (sim->used[sim->hi - 1u] == 0u))
+    {
+        sim->hi--;
+    }
 }
 
 static void netsim_banner(RNetNetSim *sim, rnet_u64 now)
@@ -189,7 +204,7 @@ int rnet_netsim_hold(RNetNetSim *sim, const rnet_u8 *buf, size_t len,
     }
     for (i = 0u; i < RNET_NETSIM_SLOTS; ++i)
     {
-        if (sim->slot[i].in_use == 0)
+        if (sim->used[i] == 0u)
         {
             break;
         }
@@ -229,6 +244,12 @@ int rnet_netsim_hold(RNetNetSim *sim, const rnet_u8 *buf, size_t len,
         memset(&sim->slot[i].src, 0, sizeof(sim->slot[i].src));
     }
     sim->slot[i].in_use = 1;
+    sim->used[i] = 1u;
+    sim->due[i] = sim->slot[i].due_ms;
+    if (i + 1u > sim->hi)
+    {
+        sim->hi = i + 1u;
+    }
     sim->held_total++;
     sim->live++;
     if (sim->live > sim->live_peak)
@@ -254,18 +275,17 @@ int rnet_netsim_due(RNetNetSim *sim, rnet_u8 *buf, size_t cap,
     /* Earliest DUE, not oldest held: jitter is allowed to reorder, and a
      * bounded scan also preserves deterministic due-time ordering; it
      * does not release any packet before its configured delay. */
-    for (i = 0u; i < RNET_NETSIM_SLOTS; ++i)
+    for (i = 0u; i < sim->hi; ++i)
     {
-        if (sim->slot[i].in_use == 0)
+        if (sim->used[i] == 0u)
         {
             continue;
         }
-        if (sim->slot[i].due_ms > now)
+        if (sim->due[i] > now)
         {
             continue;
         }
-        if ((best == RNET_NETSIM_SLOTS) ||
-            (sim->slot[i].due_ms < sim->slot[best].due_ms))
+        if ((best == RNET_NETSIM_SLOTS) || (sim->due[i] < sim->due[best]))
         {
             best = i;
         }
@@ -285,6 +305,7 @@ int rnet_netsim_due(RNetNetSim *sim, rnet_u8 *buf, size_t cap,
                 (unsigned)sim->slot[best].len, (unsigned)cap);
         fflush(stderr);
         sim->slot[best].in_use = 0;
+        netsim_release(sim, best);
         sim->live--;
         return 0;
     }
@@ -295,6 +316,7 @@ int rnet_netsim_due(RNetNetSim *sim, rnet_u8 *buf, size_t cap,
         *out_src = sim->slot[best].src;
     }
     sim->slot[best].in_use = 0;
+    netsim_release(sim, best);
     sim->live--;
     return n;
 }

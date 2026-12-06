@@ -34,7 +34,7 @@
  *
  *   NHL94_BUILDS=off | <item>[,<item>...]   item = <key>=<pick>
  *     key  = home:C | away:G | ... (that seat) | S (every skater seat) | G (every goalie seat)
- *     pick = default | <TEAM>:<part of the name> | <TEAM>:#<jersey>
+ *     pick = default | <TEAM>:<part of the name> | <TEAM>:#<jersey> | @<token> (two base-32 chars, team*32+slot)
  *     e.g. NHL94_BUILDS="home:C=LA:Gretzky,away:G=TOR:Potvin,S=ASE:Lemieux"
  *   NHL94_MEMBER_BUILD="S=BOS:Bourque;G=TOR:Potvin"  TEST: this process's lobby
  *                          member data (the picks it tells the host)
@@ -42,6 +42,16 @@
  */
 #include "nhl94_builds.h"
 #include "nhl94_roster_table.h"
+/* Runtime roster (web builds): the tables are empty until read from the ROM;
+ * every use goes through these so the first one fills them. */
+#ifdef NHL94_ROSTER_RUNTIME
+void nhl94_roster_ensure(void);
+#define NHL_TEAMS()   (nhl94_roster_ensure(), g_nhl_teams)
+#define NHL_PLAYERS() (nhl94_roster_ensure(), g_nhl_players)
+#else
+#define NHL_TEAMS()   g_nhl_teams
+#define NHL_PLAYERS() g_nhl_players
+#endif
 #include "nhl94_seats.h"
 #include "nhl94_mode.h"
 #include "nhl94_ram.h"
@@ -93,7 +103,7 @@ static const char *const k_role[] = { "G", "LD", "RD", "LW", "C", "RW" };
 
 int nhl94_builds_token_encode(int team, int slot, char out[3])
 {
-    if (team < 0 || team >= NHL_NTEAMS || slot < 0 || slot >= g_nhl_teams[team].count) return 0;
+    if (team < 0 || team >= NHL_NTEAMS || slot < 0 || slot >= NHL_TEAMS()[team].count) return 0;
     int v = team * 32 + slot;
     out[0] = k_b32[v >> 5];
     out[1] = k_b32[v & 31];
@@ -117,11 +127,11 @@ int nhl94_builds_token_decode(const char *two, int *team, int *slot)
     int t = a * 32 + b;
     *team = t >> 5;
     *slot = t & 31;
-    if (*team >= NHL_NTEAMS || *slot >= g_nhl_teams[*team].count) return -1;
+    if (*team >= NHL_NTEAMS || *slot >= NHL_TEAMS()[*team].count) return -1;
     return 0;
 }
 
-static int pidx(int team, int slot) { return (int)g_nhl_teams[team].first + slot; }
+static int pidx(int team, int slot) { return (int)NHL_TEAMS()[team].first + slot; }
 static int tok_of(int team, int slot) { return team * 32 + slot; }     /* the picker's row id */
 static int is_goalie(const NhlRosterPlayer *p) { return p->flags & 1; }
 
@@ -168,8 +178,8 @@ static int table_ok(void)
     int ok = 1;
     for (int t = 0; t < NHL_NTEAMS && ok; t++) {
         uint32_t base = rom_team_base(t);
-        for (int s = 0; s < g_nhl_teams[t].count && ok; s++) {
-            const NhlRosterPlayer *p = &g_nhl_players[pidx(t, s)];
+        for (int s = 0; s < NHL_TEAMS()[t].count && ok; s++) {
+            const NhlRosterPlayer *p = &NHL_PLAYERS()[pidx(t, s)];
             unsigned total = 0;
             uint32_t rec = rom_record(base, s, &total);
             unsigned ln = rec ? rd16(rec) : 0;
@@ -178,7 +188,7 @@ static int table_ok(void)
             for (unsigned i = 2; i < ln && rd8(rec + i); i++)
                 if (rd8(rec + i) != (uint8_t)p->name[i - 2]) ok = 0;
         }
-        if (ok && rom_record(base, g_nhl_teams[t].count, &(unsigned){0})) ok = 0;   /* roster ends where the table says */
+        if (ok && rom_record(base, NHL_TEAMS()[t].count, &(unsigned){0})) ok = 0;   /* roster ends where the table says */
     }
     s_table_ok = ok;
     if (!ok) fprintf(stderr, "nhl94_builds: the roster table does not match this ROM -- build picker disabled\n");
@@ -214,8 +224,8 @@ static void jersey(const NhlRosterPlayer *p, char out[4])
  * abbreviation, city, nickname or "#jersey". */
 int nhl94_builds_filter_match(const char *filter, int pi)
 {
-    const NhlRosterPlayer *p = &g_nhl_players[pi];
-    const NhlRosterTeam *t = &g_nhl_teams[p->team];
+    const NhlRosterPlayer *p = &NHL_PLAYERS()[pi];
+    const NhlRosterTeam *t = &NHL_TEAMS()[p->team];
     char hay[200], j[4];
     jersey(p, j);
     snprintf(hay, sizeof hay, "%s|%s|%s|%s|#%s", p->name, t->abbr, t->city, t->nick, j);
@@ -249,6 +259,19 @@ static char s_spec_src[24];
 /* "TEAM:part" / "TEAM:#NN" -> token; class: 0 skater, 1 goalie, -1 either. 0 = ok, -1 = error (reported). */
 static int resolve_pick(const char *pick, int cls, int *tok)
 {
+    if (pick[0] == '@') {                       /* "@<token>": the picker's exact row (the web page sends these) */
+        int team, slot;
+        if (strlen(pick) != 3 || nhl94_builds_token_decode(pick + 1, &team, &slot) != 0 || team < 0) {
+            fprintf(stderr, "nhl94_builds: bad token \"%s\"\n", pick);
+            return -1;
+        }
+        if (cls >= 0 && is_goalie(&NHL_PLAYERS()[pidx(team, slot)]) != cls) {
+            fprintf(stderr, "nhl94_builds: token \"%s\" is not a %s\n", pick, cls ? "goalie" : "skater");
+            return -1;
+        }
+        *tok = tok_of(team, slot);
+        return 0;
+    }
     char tm[32];
     const char *c = strchr(pick, ':');
     if (!c || (size_t)(c - pick) >= sizeof tm) return -1;
@@ -257,13 +280,13 @@ static int resolve_pick(const char *pick, int cls, int *tok)
     const char *want = c + 1;
     int team = -1;
     for (int t = 0; t < NHL_NTEAMS && team < 0; t++)
-        if (ci_eq(tm, g_nhl_teams[t].abbr)) team = t;
+        if (ci_eq(tm, NHL_TEAMS()[t].abbr)) team = t;
     for (int t = 0; t < NHL_NTEAMS && team < 0; t++)
-        if (ci_eq(tm, g_nhl_teams[t].city) || ci_eq(tm, g_nhl_teams[t].nick)) team = t;
+        if (ci_eq(tm, NHL_TEAMS()[t].city) || ci_eq(tm, NHL_TEAMS()[t].nick)) team = t;
     if (team < 0) { fprintf(stderr, "nhl94_builds: unknown team \"%s\"\n", tm); return -1; }
     int hit = -1, nhit = 0, exact = -1;
-    for (int s = 0; s < g_nhl_teams[team].count; s++) {
-        const NhlRosterPlayer *p = &g_nhl_players[pidx(team, s)];
+    for (int s = 0; s < NHL_TEAMS()[team].count; s++) {
+        const NhlRosterPlayer *p = &NHL_PLAYERS()[pidx(team, s)];
         if (cls >= 0 && is_goalie(p) != cls) continue;
         char j[4];
         jersey(p, j);
@@ -276,7 +299,7 @@ static int resolve_pick(const char *pick, int cls, int *tok)
     if (exact >= 0) { hit = exact; nhit = 1; }
     if (nhit != 1) {
         fprintf(stderr, "nhl94_builds: \"%s\" %s on %s (%s)\n", pick, nhit ? "is ambiguous" : "matches nobody",
-                g_nhl_teams[team].abbr, cls == 1 ? "goalies" : cls == 0 ? "skaters" : "all");
+                NHL_TEAMS()[team].abbr, cls == 1 ? "goalies" : cls == 0 ? "skaters" : "all");
         return -1;
     }
     *tok = tok_of(team, hit);
@@ -348,11 +371,11 @@ int nhl94_builds_handle_arg(const char *key, const char *val)
 static void tok_to_ini(int tok, char *out, size_t cap)
 {
     if (tok < 0) { snprintf(out, cap, "default"); return; }
-    const NhlRosterPlayer *p = &g_nhl_players[pidx(tok >> 5, tok & 31)];
+    const NhlRosterPlayer *p = &NHL_PLAYERS()[pidx(tok >> 5, tok & 31)];
     char nm[48];
     snprintf(nm, sizeof nm, "%s", p->name);
     for (char *c = nm; *c; c++) if (*c == ' ') *c = '_';
-    snprintf(out, cap, "%s:%s", g_nhl_teams[p->team].abbr, nm);
+    snprintf(out, cap, "%s:%s", NHL_TEAMS()[p->team].abbr, nm);
 }
 
 int nhl94_builds_ini_key(const char *key, const char *val)
@@ -531,8 +554,8 @@ static int effective_token(int seat, int team, int role)
 
 static void tok_text(int tok, char *out, size_t cap)
 {
-    const NhlRosterPlayer *p = &g_nhl_players[pidx(tok >> 5, tok & 31)];
-    snprintf(out, cap, "%s (%s)", p->name, g_nhl_teams[p->team].abbr);
+    const NhlRosterPlayer *p = &NHL_PLAYERS()[pidx(tok >> 5, tok & 31)];
+    snprintf(out, cap, "%s (%s)", p->name, NHL_TEAMS()[p->team].abbr);
 }
 
 int nhl94_builds_seat_text(const char *seg, int seat, char *out, size_t cap)
@@ -540,9 +563,9 @@ int nhl94_builds_seat_text(const char *seg, int seat, char *out, size_t cap)
     int tok[NH_SEATS], n;
     if (out && cap) out[0] = 0;
     if (nhl94_builds_parse(seg, tok, NH_SEATS, &n) || seat < 0 || seat >= n || tok[seat] < 0) return 0;
-    const NhlRosterPlayer *p = &g_nhl_players[pidx(tok[seat] >> 5, tok[seat] & 31)];
+    const NhlRosterPlayer *p = &NHL_PLAYERS()[pidx(tok[seat] >> 5, tok[seat] & 31)];
     const char *last = strrchr(p->name, ' ');
-    snprintf(out, cap, "%s (%s)", last ? last + 1 : p->name, g_nhl_teams[p->team].abbr);
+    snprintf(out, cap, "%s (%s)", last ? last + 1 : p->name, NHL_TEAMS()[p->team].abbr);
     return 1;
 }
 
@@ -565,7 +588,7 @@ static int latch_seat(int seat, int side, int role, uint32_t base, int tok)
          * every peer decides alike. A misfit falls back to the team's own player. */
         if (!rec || rom_is_goalie(rec) != (role == NHL94_POS_G)) {
             if (rec) fprintf(stderr, "nhl94_builds: seat %d %s:%s: %s is not a %s -- team default\n", seat,
-                             side ? "away" : "home", k_role[role], g_nhl_players[pidx(t, slot)].name,
+                             side ? "away" : "home", k_role[role], NHL_PLAYERS()[pidx(t, slot)].name,
                              role == NHL94_POS_G ? "goalie" : "skater");
             rec = 0;
         }
@@ -786,9 +809,9 @@ int nhl94_builds_lobby_query(const char *image, int seat, const char *filter, st
     if (!image_role(image, seat, &team, &role) || !rows || max <= 0) return 0;
     int goalie = role == NHL94_POS_G;
     for (unsigned i = 0; i < g_nhl_nplayers && n < max; i++) {
-        const NhlRosterPlayer *p = &g_nhl_players[i];
+        const NhlRosterPlayer *p = &NHL_PLAYERS()[i];
         if (is_goalie(p) != goalie || !nhl94_builds_filter_match(filter, (int)i)) continue;
-        const NhlRosterTeam *t = &g_nhl_teams[p->team];
+        const NhlRosterTeam *t = &NHL_TEAMS()[p->team];
         GamePickRow *r = &rows[n++];
         char j[4], rl[8];
         jersey(p, j);
@@ -817,7 +840,7 @@ int nhl94_builds_lobby_set(const char *image, int seat, int id)
         int t = id >> 5, s = id & 31;
         char tk[3];
         if (!nhl94_builds_token_encode(t, s, tk)) return -1;
-        if (is_goalie(&g_nhl_players[pidx(t, s)]) != (role == NHL94_POS_G)) return -1;
+        if (is_goalie(&NHL_PLAYERS()[pidx(t, s)]) != (role == NHL94_POS_G)) return -1;
     }
     s_pick[role == NHL94_POS_G] = id < 0 ? -1 : id;
     nhl94_builds_announce();

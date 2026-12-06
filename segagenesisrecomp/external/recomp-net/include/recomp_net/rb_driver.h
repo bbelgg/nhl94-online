@@ -181,6 +181,25 @@ typedef struct RNetRbHost
     void (*log)(void *ctx, const char *line);
     /* Monotonic milliseconds. */
     uint32_t (*now_ms)(void *ctx);
+
+    /* Auth-mode desync repair (optional; NULL = no repair, a mismatch is only
+     * logged). The driver pins the snapshot of every confirmed tick T with
+     * T % 60 == 1 (the state whose digest a client reports), the authority
+     * exports its pinned copy to a client whose digest differed, and the
+     * client adopts it: process-local parts (a fiber's host addresses) stay
+     * the client's own, checked equal through exec_digest first.
+     * snap_pin: keep a private copy of the ring snapshot keyed tick (its last
+     *   few), with the address-free digest of the fiber at that tick. 1 = ok.
+     * snap_export: the pinned copy keyed tick: bytes (valid until the next
+     *   pin) and its exec digest. 1 = held.
+     * snap_adopt: make the live machine our pinned state at tick with every
+     *   portable section from data. 0 = refused and the live machine is
+     *   UNTOUCHED (no pin, exec digests differ); 1 = adopted; -1 = data did
+     *   not load, our own pinned state at tick is in place instead. On 1 and
+     *   -1 the caller replays from tick to its tip. */
+    int (*snap_pin)(void *ctx, uint32_t tick);
+    int (*snap_export)(void *ctx, uint32_t tick, const void **data, size_t *len, uint32_t *exec_digest);
+    int (*snap_adopt)(void *ctx, uint32_t tick, uint32_t exec_digest, const void *data, size_t len);
 } RNetRbHost;
 
 typedef int (*RNetRbModSetCheckFn)(const char *want, char *reason, uint32_t cap);
@@ -229,6 +248,19 @@ typedef struct RNetRbDriverConfig
      * would have passed them. Appended last so a zeroed config keeps the old
      * behaviour. */
     uint16_t inject_flip_bits;
+    /* All button/axis bits are exact digital input; no analog deadbands.
+     * The host must include this session-fixed choice in its input contract. */
+    uint8_t strict_inputs;
+    /* Host-authoritative input timing (wire v7; rnet_rb_auth.inc): seat 0
+     * seals every tick, everyone rolls back locally, no episodes. */
+    uint8_t auth_mode;
+    /* Bits a SUBSTITUTED row keeps from the seat's previous row (the stick);
+     * everything else is released. 0 = keep all (hold-last). */
+    uint16_t auth_hold_mask;
+    /* Auth mode: this seat picks its own input delay from its measured link
+     * once, ~3 s into the session (rnet_session_set_local_delay). 0 = keep the
+     * configured delay (the host pinned it). */
+    uint8_t auth_delay_auto;
 } RNetRbDriverConfig;
 
 typedef struct RNetRbDriver RNetRbDriver;
@@ -252,6 +284,13 @@ void rnet_rb_driver_set_modset(RNetRbDriver *d, const char *text, RNetRbModSetCh
  * seat. Returns 1 on success; 0 with a logged reason otherwise.
  */
 int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const RNetRbHost *host);
+
+/* Start with a consumer-selected default snapshot interval in ticks.
+ * Zero selects the standard default of one tick. Values 1..16 are valid.
+ * SNAP_INTERVAL overrides this default through the existing environment
+ * lookup and range checks. */
+int rnet_rb_driver_start_with_snapshot_interval(RNetRbDriver *d, const RNetRbDriverConfig *cfg,
+                                                const RNetRbHost *host, uint32_t default_interval);
 void rnet_rb_driver_shutdown(RNetRbDriver *d);
 
 /*
@@ -267,7 +306,44 @@ void rnet_rb_driver_shutdown(RNetRbDriver *d);
  *   }
  */
 RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d);
+/* Auth mode: extra ticks the host should run back to back (> 0) because this
+ * seat fell more than a few ticks behind (a hidden tab, a pause). Taken (the
+ * driver forgets it). The host should DISCARD the sound of that many ticks so
+ * the audio stream stays at wall-clock rate (docs: HOST_AUTHORITY_PLAN.md 3a).
+ * Never negative now: a seat that is ahead slows through the rate instead.
+ * Always 0 outside auth mode. */
+int rnet_rb_driver_pace_take(RNetRbDriver *d);
+/* Auth mode: the tick-rate nudge in parts per million, |v| <= 4000 (0.4 %,
+ * inside what the audio bridge's rate control follows). > 0 = run slightly
+ * faster, < 0 = slightly slower. The host scales its tick period by
+ * 1 / (1 + v / 1e6) for the next ticks. Always 0 for the authority and outside
+ * auth mode. */
+int rnet_rb_driver_rate_ppm(const RNetRbDriver *d);
+int rnet_rb_driver_auth_mode(const RNetRbDriver *d);
 void rnet_rb_driver_finish_frame(RNetRbDriver *d);
+
+/* Live numbers for an in-game HUD (cheap; call once per presented frame or
+ * less). Counters are cumulative since the session started; the host takes
+ * differences over its own window. depth_win_max is the deepest rollback since
+ * the previous call with reset_window set (which then clears it). In episode
+ * mode only rtt_ms, delay, rollbacks (= episodes), resim_ticks and desyncs are
+ * filled. Returns 0 when d is NULL or not started. */
+typedef struct RNetRbHudStats {
+    int auth;                 /* host-authoritative timing in use */
+    int authority;            /* this process seals (auth mode) */
+    uint32_t rtt_ms, jitter_ms; /* client: to the authority; authority: median guest */
+    uint32_t delay;           /* own input delay, ticks */
+    uint32_t H, P;            /* seal horizon (authority only; 0 = unknown), prediction cap */
+    int32_t slack;            /* client: own rows' ticks before the seal; -128 = unknown */
+    int32_t ahead;            /* client: target offset ahead of the authority, ticks */
+    int32_t rate_ppm;         /* client: clock nudge */
+    uint32_t rollbacks, depth_win_max;
+    uint64_t depth_sum, resim_ticks;
+    uint32_t subs_own;        /* client: own rows the authority substituted (late) */
+    uint32_t subs_total;      /* authority: substitutions sealed, all seats */
+    uint32_t holds, bursts, burst_ticks, resyncs, desyncs;
+} RNetRbHudStats;
+int rnet_rb_driver_hud_stats(RNetRbDriver *d, RNetRbHudStats *out, int reset_window);
 
 /*
  * Coordinated stop: drain, then tell the host it may exit.
@@ -291,6 +367,11 @@ void rnet_rb_driver_finish_frame(RNetRbDriver *d);
  * every peer's marker; by then no episode either side opened can still be
  * unanswered, so the two ledgers balance by construction. Live keeps running
  * throughout: the host keeps calling poll_admit / finish_frame until DRAINED.
+ * If a session hold has reached its target, its consumed input rows and final
+ * state hash must also settle before this peer sends its marker. This keeps
+ * peers available to answer a missing final FRAME_COMMIT request.
+ * Owed repairs at a reached hold retry on a bounded wall-clock cadence: a
+ * frame-based abort backoff cannot expire while the simulation is stopped.
  *
  * Keep calling poll_admit while draining EVEN IF the session is no longer
  * running: a peer that finished first leaves, its BYE stops our session, and

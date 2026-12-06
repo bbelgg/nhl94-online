@@ -439,6 +439,9 @@ typedef struct RNetLobbyJoinInfo {
     int      late_launch;
     uint32_t open_lobby_seat_mask; /* lobby seats (bit i) with no player at launch */
     char     last_error[64]; /* need_password | bad_password | … */
+    /* Two-player transport "ice" in a relay_via "ice" room: adopt its waiting-room pair
+     * with the same take_hub / take_guest_agent handover, never UDP endpoints. */
+    int      transport_ice_pair;
 } RNetLobbyJoinInfo;
 
 /* RNET_LOBBY_URL (or <legacy_env_prefix>LOBBY_URL), else
@@ -457,6 +460,10 @@ const char *rnet_lobby_player_id(void);
 
 /* Non-blocking pump — call every frame from the launcher. */
 void rnet_lobby_pump(void);
+/* The engine owns the handed-over match agents while active. Keep pumping
+ * lobby keepalive/chat, but do not create replacement waiting-room links.
+ * Clear on match shutdown before preparing the next room. */
+void rnet_lobby_set_match_active(int active);
 /* 1 once the server's `welcome` has assigned a player id: the WebSocket
  * upgrade is done and ops will be answered. */
 int  rnet_lobby_ready(void);

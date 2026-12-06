@@ -25,15 +25,37 @@ static int   g_cmd_count = 0;
 static int   g_cmd_index = 0;
 static int   g_wait_frames = 0;
 static bool  g_active = false;
+static bool  g_resume_after_launch = false;
+static bool  g_wait_play = false;
+static int (*g_play_handler)(LauncherModel*);
+static int (*g_netplay_handler)(LauncherModel*, const char*);
+
+void launcher_debug_set_play_handler(int (*handler)(LauncherModel*)) {
+    g_play_handler = handler;
+}
+
+void launcher_debug_note_launch(void) {
+    if (!g_active) return;
+    g_wait_play = false;
+    g_resume_after_launch = true;
+}
+
+void launcher_debug_set_netplay_handler(int (*handler)(LauncherModel*, const char*)) {
+    g_netplay_handler = handler;
+}
 
 bool launcher_debug_active(void) { return g_active; }
 
-void launcher_debug_init(void) {
-    const char* s = SDL_getenv("LNG_SCRIPT");
+void launcher_debug_init_script(const char* s) {
+    g_resume_after_launch = false;
+    g_cmd_count = 0;
+    g_cmd_index = 0;
+    g_wait_frames = 0;
+    g_wait_play = false;
+    g_active = false;
     if (!s || !s[0]) return;
 
     snprintf(g_script, sizeof(g_script), "%s", s);
-    g_cmd_count = 0;
     char* tok = strtok(g_script, ";");
     while (tok && g_cmd_count < LNG_MAX_CMDS) {
         while (*tok == ' ') ++tok;          // trim leading spaces
@@ -42,6 +64,11 @@ void launcher_debug_init(void) {
     }
     g_active = g_cmd_count > 0;
     if (g_active) fprintf(stderr, "[dbg] script: %d commands\n", g_cmd_count);
+}
+
+void launcher_debug_init(void) {
+    if (g_resume_after_launch) { g_resume_after_launch = false; return; }
+    launcher_debug_init_script(SDL_getenv("LNG_SCRIPT"));
 }
 
 bool launcher_capture_png(const char* path, int w, int h) {
@@ -82,14 +109,15 @@ bool launcher_capture_png(const char* path, int w, int h) {
 // that sample SDL_GetMouseState see it) and push button events (so backends
 // that consume the event queue see it). Covers both ImGui and Clay.
 static void synth_click(LauncherPlatform* p, float x, float y, int button) {
+    const bool hidden=(SDL_GetWindowFlags(p->window)&SDL_WINDOW_HIDDEN)!=0;
 #if defined(LNG_SDL3)
-    SDL_WarpMouseInWindow(p->window, x, y);
+    if (!hidden) SDL_WarpMouseInWindow(p->window, x, y);
 #else
     // SDL2 stores mouse coordinates as integers. Make its existing truncation
     // behavior explicit while preserving SDL3's subpixel coordinates.
     const int event_x = (int)x;
     const int event_y = (int)y;
-    SDL_WarpMouseInWindow(p->window, event_x, event_y);
+    if (!hidden) SDL_WarpMouseInWindow(p->window, event_x, event_y);
 #endif
 
     SDL_Event e;
@@ -134,6 +162,7 @@ static void synth_key(LauncherPlatform* p, SDL_Keycode key) {
         );
     SDL_Event e;
     SDL_zero(e);
+    e.key.windowID = SDL_GetWindowID(p->window);
     e.type = SDL_EVENT_KEY_DOWN;
 #if defined(LNG_SDL3)
     /* ImGui's SDL3 backend drops key events for no known window. */
@@ -181,6 +210,15 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
     // with the script-exhausted QUIT below.
     if (m && m->action != LNG_ACTION_NONE) return false;
 
+    /* PLAY is deferred by the normal UI and may own a preparation worker.
+     * Do not let script EOF/quit cancel it before the launch result arrives. */
+    if (g_wait_play) {
+        if (!m || launcher_model_launch_announced(m)) return false;
+        g_wait_play = false;
+        fprintf(stderr, "[dbg] Play preparation refused: %s\n", m->mod_status);
+        return true;
+    }
+
     if (g_wait_frames > 0) { --g_wait_frames; return false; }
 
     if (g_cmd_index >= g_cmd_count) {   // script exhausted -> exit
@@ -196,10 +234,30 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
         return false;
     g_cmd_index++;
 
-    if (strncmp(c, "view:", 5) == 0) {
+    if (strncmp(c, "media:", 6) == 0) {
+        /* Script an owned import without opening a desktop file picker. */
+        if(m->system_media_title)launcher_model_start_prepare_disc(m,c+6);
+    } else if (strncmp(c, "peripheral:", 11) == 0) {
+        int slot=-1,kind=-1,ro=-1,offset=0;
+        if(sscanf(c+11,"%d,%d,%d,%n",&slot,&kind,&ro,&offset)==3 && offset>0 &&
+           slot>=0 && slot<m->num_peripherals && m->peripherals) {
+            RecompLauncherCPeripheralConfig config={0};
+            const char* path=c+11+offset;
+            if(strlen(path)<sizeof config.image_path && (ro==0 || ro==1)) {
+                config.kind=kind;config.read_only=ro;strcpy(config.image_path,path);
+                if(!launcher_model_set_peripheral(m,slot,&config))
+                    fprintf(stderr,"[dbg] peripheral: %s\n",m->peripherals[slot].error);
+            }
+        }
+    } else if (strncmp(c, "dlc:", 4) == 0) {
+        launcher_model_import_dlc(m, c + 4);
+    } else if (strncmp(c, "view:", 5) == 0) {
         const char* v = c + 5;
         if      (strcmp(v, "dashboard")  == 0) launcher_model_set_view(m, LNG_VIEW_DASHBOARD);
         else if (strcmp(v, "settings")   == 0) launcher_model_set_view(m, LNG_VIEW_SETTINGS);
+        else if (strcmp(v, "mods")       == 0) launcher_model_set_view(m, LNG_VIEW_MODS);
+        else if (strcmp(v, "custom_content") == 0)
+            launcher_model_set_view(m, LNG_VIEW_CUSTOM_CONTENT);
         else if (strcmp(v, "controller") == 0) launcher_model_set_view(m, LNG_VIEW_CONTROLLER);
         else if (strcmp(v, "assist_tools") == 0) launcher_model_set_view(m, LNG_VIEW_ASSIST_TOOLS);
         else if (strcmp(v, "credits") == 0) launcher_model_set_view(m, LNG_VIEW_CREDITS);
@@ -214,8 +272,35 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
             launcher_model_set_view(m, LNG_VIEW_NETPLAY);
         }
         else if (strcmp(v, "lobby") == 0) launcher_model_set_view(m, LNG_VIEW_LOBBY);
+    } else if (strcmp(c, "play") == 0) {
+        if (!g_play_handler || !g_play_handler(m)) {
+            fprintf(stderr, "[dbg] Play refused by the normal launch gate\n");
+            return true;
+        }
+        g_wait_play = m->action != LNG_ACTION_LAUNCH;
+        fprintf(stderr, "[dbg] Play requested through the normal button action\n");
+    } else if (strncmp(c, "netplay:", 8) == 0) {
+        const int result = g_netplay_handler ? g_netplay_handler(m, c + 8) : -1;
+        if (result == 0) --g_cmd_index; /* membership/RTT, never a wall cutoff */
+        else if (result < 0) {
+            fprintf(stderr, "[dbg] netplay command refused: %s\n", c + 8);
+            return true;
+        }
     } else if (strncmp(c, "mod-select:", 11) == 0) {
         m->mod_selected = atoi(c + 11);
+    } else if (strncmp(c, "mod-option:", 11) == 0) {
+        char option[RECOMP_LAUNCHER_MOD_ID_MAX];
+        const char* value = strchr(c + 11, ':');
+        RecompLauncherCModFeature feature;
+        if (value && (size_t)(value - (c + 11)) < sizeof option && m->mods &&
+            m->mods->feature_get && m->mods->feature_set_option &&
+            m->mods->feature_get(m->mods->ctx, m->mod_selected, &feature)) {
+            memcpy(option, c + 11, (size_t)(value - (c + 11)));
+            option[value - (c + 11)] = 0;
+            if (!m->mods->feature_set_option(m->mods->ctx, feature.package_id,
+                                              feature.id, option, value + 1))
+                fprintf(stderr, "Launcher script: mod option rejected: %s\n", option);
+        }
     } else if (strncmp(c, "resource-import:", 16) == 0) {
         char resource[RECOMP_LAUNCHER_MOD_ID_MAX];
         const char* path = strchr(c + 16, ':');
@@ -226,6 +311,9 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
             resource[path - (c + 16)] = 0;
             launcher_model_import_mod_resource(m, feature.package_id, feature.id, resource, path + 1);
         }
+    } else if (strncmp(c, "import-save:", 12) == 0) {
+        // The Saves row's Import, without its file dialog.
+        launcher_model_import_sram(m, c + 12);
     } else if (strcmp(c, "wait-ready") == 0) {
         if (m->setup_preparing) --g_cmd_index;
     } else if (strncmp(c, "player:", 7) == 0) {
@@ -251,7 +339,11 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
     } else if (strncmp(c, "capbtn:", 7) == 0) {
         launcher_model_begin_capture(m, atoi(c + 7));   // rebind a player button (generic spec index)
     } else if (strncmp(c, "cappad:", 7) == 0) {
-        launcher_model_begin_pad_capture(m, atoi(c + 7));
+        int button = 0, slot = 0;
+        if (sscanf(c + 7, "%d,%d", &button, &slot) >= 1) {
+            launcher_model_begin_pad_capture(m, button);
+            m->capture_slot = slot == 1 ? 1 : 0;
+        }
     } else if (strncmp(c, "padbutton:", 10) == 0) {
         synth_pad_button(atoi(c + 10));
     } else if (strncmp(c, "padaxis:", 8) == 0) {
@@ -317,6 +409,21 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
         snprintf(e.text.text, sizeof(e.text.text), "%s", s_text);
 #endif
         SDL_PushEvent(&e);
+    } else if (strncmp(c, "content-import:", 15) == 0 && m) {
+        /* Host test interface: bypass native pickers during importer QA. */
+        char args[1400];
+        snprintf(args, sizeof(args), "%s", c + 15);
+        char* path = strchr(args, '|');
+        char* title = path ? strchr(path + 1, '|') : NULL;
+        if (path && title) {
+            *path++ = 0; *title++ = 0;
+            launcher_model_set_view(m, LNG_VIEW_CUSTOM_CONTENT);
+            launcher_model_custom_content_import(m, args, path, title);
+        }
+    } else if (strcmp(c, "content-submit") == 0 && m) {
+        launcher_model_custom_content_review_submit(m);
+    } else if (strcmp(c, "content-cancel") == 0 && m) {
+        launcher_model_custom_content_review_cancel(m);
     } else if (strncmp(c, "wait:", 5) == 0) {
         g_wait_frames = atoi(c + 5);
     } else if (strncmp(c, "shot:", 5) == 0) {
@@ -331,6 +438,13 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
 
 void launcher_debug_step(LauncherPlatform* p, LauncherModel* m) {
     if (launcher_debug_step_impl(p, m)) m->action = LNG_ACTION_QUIT;
+    /* Complete only the awaited event, whether LAUNCH arrived before this
+     * step or synchronously inside netplay:play. Never execute the next
+     * command over a successful launch; a returned launcher may do that. */
+    if (g_active && m->action == LNG_ACTION_LAUNCH && g_cmd_index < g_cmd_count &&
+        strcmp(g_cmds[g_cmd_index], "netplay:wait-start") == 0)
+        ++g_cmd_index;
+    if (m->action == LNG_ACTION_LAUNCH) launcher_debug_note_launch();
 }
 
 bool launcher_debug_step_pending(LauncherPlatform* p) {

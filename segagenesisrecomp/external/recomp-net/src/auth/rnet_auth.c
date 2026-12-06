@@ -31,6 +31,7 @@ typedef HANDLE auth_thread_t;
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 typedef pthread_t auth_thread_t;
 #endif

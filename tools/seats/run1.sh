@@ -1,5 +1,8 @@
 #!/bin/bash
 # run1.sh <build> <out> <name> <seats> <frames> <script> [env...] -- one headless run, prints the state hash.
+# Smooth play is on by default (game/nhl94_spec.c) and changes every hash; the
+# baselines are the console's original timing.
+export NHL94_CPU_HEADROOM=${NHL94_CPU_HEADROOM:-1}
 B=$(cd "$1" && pwd); OUT=$2; name=$3; seats=$4; frames=$5; script=$6; shift 6
 HERE=$(cd "$(dirname "$0")" && pwd); ROM="$HERE/../../game/NHL94.bin"; mkdir -p "$OUT"
 rm -f "$B/NHL94.srm"

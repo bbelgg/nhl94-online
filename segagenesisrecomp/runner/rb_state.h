@@ -79,6 +79,9 @@ size_t genesis_rb_save(void *dst, size_t cap);
  * On a section failure after validation (cannot happen for a blob this
  * process wrote) the machine is left partially restored and 0 returned. */
 int genesis_rb_load(const void *src, size_t len);
+/* Desync repair: load every section EXCEPT exec from another process's blob of
+ * the same build; exec (host addresses) stays ours. See rb_state.c. */
+int genesis_rb_load_portable(const void *src, size_t len);
 /* The same restore without bookkeeping side effects: no feedback-replay
  * checkpoint row, no GameVideo.presentation_reset. For blobs from
  * genesis_rb_save_untracked (speculative views, multiview.h). */

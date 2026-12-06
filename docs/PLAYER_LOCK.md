@@ -464,6 +464,12 @@ Code: `game/nhl94_tags.c` (capture + drawing), `game/nhl94_tagnames.c`
 (seat -> name, pure), `nhl94_seats_human_objects` in `nhl94_seats.c` (who is
 human), the engine hook `GameSpec.present_overlay` (below).
 
+**Opponents only at stoppages (2026-12-04).** While the clock runs (`gmclock` clear and no
+`sf2faceoff`) a viewer sees only its own team's tags; at whistles and faceoffs every human's tag
+shows. The viewer's team is the local seat's (an explicit `NHL94_VIEWS` view: that view's team,
+`nhl94_view_team`); Classic and spectators have no team and see every tag. Checked in two browser
+tabs: at the faceoff both GRETZKY and ROY show, during play the away goalie's view shows only ROY.
+
 **Who is human.** Position lock: seat k's object as `seat_target` resolves it
 this frame, if it carries `pfjoycon` (a seat with no device / empty slot
 has none, so no tag). Classic (and the lock suspended for a penalty shot /
@@ -619,6 +625,23 @@ code: `game/nhl94_seats.c` (`force_auto_linechange`, `seat_primary`,
 (`$FFDFB4-BF` and `$FFDFE4-FF` were the only free gaps of the stack-bottom block;
 `$FFE000+` belongs to other features.)
 
+### Line changes are off under Position lock (2026-12-04)
+
+With seats configured the setup menu's **Line Changes** row is always stored as **Off**
+(`OptLine = 1`): hook `$0F7ABA` (`ChangeOption .set`, `move.w d3,0(a2,d7.w)`, `optsetup94.asm`)
+rewrites `d3` to 1 when `d7 = $10` (the Line Changes row). `PrintOptions` passes every row
+through that store before it prints, so the menu shows Off, left / right on the row snap back, and
+`SetupStart` starts the game with Off. What Off means in the cartridge: `InitTeamStructure` takes
+ROM line set 1 (the no-line-change line, which is also the builds' team default), `SetLCmode`,
+`SetFaceoffComputerLine` and `chk4lc` never change a line, and neither the skating drain
+(`logic94.asm .sube`) nor `burst` costs energy, so there is **no fatigue**. The cartridge's own
+default is already Off; the hook only stops a player choosing On / Auto. Classic (no seats) keeps
+the menu as it is. Scripts that write `OptLine = 0` into RAM after the menu (the `--optline 0`
+tests below) bypass the store, so the automatic mode described next is still exercised by them.
+Check: a script that writes `OptLine = 0`, then presses DOWN / UP on the menu (a redraw) and
+starts a lock game shows `optline=1` in the seat trace; the seat batteries (`run_checks*.sh`) give
+the same state hashes as before the hook.
+
 ### Line changes: Option B, no mid-play change ever touches a human
 
 Position lock forces the cartridge's own **automatic line-change mode**
@@ -732,8 +755,8 @@ checked only through `find_target`'s code path and the view log (no screenshots)
 
 ## Known limits
 
-- **Line changes.** Position lock forces automatic line changes when the menu
-  has line changes On (above): no box, no mid-play change, no fatigue (`makepde`); the lines
+- **Line changes.** Off under Position lock (the menu row is held at Off, above). With
+  `OptLine = 0` written into RAM (tests only), Position lock forces automatic line changes (above): no box, no mid-play change, no fatigue (`makepde`); the lines
   change at faceoffs, for every team. OptLine = Off/1: no changes at all. A forced pending
   change on a locked skater (`forced_linechange.input`, written by the test, not the game)
   still releases the seat for the bench trip (nothing in the game does that any more).

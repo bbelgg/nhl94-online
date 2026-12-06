@@ -58,6 +58,8 @@ typedef enum {
     GLUE_YIELD_IRQPOLL = 5,  /* glue_yield_for_interrupt_poll                */
     GLUE_YIELD_BREAK   = 6,  /* glue_yield_for_break (rdb Tier-2 park)       */
     GLUE_YIELD_HALT    = 7,  /* parked forever (interp halt / entry return)  */
+    GLUE_YIELD_REBASE  = 8,  /* genesis_guest_stack_reset: never parked; the
+                              * scheduler resets the fiber and resumes it    */
 } GlueYieldSite;
 GlueYieldSite glue_yield_site(void);
 

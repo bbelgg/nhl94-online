@@ -76,10 +76,24 @@ genesisrecomp_add_generated_sources(NHL94_GEN nhl94 "${GAME_DIR}" NHL94.bin
 # ---------------------------------------------------------------------------
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(NHL94_ROSTER_DIR "${CMAKE_CURRENT_BINARY_DIR}/nhl94_roster")
+# Runtime roster: the binary carries no names or ratings; they are read from the
+# player's ROM after reset (game/nhl94_roster_runtime.c). Required for anything
+# served publicly (the web build); the desktop launcher's pre-boot picker needs
+# the build-time table, so it stays the default there.
+if(EMSCRIPTEN)
+  set(_roster_runtime_default ON)
+else()
+  set(_roster_runtime_default OFF)
+endif()
+option(NHL94_ROSTER_RUNTIME "Read the roster table from the ROM at run time" ${_roster_runtime_default})
+set(NHL94_ROSTER_GEN_ARGS "")
+if(NHL94_ROSTER_RUNTIME)
+  set(NHL94_ROSTER_GEN_ARGS --runtime)
+endif()
 add_custom_command(
     OUTPUT "${NHL94_ROSTER_DIR}/nhl94_roster_table.c" "${NHL94_ROSTER_DIR}/nhl94_roster_table.h"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/builds/gen_roster.py"
-            --rom "${GAME_DIR}/NHL94.bin" --out "${NHL94_ROSTER_DIR}"
+            --rom "${GAME_DIR}/NHL94.bin" --out "${NHL94_ROSTER_DIR}" ${NHL94_ROSTER_GEN_ARGS}
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/builds/gen_roster.py" "${GAME_DIR}/NHL94.bin"
     COMMENT "Generating the build picker's roster table from game/NHL94.bin"
     VERBATIM)
@@ -151,6 +165,7 @@ add_executable(NHL94Recomp
     "${GAME_DIR}/nhl94_aim.c"
     "${GAME_DIR}/nhl94_builds.c"
     "${NHL94_ROSTER_DIR}/nhl94_roster_table.c"
+    "${GAME_DIR}/nhl94_roster_runtime.c"
 )
 add_dependencies(NHL94Recomp ${NHL94_GEN_TARGET})
 
@@ -313,3 +328,11 @@ if(GENESISRECOMP_NETPLAY)
         target_compile_definitions(NHL94Recomp PRIVATE GENESIS_NETPLAY_SOURCE_IDENTITY=1)
     endif()
 endif()
+
+# The engine's runner setup (2026-12) puts executables in <build>/bin. Every
+# NHL 94 script, package and web/stage tool expects <build>/NHL94Recomp, and
+# the launcher assets, SDL2.dll and debug.ini follow TARGET_FILE_DIR, so keep
+# the exe at the top of the build tree.
+# Deferred: the engine applies its runner requirements (bin/) in a deferred
+# call queued earlier, so this one runs after it.
+cmake_language(DEFER CALL set_property TARGET NHL94Recomp PROPERTY RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

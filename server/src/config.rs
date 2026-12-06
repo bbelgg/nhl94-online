@@ -121,6 +121,25 @@ pub struct Config {
     /// Empty means dodges are recorded but cost nothing -- a deployment may
     /// want the record before it wants the penalty.
     pub automatch_dodge_cooldowns: Vec<u64>,
+    /// ---- Server-hosted rooms (all optional; see `ws_lobby::spawn_host_child`)
+    ///
+    /// `NHL94_HOST_NODE`: the Node binary that runs the launcher (default
+    /// "node", resolved through PATH).
+    pub host_node: String,
+    /// `NHL94_HOST_LAUNCHER`: absolute path of the Node script that is a
+    /// room's headless match authority.
+    pub host_launcher: Option<String>,
+    /// `NHL94_HOST_ROM`: absolute path of the cartridge image handed to it.
+    pub host_rom: Option<String>,
+    /// `NHL94_HOST_LOG_DIR`: where each child's stdout+stderr land, and its
+    /// working directory. Default: the OS temp dir.
+    pub host_log_dir: String,
+    /// Decided ONCE at startup: launcher and ROM both set and both present.
+    /// Advertised in `welcome`; a file vanishing later fails the spawn loudly
+    /// rather than flipping what clients were told.
+    pub server_host_available: bool,
+    /// Why not, for the startup log line. Empty when available.
+    pub server_host_note: String,
 }
 
 impl Config {
@@ -303,7 +322,26 @@ impl Config {
         let chat_filter_extra_path =
             env::var("CHAT_FILTER_EXTRA_PATH").ok().filter(|s| !s.is_empty());
 
+        let host_node = env::var("NHL94_HOST_NODE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "node".to_string());
+        let host_launcher = env::var("NHL94_HOST_LAUNCHER").ok().filter(|s| !s.trim().is_empty());
+        let host_rom = env::var("NHL94_HOST_ROM").ok().filter(|s| !s.trim().is_empty());
+        let host_log_dir = env::var("NHL94_HOST_LOG_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+        let (server_host_available, server_host_note) =
+            server_host_status(host_launcher.as_deref(), host_rom.as_deref());
+
         Ok(Config {
+            host_node,
+            host_launcher,
+            host_rom,
+            host_log_dir,
+            server_host_available,
+            server_host_note,
             geoip_db_path,
             trust_proxy_header,
             chat_filter_enabled,
@@ -362,6 +400,19 @@ impl Config {
         }
         self.game_allowlist.iter().any(|g| g == game_id)
     }
+}
+
+/// Whether server-hosted rooms can run, and if not why (for the startup log).
+fn server_host_status(launcher: Option<&str>, rom: Option<&str>) -> (bool, String) {
+    let (Some(l), Some(r)) = (launcher, rom) else {
+        return (false, "NHL94_HOST_LAUNCHER and NHL94_HOST_ROM are not both set".into());
+    };
+    for (name, path) in [("NHL94_HOST_LAUNCHER", l), ("NHL94_HOST_ROM", r)] {
+        if !std::path::Path::new(path).is_file() {
+            return (false, format!("{name} file does not exist: {path}"));
+        }
+    }
+    (true, String::new())
 }
 
 fn parse_bool_env(raw: &str) -> bool {

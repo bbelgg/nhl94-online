@@ -1,4 +1,5 @@
 #include "rnet_transport.h"
+#include "recomp_net/relay.h"
 
 #include "protocol/rnet_protocol.h"
 
@@ -27,6 +28,11 @@ void rnet_transport_shutdown(RNetTransport *t)
     if (t->mode == RNET_TRANSPORT_LAN_UDP)
     {
         rnet_os_socket_destroy(&t->sock);
+    }
+    if (t->relay != NULL)
+    {
+        rnet_relay_close(t->relay);
+        t->relay = NULL;
     }
     t->mode = RNET_TRANSPORT_NONE;
     t->ice_send = NULL;
@@ -162,6 +168,25 @@ int rnet_transport_start_ice_hub(RNetTransport *t,
     return 0;
 }
 
+int rnet_transport_start_wsrelay(RNetTransport *t, const char *url, int is_host)
+{
+    if (t == NULL || url == NULL || url[0] == '\0')
+    {
+        return -1;
+    }
+    rnet_transport_shutdown(t);
+    t->relay = rnet_relay_open(url);
+    if (t->relay == NULL)
+    {
+        return -1;
+    }
+    t->mode = RNET_TRANSPORT_WSRELAY;
+    t->hub_mode = is_host ? 1 : 0;
+    t->peer_known = 1; /* the relay is the one peer */
+    t->accept_first_peer = 0;
+    return 0;
+}
+
 int rnet_transport_hub_rebind(RNetTransport *t, int from, int to)
 {
     if (t == NULL || !t->hub_mode || from < 1 || to < 1 || from == to ||
@@ -233,11 +258,23 @@ static int hub_packet_from(const rnet_u8 *buf, int n, int src_slot)
         return 0;
     }
     pkt_type = (rnet_u16)(buf[4] | ((rnet_u16)buf[5] << 8));
-    if (pkt_type == RNET_PKT_START || pkt_type == RNET_PKT_DELAY_SYNC)
+    if (pkt_type == RNET_PKT_START || pkt_type == RNET_PKT_DELAY_SYNC || pkt_type == RNET_PKT_AUTH_SEAL)
     {
         return 0;
     }
     return (int)buf[RNET_HUB_HEADER_LEN] == src_slot;
+}
+
+/* Delivered to the hub's own process but relayed to nobody: AUTH_ACK and REPAIR_ACK are for the
+ * authority alone, and fanning it out would be the O(N^2) chatter the auth mode
+ * exists to remove. */
+static int hub_relays(const rnet_u8 *buf, int n)
+{
+    rnet_u16 pkt_type;
+    if (buf == NULL || n < 6)
+        return 0;
+    pkt_type = (rnet_u16)(buf[4] | ((rnet_u16)buf[5] << 8));
+    return pkt_type != RNET_PKT_AUTH_ACK && pkt_type != RNET_PKT_REPAIR_ACK;
 }
 
 /* LAN hub: a seat is pinned to the first address that speaks for it with a
@@ -280,7 +317,7 @@ static int hub_learn_and_forward(RNetTransport *t, const rnet_u8 *buf, int n, co
         return 0;
     }
 
-    for (i = 0; i < RNET_HUB_MAX_PEERS; ++i)
+    for (i = 0; i < RNET_HUB_MAX_PEERS && hub_relays(buf, n); ++i)
     {
         if (!t->hub_slot_known[i] || i == slot)
         {
@@ -370,7 +407,24 @@ int rnet_transport_send(RNetTransport *t, const rnet_u8 *buf, size_t len)
         }
         return t->ice_send(t->ice_ctx, buf, len);
     }
+    if (t->mode == RNET_TRANSPORT_WSRELAY)
+    {
+        rnet_relay_pump(t->relay);
+        if (rnet_relay_state(t->relay) == RNET_RELAY_CLOSED)
+        {
+            return -1;
+        }
+        /* Not open yet: a datagram lost, as on any link still coming up. */
+        return rnet_relay_send(t->relay, buf, len) == 0 ? (int)len : 0;
+    }
     return -1;
+}
+
+size_t rnet_transport_tx_backlog(const RNetTransport *t)
+{
+    if (t == NULL || t->mode != RNET_TRANSPORT_WSRELAY || t->relay == NULL)
+        return 0u;
+    return rnet_relay_backlog(t->relay);
 }
 
 /* One datagram straight off the wire. `out_src` is the sender when the mode
@@ -451,7 +505,7 @@ static int transport_recv_raw(RNetTransport *t, rnet_u8 *buf, size_t cap,
                 }
                 t->hub_slot_known[i] = 1;
                 t->peer_known = 1;
-                for (j = 1; j < RNET_HUB_MAX_PEERS; ++j)
+                for (j = 1; j < RNET_HUB_MAX_PEERS && hub_relays(buf, (int)out_len); ++j)
                 {
                     if (j == i || t->hub_ice_ctx[j] == NULL)
                     {
@@ -464,6 +518,30 @@ static int transport_recv_raw(RNetTransport *t, rnet_u8 *buf, size_t cap,
             }
         }
         return 0;
+    }
+    if (t->mode == RNET_TRANSPORT_WSRELAY)
+    {
+        for (;;)
+        {
+            int src = -1;
+            rnet_relay_pump(t->relay);
+            n = rnet_relay_recv(t->relay, &src, buf, cap);
+            if (n <= 0)
+            {
+                return n;
+            }
+            if (t->hub_mode)
+            {
+                /* The relay checked this already; the host does not take
+                 * that on trust for its own copy. */
+                if (!hub_packet_from(buf, n, src))
+                {
+                    continue;
+                }
+                t->hub_slot_known[src] = 1;
+            }
+            return n;
+        }
     }
     if (t->mode == RNET_TRANSPORT_ICE)
     {

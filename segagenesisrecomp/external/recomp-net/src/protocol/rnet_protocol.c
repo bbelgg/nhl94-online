@@ -706,6 +706,138 @@ int rnet_proto_encode_occ_event(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u
     return finish_packet(out, c, cap);
 }
 
+int rnet_proto_encode_auth_seal(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                rnet_u8 local_slot, rnet_u32 auth_sim, rnet_u32 through, rnet_u32 from,
+                                const rnet_s8 *lead, rnet_u8 sub_count, const rnet_u32 *sub_tick,
+                                const rnet_u8 *sub_slot, const RNetRbWireFrame *sub_row)
+{
+    rnet_u8 *c = out;
+    rnet_u8 i;
+    if (sub_count > RNET_AUTH_SUB_MAX || (sub_count > 0 && (!sub_tick || !sub_slot || !sub_row)) ||
+        cap < (size_t)(10 + 2 + 12 + RNET_AUTH_SEATS + 1 + (4 + 1 + RNET_RB_SEAL_ROWS_WIRE_FRAME_BYTES) * sub_count + 4))
+    {
+        return -1;
+    }
+    write_u32(&c, magic);
+    write_u16(&c, RNET_PKT_AUTH_SEAL);
+    write_u32(&c, session_id);
+    *c++ = local_slot;
+    *c++ = 0;
+    write_u32(&c, auth_sim);
+    write_u32(&c, through);
+    write_u32(&c, from);
+    for (i = 0; i < RNET_AUTH_SEATS; ++i)
+        *c++ = lead ? (rnet_u8)lead[i] : 0u;
+    *c++ = sub_count;
+    for (i = 0; i < sub_count; ++i)
+    {
+        write_u32(&c, sub_tick[i]);
+        *c++ = sub_slot[i];
+        write_rb_frame(&c, &sub_row[i]);
+    }
+    return finish_packet(out, c, cap);
+}
+
+int rnet_proto_encode_auth_ack(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                               rnet_u8 local_slot, rnet_u32 held, rnet_u32 dtick, rnet_u32 digest)
+{
+    rnet_u8 *c = out;
+    if (cap < 10 + 2 + 12 + 4)
+    {
+        return -1;
+    }
+    write_u32(&c, magic);
+    write_u16(&c, RNET_PKT_AUTH_ACK);
+    write_u32(&c, session_id);
+    *c++ = local_slot;
+    *c++ = 0;
+    write_u32(&c, held);
+    write_u32(&c, dtick);
+    write_u32(&c, digest);
+    return finish_packet(out, c, cap);
+}
+
+rnet_u32 rnet_proto_crc32(const rnet_u8 *data, size_t len)
+{
+    static rnet_u32 table[256];
+    static int ready;
+    rnet_u32 crc = 0xffffffffu;
+    size_t i;
+    if (!ready)
+    {
+        rnet_u32 n, k;
+        for (n = 0; n < 256u; ++n)
+        {
+            rnet_u32 c = n;
+            for (k = 0; k < 8u; ++k)
+                c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+            table[n] = c;
+        }
+        ready = 1; /* benign race: every thread computes the same table */
+    }
+    for (i = 0; i < len; ++i)
+        crc = table[(crc ^ data[i]) & 0xffu] ^ (crc >> 8);
+    return crc ^ 0xffffffffu;
+}
+
+int rnet_proto_encode_repair_begin(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                   rnet_u8 local_slot, rnet_u8 target, rnet_u32 id, rnet_u32 total,
+                                   rnet_u32 crc, rnet_u32 tick, rnet_u32 tag)
+{
+    rnet_u8 *c = out;
+    if (cap < 10 + 2 + 20 + 4)
+        return -1;
+    write_u32(&c, magic);
+    write_u16(&c, RNET_PKT_REPAIR_BEGIN);
+    write_u32(&c, session_id);
+    *c++ = local_slot;
+    *c++ = target;
+    write_u32(&c, id);
+    write_u32(&c, total);
+    write_u32(&c, crc);
+    write_u32(&c, tick);
+    write_u32(&c, tag);
+    return finish_packet(out, c, cap);
+}
+
+int rnet_proto_encode_repair_chunk(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                   rnet_u8 local_slot, rnet_u8 target, rnet_u32 id, rnet_u32 offset,
+                                   const rnet_u8 *data, rnet_u16 size)
+{
+    rnet_u8 *c = out;
+    if (data == NULL || size == 0 || size > RNET_STATE_CHUNK_MAX || cap < 10u + 2u + 10u + 2u + size + 4u)
+        return -1;
+    write_u32(&c, magic);
+    write_u16(&c, RNET_PKT_REPAIR_CHUNK);
+    write_u32(&c, session_id);
+    *c++ = local_slot;
+    *c++ = target;
+    write_u32(&c, id);
+    write_u32(&c, offset);
+    write_u16(&c, size);
+    memcpy(c, data, size);
+    c += size;
+    return finish_packet(out, c, cap);
+}
+
+int rnet_proto_encode_repair_ack(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                 rnet_u8 local_slot, rnet_u8 target, rnet_u32 id, rnet_u32 watermark,
+                                 rnet_u32 holes)
+{
+    rnet_u8 *c = out;
+    if (cap < 10 + 2 + 12 + 4)
+        return -1;
+    write_u32(&c, magic);
+    write_u16(&c, RNET_PKT_REPAIR_ACK);
+    write_u32(&c, session_id);
+    *c++ = local_slot;
+    *c++ = target;
+    write_u32(&c, id);
+    write_u32(&c, watermark);
+    write_u32(&c, holes);
+    return finish_packet(out, c, cap);
+}
+
 int rnet_proto_encode_occ_ack(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
                               rnet_u8 local_slot, rnet_u16 gen)
 {
@@ -1170,6 +1302,76 @@ int rnet_proto_decode(const rnet_u8 *data, size_t len, rnet_u32 expect_magic, RN
             out->occ[i].present = *c++ ? 1u : 0u;
             out->occ[i].gen = read_u16(&c);
         }
+        break;
+    case RNET_PKT_AUTH_SEAL:
+        if ((size_t)(end - c) < 2 + 12 + RNET_AUTH_SEATS + 1)
+        {
+            return -1;
+        }
+        out->local_slot = *c++;
+        (void)*c++;
+        out->auth_sim = read_u32(&c);
+        out->auth_through = read_u32(&c);
+        out->auth_from = read_u32(&c);
+        for (i = 0; i < RNET_AUTH_SEATS; ++i)
+            out->auth_lead[i] = (rnet_s8)*c++;
+        out->auth_sub_count = *c++;
+        if (out->auth_sub_count > RNET_AUTH_SUB_MAX ||
+            (size_t)(end - c) != (4u + 1u + RNET_RB_SEAL_ROWS_WIRE_FRAME_BYTES) * out->auth_sub_count)
+        {
+            return -1;
+        }
+        for (i = 0; i < out->auth_sub_count; ++i)
+        {
+            out->auth_sub_tick[i] = read_u32(&c);
+            out->auth_sub_slot[i] = *c++;
+            read_rb_frame(&c, &out->auth_sub_row[i]);
+        }
+        break;
+    case RNET_PKT_AUTH_ACK:
+        if ((size_t)(end - c) != 14)
+        {
+            return -1;
+        }
+        out->local_slot = *c++;
+        (void)*c++;
+        out->auth_through = read_u32(&c);
+        out->auth_dtick = read_u32(&c);
+        out->auth_digest = read_u32(&c);
+        break;
+    case RNET_PKT_REPAIR_BEGIN:
+        if ((size_t)(end - c) != 22)
+            return -1;
+        out->local_slot = *c++;
+        out->rep_target = *c++;
+        out->rep_id = read_u32(&c);
+        out->rep_total = read_u32(&c);
+        out->rep_crc = read_u32(&c);
+        out->rep_tick = read_u32(&c);
+        out->rep_tag = read_u32(&c);
+        break;
+    case RNET_PKT_REPAIR_CHUNK:
+        if ((size_t)(end - c) < 12)
+            return -1;
+        out->local_slot = *c++;
+        out->rep_target = *c++;
+        out->rep_id = read_u32(&c);
+        out->rep_offset = read_u32(&c);
+        out->rep_size = read_u16(&c);
+        if (out->rep_size == 0 || out->rep_size > RNET_STATE_CHUNK_MAX ||
+            (size_t)(end - c) != out->rep_size)
+            return -1;
+        memcpy(out->state_chunk, c, out->rep_size);
+        c += out->rep_size;
+        break;
+    case RNET_PKT_REPAIR_ACK:
+        if ((size_t)(end - c) != 14)
+            return -1;
+        out->local_slot = *c++;
+        out->rep_target = *c++;
+        out->rep_id = read_u32(&c);
+        out->rep_offset = read_u32(&c);
+        out->rep_holes = read_u32(&c);
         break;
     case RNET_PKT_OCC_ACK:
         if ((size_t)(end - c) != 4)

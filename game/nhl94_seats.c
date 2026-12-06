@@ -45,6 +45,9 @@
  *                         virtual pad is swapped into pad 3's (home) or pad
  *                         4's (away) slots for its own object's pad block, so
  *                         the game's own pad-3/4 code runs doinput for it.
+ *   $0F7ABA ChangeOption .set (continues): the setup menu's Line Changes row
+ *                         is stored as Off while seats are configured (no line
+ *                         changes, no fatigue under Position lock).
  *   $00D462 assgoaliectrl .cont2 (continues): pf3gctrl cleared on a seat's
  *                         goalie, cancelling the camera-distance rule (the
  *                         shared camera must not decide who controls him).
@@ -525,7 +528,17 @@ void nhl94_seats_config_image(char *out, size_t cap)
     for (int i = 0; i < n; i++) { bt[i] = tmp[i].team; br[i] = tmp[i].role; }
     nhl94_builds_suffix(bt, br, n, seg, sizeof seg);
     size_t sl = strlen(seg);
-    if (l + (l ? 1u : 0u) + strlen("nhl94.seats=") + strlen(mark) + (f4 ? 4u : 0u) + strlen(s_local_canon) + sl < cap) {
+    /* Fit the readable list into what the ROOM carries, not into `cap`: the
+     * engine asks into a roomy 512-byte buffer and only then checks the
+     * image against GenesisSessionConfig.game, so comparing with cap never
+     * compacted and a 6/12-seat host refused its own session. */
+#if GENESIS_HAS_RECOMP_NET
+    size_t room = sizeof(((GenesisSessionConfig *)0)->game);
+#else
+    size_t room = cap;                   /* no rooms in a build without netplay */
+#endif
+    if (room > cap) room = cap;
+    if (l + (l ? 1u : 0u) + strlen("nhl94.seats=") + strlen(mark) + (f4 ? 4u : 0u) + strlen(s_local_canon) + sl < room) {
         snprintf(out + l, cap - l, "%snhl94.seats=%s%s%s%s", l ? ";" : "", mark, f4 ? "4v4," : "", s_local_canon, seg);
         return;
     }
@@ -1692,6 +1705,14 @@ int nhl94_seats_instruction_hook(uint32_t pc, int *mine)
     case NHL94_ROM_CHK4PASS_BLUE:
     case NHL94_ROM_CHK4PASS_BACK:
         call_hook(pc);
+        return 0;
+    case NHL94_ROM_OPT_STORE:
+        /* Position lock = no line changes: the setup menu's Line Changes row is stored as
+         * Off (1) whatever the pad chose, and PrintOptions limits every row through this
+         * store before it prints, so the menu shows Off and SetupStart starts with Off
+         * (InitTeamStructure takes the no-line-change line, no energy drain). */
+        if (nhl94_seats_count() && (g_cpu.D[7] & 0xFFFFu) == NHL94_OPT_LINE_OFS)
+            g_cpu.D[3] = (g_cpu.D[3] & 0xFFFF0000u) | 1u;
         return 0;
     case NHL94_ROM_DOPASS_PICKED:
         call_hook(pc);          /* an AI carrier asked by a seat: unchanged */

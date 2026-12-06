@@ -10,7 +10,6 @@
  * ±0.5% servo (which crackled because every correction dropped/duplicated
  * samples) and the >8-frame hard-drop. See recomp_audio_drc.h. This is the only
  * TU that pulls in the implementation. */
-#define RECOMP_AUDIO_DRC_IMPL
 #include "recomp_audio_drc.h"
 
 /* Volume divisors from the reference mixer (clownmdemu-frontend-common/mixer.h).
@@ -33,6 +32,7 @@ void audio_set_master_volume(int pct)
 }
 
 static SDL_AudioDeviceID s_dev = 0;
+static unsigned s_dev_samples; static int s_dev_rate;   /* negotiated device buffer (web report) */
 static int               s_playback_enabled = 0;
 
 /* DRC bridge state. Producer (rab_push) runs on the emulation/main thread inside
@@ -175,6 +175,7 @@ int audio_init(int psg_sample_rate)
         fprintf(stderr, "audio: SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
         return -1;
     }
+    s_dev_samples = got.samples; s_dev_rate = got.freq;
     if (s_buffer_trace)
         fprintf(stderr, "[audio device] driver=%s rate=%d samples=%u channels=%u format=%u\n",
                 SDL_GetCurrentAudioDriver(), got.freq, (unsigned)got.samples,
@@ -213,6 +214,29 @@ int audio_init(int psg_sample_rate)
             cfg.stretch_enable ? "on" : "off");
     return 0;
 }
+
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+/* Browser: the shutdown trace never prints (the page is closed, main never
+ * returns), so the page asks for the live DRC bridge counters instead:
+ * Module.ccall('genesis_web_audio_report', 'string'). Latency = ring fill +
+ * the device buffer + WebAudio's own (AudioContext.baseLatency/outputLatency). */
+EMSCRIPTEN_KEEPALIVE const char *genesis_web_audio_report(void)
+{
+    static char buf[384];
+    if (!s_dev || !s_bridge_ready) return "{\"open\":0}";
+    snprintf(buf, sizeof buf,
+             "{\"open\":1,\"device_samples\":%u,\"device_rate\":%d,\"fill_ms\":%.2f,\"target_ms\":%.1f,"
+             "\"pushed\":%llu,\"pulled\":%llu,\"underruns\":%llu,\"overflow_drops\":%llu,"
+             "\"conceal_events\":%llu,\"conceal_frames\":%llu,\"correction\":%.5f,\"discarded_ticks\":%llu}",
+             (unsigned)s_dev_samples, s_dev_rate, rab_fill_ms(&s_bridge), s_bridge.cfg.target_ms,
+             (unsigned long long)s_bridge.stats.pushed_frames, (unsigned long long)s_bridge.stats.pulled_frames,
+             (unsigned long long)s_bridge.stats.underrun_events, (unsigned long long)s_bridge.stats.overflow_drops,
+             (unsigned long long)s_bridge.stats.stretch_events, (unsigned long long)s_bridge.stats.stretch_frames,
+             s_bridge.stats.last_correction, (unsigned long long)audio_discarded_ticks());
+    return buf;
+}
+#endif
 
 void audio_close(void)
 {
@@ -287,11 +311,36 @@ void audio_discard_playback(void)
     SDL_UnlockAudioDevice(s_dev);
 }
 
+/* Netplay catch-up (HOST_AUTHORITY_PLAN.md 3a): the driver asks for N extra
+ * ticks run back to back; their sound must not reach the bridge, or the ring
+ * overfills (and a held-back tick would starve it). The host marks each tick
+ * that is surplus to wall clock; while discards are owed, such a tick's sound
+ * is dropped and the next block fades in from the last sample pushed, so the
+ * skip is a jump forward in the music, not a click. WAV capture is untouched. */
+static int s_discard_pending, s_discard_this, s_xfade_next;
+static int16_t s_last_l, s_last_r;
+static uint64_t s_discarded_ticks;
+#define AUDIO_XFADE_FRAMES 64
+
+void audio_discard_ticks(int n)
+{
+    if (n <= 0) return;
+    s_discard_pending += n;
+    if (s_discard_pending > 600) s_discard_pending = 600;
+}
+
+void audio_mark_surplus_tick(int surplus)
+{
+    s_discard_this = surplus && s_discard_pending > 0;
+}
+
+uint64_t audio_discarded_ticks(void) { return s_discarded_ticks; }
+
 void audio_flush(uint32_t wall_frame, int realtime,
                  const int16_t *fm_buf,  size_t fm_frames,
                  const int16_t *psg_buf, size_t psg_frames)
 {
-    if (s_dev == 0 || psg_buf == NULL || psg_frames == 0)
+    if ((s_dev == 0 && !s_wav_file) || psg_buf == NULL || psg_frames == 0)
         return;
 
     if (psg_frames > OUT_BUF_FRAMES)
@@ -369,7 +418,25 @@ void audio_flush(uint32_t wall_frame, int realtime,
      * callback. The bridge's P-only controller + faded/pitch-preserving conceal
      * replace the old ±0.5% nearest-neighbor servo and the >8-frame hard drop
      * (every one of which was a discard = a click/crackle). */
-    if (realtime && s_bridge_ready) {
+    if (realtime && s_bridge_ready && s_discard_this) {
+        /* A surplus catch-up tick: its sound is dropped (see audio_discard_ticks). */
+        s_discard_this = 0;
+        s_discard_pending--;
+        s_discarded_ticks++;
+        s_xfade_next = 1;
+    } else if (realtime && s_bridge_ready) {
+        if (s_xfade_next) {
+            /* Fade from the last sample the speaker got into this block. */
+            size_t n = psg_frames < AUDIO_XFADE_FRAMES ? psg_frames : AUDIO_XFADE_FRAMES;
+            for (size_t i = 0; i < n; ++i) {
+                int32_t w = (int32_t)i, W = (int32_t)n;
+                s_out[i * 2 + 0] = (int16_t)((s_last_l * (W - w) + s_out[i * 2 + 0] * w) / W);
+                s_out[i * 2 + 1] = (int16_t)((s_last_r * (W - w) + s_out[i * 2 + 1] * w) / W);
+            }
+            s_xfade_next = 0;
+        }
+        s_last_l = s_out[(psg_frames - 1) * 2 + 0];
+        s_last_r = s_out[(psg_frames - 1) * 2 + 1];
         Uint64 prepare_begin = s_buffer_trace ? SDL_GetPerformanceCounter() : 0;
         if (s_playback_enabled) {
             for (size_t i = 0; i < psg_frames * 2; ++i)

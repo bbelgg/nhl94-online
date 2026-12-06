@@ -223,12 +223,23 @@ typedef struct RecompNetplayHostHooks {
      * Requires recomp-net/lan_room.h. No galleries or occupied-seat trades
      * are offered by this initial protocol. Online server rooms are unchanged. */
     int lan_max_players;
+    /* Room exit, including application shutdown. Called before clearing role.
+     * Match soft-return does not invoke it. */
+    void (*room_leave)(void *ctx, int was_host);
+    /* Runs before the UI clears launch state/untaken ICE connections. */
+    int (*launch_prepare)(void *ctx, const RecompLauncherCNetplayLaunch *launch);
+    /* Optional (append-only): the caption of the session-variant selector in
+     * the room (for example "Online view"). NULL or "" keeps the generic
+     * "Connection type". The string must outlive this backend. */
+    const char *session_variant_title;
 } RecompNetplayHostHooks;
 
 /* Present since RecompNetplayHostHooks.netplay_max_players was appended. */
 #define RECOMP_NETPLAY_HOST_HAS_NETPLAY_MAX_PLAYERS 1
 #define RECOMP_NETPLAY_HOST_HAS_DELAY_SYNC_FROM_PLAYERS 1
 #define RECOMP_NETPLAY_HOST_HAS_LAN_MAX_PLAYERS 1
+#define RECOMP_NETPLAY_HOST_HAS_ROOM_LIFECYCLE 1
+#define RECOMP_NETPLAY_HOST_HAS_SESSION_VARIANT_TITLE 1
 
 /* Init once before the launcher first opens. `hooks` is copied (the strings
  * and hook tables it points to must outlive the process's netplay use).

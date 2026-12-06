@@ -20,6 +20,9 @@
 #   tools/seats/rb_probe_seats.sh build/NHL94Recomp game/NHL94.bin 3000 30:8 \
 #       gameplay -- --seats home:C,away:G
 set -u
+# Smooth play is on by default (game/nhl94_spec.c) and changes every hash; the
+# baselines are the console's original timing.
+export NHL94_CPU_HEADROOM=${NHL94_CPU_HEADROOM:-1}
 EXE="${1:?usage: rb_probe_seats.sh <exe> <rom> [frames] [period:depth] [scenario] [-- args]}"
 ROM="${2:?usage}"
 FRAMES="${3:-3000}"

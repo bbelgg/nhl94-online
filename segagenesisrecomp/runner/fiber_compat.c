@@ -22,6 +22,17 @@
  */
 #include "fiber_compat.h"
 
+#if defined(__EMSCRIPTEN__)
+/* wasm32 (W0a spike, docs/WASM_FIBER_SPIKE.md): an asymmetric Asyncify
+ * coroutine by default; -DFIBER_WASM_EMFIBER selects Emscripten's symmetric
+ * fibers instead (much slower: they unwind the scheduler on every switch). */
+#  if defined(FIBER_WASM_EMFIBER)
+#    include "fiber_compat_emscripten.inc"
+#  else
+#    include "fiber_compat_wasm_asym.inc"
+#  endif
+#else
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -206,10 +217,10 @@ static uintptr_t ctx_saved_sp(const _mco_ctxbuf *c)
 {
 #if defined(__x86_64__) || defined(_M_X64)
     return (uintptr_t)c->rsp;
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__ARM_EABI__)
     return (uintptr_t)c->sp;
 #else
-#  error "fiber_compat: unsupported architecture (minicoro asm: x86-64, aarch64)"
+#  error "fiber_compat: unsupported architecture (minicoro asm: x86-64, aarch64, ARM EABI)"
 #endif
 }
 
@@ -454,3 +465,5 @@ int fiber_stack_range(fiber_t fiber, uintptr_t *lo, uintptr_t *top)
     if (top) *top = f->stack_top;
     return 0;
 }
+
+#endif /* !__EMSCRIPTEN__ */

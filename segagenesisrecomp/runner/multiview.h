@@ -114,6 +114,16 @@ typedef struct GenesisMultiviewHost {
     /* After the last view and the final restore. Optional. */
     void (*end)(void *ctx);
     void *ctx;
+    /* Display-raster views (GameSpec.view_display_raster): run ONE tick as
+     * run_tick does but draw nothing (its picture is never grabbed), and
+     * draw the VDP as it stands with no CPU (machine_raster_frame) into the
+     * frame grab copies. Both optional; without them views run full ticks. */
+    int  (*run_tick_nodraw)(void *ctx, const GenesisSimInput *in);
+    void (*raster)(void *ctx);
+    /* High-refresh view pictures: draw the VDP as it stands into the frame
+     * grab copies, with the presentation parameters already set and NO
+     * pre-raster work (nothing may reach guest memory). Optional. */
+    void (*raster_saved)(void *ctx);
 } GenesisMultiviewHost;
 
 /* --views <n>[:<debug>] | [<n>]@<game-arg>; must precede the first use.
@@ -158,6 +168,26 @@ void        genesis_multiview_set_label(int view, const char *label);
 const char *genesis_multiview_label(int view);   /* "" when unset */
 /* Ensure dst holds stride*height pixels; 1 on success. */
 int  genesis_multiview_image_reserve(GenesisViewImage *dst, int stride, int height);
+
+/* ---- High-refresh view pictures (SMOOTH_PLAY_PLAN.md lever F) ----------
+ * With a mode set, every view round also keeps the view's VDP as its
+ * picture was drawn. genesis_multiview_interp_render then draws each view
+ * again from that copy, after GameSpec.view_interp_edit moved its sprites
+ * and scroll by `t` ticks of the last frame's motion: t in [-1, 0] lies
+ * between the previous picture and the latest ("interp": smooth, one tick
+ * late), t in [0, 1) ahead of the latest ("predict": no added delay). No
+ * guest code runs and nothing reaches guest memory; the machine's VDP is
+ * swapped back exactly. GENESIS_VIEW_INTERP=off|interp|predict (default off;
+ * the host may set it with genesis_multiview_set_interp). */
+enum { GENESIS_VIEW_INTERP_OFF = 0, GENESIS_VIEW_INTERP_INTERP = 1, GENESIS_VIEW_INTERP_PREDICT = 2 };
+void genesis_multiview_set_interp(int mode);
+int  genesis_multiview_interp_mode(void);
+/* Draw every view at `t` (see above); returns the number drawn (a view the
+ * game refuses, e.g. a held or turned picture, shows its latest image). */
+int  genesis_multiview_interp_render(double t, const GenesisMultiviewHost *host);
+/* What to show for view k now: the last interp_render picture since the
+ * latest round, else the round's image. */
+const GenesisViewImage *genesis_multiview_present_image(int view);
 
 /* Exit line: "multiview: summary views=.. ticks=.. ms/tick p50 p99 mean". */
 void genesis_multiview_summary(void);

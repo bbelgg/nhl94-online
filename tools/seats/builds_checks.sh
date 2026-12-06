@@ -6,6 +6,9 @@
 # (same builds: TIMELINE identical; different builds: REFUSED), the lobby signal path (needs a local lobby
 # server on RNET_LOBBY_URL, default ws://127.0.0.1:18741), unit tests.
 set -u
+# Smooth play is on by default (game/nhl94_spec.c) and changes every hash; the
+# baselines are the console's original timing.
+export NHL94_CPU_HEADROOM=${NHL94_CPU_HEADROOM:-1}
 B=$(cd "${1:?build dir}" && pwd); OUT="${2:?out dir}"; PEERS="${3:-}"
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT="$HERE/../.."; ROM="$ROOT/game/NHL94.bin"
 mkdir -p "$OUT"

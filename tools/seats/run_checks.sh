@@ -4,6 +4,9 @@
 # Prints state hashes (twice each), lock summaries, rb_probe verdicts and the
 # 2-process localhost rollback netplay TIMELINE comparison.
 set -u
+# Smooth play is on by default (game/nhl94_spec.c) and changes every hash; the
+# baselines are the console's original timing.
+export NHL94_CPU_HEADROOM=${NHL94_CPU_HEADROOM:-1}
 # Per-player builds (docs/BUILDS.md) are ON by default and change the seat hashes; these batteries are the
 # pre-builds baselines, so they run with builds off. tools/seats/builds_checks.sh covers builds on.
 export NHL94_BUILDS=off

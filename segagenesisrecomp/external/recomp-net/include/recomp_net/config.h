@@ -17,7 +17,10 @@ extern "C" {
  * ICE hub keeps a 32-bit agent mask). */
 #define RNET_HUB_MAX_PEERS 32
 #define RNET_INPUT_MAX 32
-#define RNET_HISTORY_LENGTH 128
+/* Rows per seat each peer keeps (and can resend). 512 ticks ~ 8.5 s at 60 Hz: a seat that
+ * stalls (hidden tab, GC pause, a busy laptop) for that long still catches up from the
+ * others' rings instead of waiting for rows nobody holds any more. Not on the wire. */
+#define RNET_HISTORY_LENGTH 512
 #define RNET_DEFAULT_BUNDLE_REDUNDANCY 3
 
 typedef struct RNetConfig
@@ -75,6 +78,11 @@ typedef struct RNetConfig
      * log instead of the 128-row ring, and the authority accepts SEAT_CLAIM.
      * 0 = the old behaviour. */
     rnet_u8 late_join;
+    /* Auth mode (wire v8): every seat keeps its OWN input delay. A guest does
+     * not adopt the host's D from HELLO; each seat may change its own later
+     * (rnet_session_set_local_delay). Rows are keyed by the tick that consumes
+     * them, so seats with different D interoperate. 0 = adopt the host's. */
+    rnet_u8 own_delay;
 } RNetConfig;
 
 /* How long START waits for rostered spectators once every seat is ready. */

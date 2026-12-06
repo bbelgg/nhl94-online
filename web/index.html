@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NHL '94 Online</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>NHL '94 Online</h1>
+  <div class="row"><a href="offline.html" class="hint">Practice offline vs CPU</a><div id="conn" class="pill">offline</div></div>
+</header>
+
+<main id="lobby-view">
+  <section class="card" id="me-card">
+    <label>Your name <input id="name" maxlength="24" autocomplete="nickname"></label>
+    <div id="rom-row">
+      <span id="rom-status">No ROM selected.</span>
+      <label class="button" for="rom-file">Choose ROM…</label>
+      <input type="file" id="rom-file" accept=".bin,.md,.gen,.smd" hidden>
+      <button id="rom-forget" class="link" hidden>forget</button>
+    </div>
+    <p class="hint">The game runs from your own copy of the NHL Hockey '94 (Genesis, USA) cartridge image.
+      It stays in this browser and is never uploaded.
+      <a href="https://www.nhl94.com/multimedia/apps/nhl94_original_bin.zip" target="_blank" rel="noopener">Get original nhl94 bin</a></p>
+  </section>
+
+  <section class="card" id="rooms-card">
+    <div class="row">
+      <h2>Rooms</h2>
+      <button id="open-create">Create room</button>
+    </div>
+    <table id="rooms"><thead><tr><th>Room</th><th>Mode</th><th>Players</th><th></th></tr></thead><tbody></tbody></table>
+    <p id="rooms-empty" class="hint">No rooms yet. Create one.</p>
+    <details class="hint" id="modes-help"><summary>How the modes work</summary>
+      <dl>
+        <dt>1 vs 1 (Classic)</dt>
+        <dd>Like playing on one console: each player runs a whole team, and the pad switches to the skater
+          nearest the puck. Teams, period length, penalties and line changes are set in the game’s own menus
+          after the match starts.</dd>
+        <dt>4 vs 4 and 6 vs 6 (Position lock)</dt>
+        <dd>Each player controls one position (center, wing, defense or goalie) for the whole game, and the CPU
+          plays every empty position. <strong>Line changes are off</strong>: the same players stay on the ice
+          all game, with no fatigue. In the room you choose your position and the NHL ’94 player you play as
+          (his real ratings, number and name). With a teammate on the puck, B calls for a pass.</dd>
+      </dl>
+    </details>
+  </section>
+
+  <details class="card" id="keys-card"><summary>Keyboard and gamepad</summary>
+    <p class="hint">Click a button, then press the key you want for it. Your keys stay in this browser
+      and work from the next game you start.</p>
+    <div id="keys-editor"></div>
+    <p class="hint">Gamepad: d-pad or left stick moves; A = pad B / Circle, B = pad A / Cross,
+      C = pad X / Square, Start = Start. Press any pad button once so the browser lets the game see it.</p>
+  </details>
+
+  <dialog id="create-dlg">
+    <form method="dialog" id="create-form">
+      <h2>Create room</h2>
+      <label>Name <input name="title" maxlength="40" required></label>
+      <label>Mode
+        <select name="mode">
+          <option value="1v1">1 vs 1 – Classic (each player runs a team)</option>
+          <option value="2v2" disabled>2 vs 2 – Classic (coming later)</option>
+          <option value="4v4">4 vs 4 – Position lock</option>
+          <option value="6v6" selected>6 vs 6 – Position lock</option>
+        </select></label>
+      <p id="mode-help" class="hint"></p>
+      <label id="seats-row">Human seats <input name="seats" type="number" min="2" max="12" value="12"></label>
+      <label id="picks-row">Player picks
+        <select name="picks">
+          <option value="any" selected>Each player picks any NHL ’94 player</option>
+          <option value="team">Team defaults only (no picks)</option>
+        </select></label>
+      <label>Timing
+        <select name="timing">
+          <option value="smooth" selected>Smooth play (no slowdown frames)</option>
+          <option value="original">Original timing (as on the console)</option>
+        </select></label>
+      <p class="hint">Smooth play gives the game twice the console’s processor time on the ice, so busy
+        moments no longer drop a frame. Speed and physics are the same; bounces and other chance events
+        play out differently than on a console.</p>
+      <div id="host-row" hidden>
+        <label>Match host
+          <select name="host">
+            <option value="server" selected>This server</option>
+            <option value="player">Me (my browser)</option>
+          </select></label>
+        <p class="hint">The host keeps the match clock. Hosted by the server, no player’s connection or
+          browser tab can slow the match for the others, and the match goes on if you leave.</p>
+      </div>
+      <label>Password (optional) <input name="password" maxlength="32"></label>
+      <div class="row"><button value="cancel" formnovalidate>Cancel</button><button value="ok">Create</button></div>
+    </form>
+  </dialog>
+</main>
+
+<main id="room-view" hidden>
+  <section class="card">
+    <div class="row"><h2 id="room-title"></h2><button id="leave">Leave</button></div>
+    <p id="room-format" class="hint"></p>
+    <div id="room-picks" class="row lockcol"><label class="check">Player picks
+      <select id="picks-sel"><option value="any">Any NHL ’94 player</option><option value="team">Team defaults only</option></select></label>
+      <span id="picks-text" class="hint"></span></div>
+    <p id="room-help" class="hint"></p>
+    <table id="seats"><thead><tr><th>Seat</th><th>Position</th><th>Player</th><th class="lockcol">Plays as</th><th>Ready</th></tr></thead><tbody></tbody></table>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="ready"> Ready</label>
+      <button id="start" hidden disabled>Start match</button>
+    </div>
+    <p id="room-note" class="hint"></p>
+  </section>
+  <dialog id="pick-dlg">
+    <form method="dialog" id="pick-form">
+      <h2 id="pick-title">Choose your player</h2>
+      <p class="hint">Any player of any NHL ’94 team. You keep his ratings, number and name for the whole game.
+        Team default = your team’s own first-line player at your position.</p>
+      <input id="pick-search" placeholder="Search: name, team, city or #number" autocomplete="off">
+      <div id="pick-list"></div>
+      <div class="row"><button type="button" id="pick-default">Team default</button><button value="cancel">Close</button></div>
+    </form>
+  </dialog>
+  <section class="card" id="chat-card">
+    <div id="chat-log"></div>
+    <form id="chat-form"><input id="chat-input" maxlength="240" placeholder="Say something"><button>Send</button></form>
+  </section>
+</main>
+
+<main id="game-view" hidden>
+  <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+  <div id="game-status" class="hint"></div>
+  <details><summary>Controls</summary>
+    <p><span id="keys-line">Arrows: move. A = <kbd>Z</kbd> (pass / check), B = <kbd>X</kbd> (shoot / hook), C = <kbd>C</kbd>, Start = <kbd>Enter</kbd>.</span>
+      A gamepad works too. Change the keys in the lobby (Keyboard and gamepad).</p>
+    <p>View: <kbd>F</kbd> zoom (1x, 1.25x, 1.5x, 2x), <kbd>G</kbd> camera follows you or the puck.
+      On a gamepad: right-stick click and left-stick click. Only your own screen changes.</p>
+    <p>HUD: <kbd>F3</kbd> shows / hides it (frames per second, frame time, ping, rollbacks, late inputs).
+      The game remembers your choice.</p></details>
+</main>
+
+<footer class="hint">Rollback netcode with a host-authoritative clock; every match is relayed through this server.
+  Not affiliated with EA or Sega.</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

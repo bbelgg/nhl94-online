@@ -46,12 +46,14 @@
 #define OPT_ZOOM 3                          /* View zoom (nhl94_view.c), position lock's own view */
 #define OPT_FORMAT 4                        /* Format: 6v6 / 4v4 (nhl94_format.c) */
 #define OPT_PRESET 5
-#define OPT_SEAT0 6                         /* options: 0 mode, 1 tags, 2 call icon, 3 zoom, 4 format, 5 preset, 6.. seat 1..
+#define OPT_SMOOTH 6                        /* Smooth play: On / Off (CPU headroom in play, nhl94_spec.c) */
+#define OPT_SEAT0 7                         /* options: 0 mode, 1 tags, 2 call icon, 3 zoom, 4 format, 5 preset, 6 smooth, 7.. seat 1..
                                                (a new option goes BEFORE the seats and bumps OPT_SEAT0: the seat
                                                options are addressed through it, p_option's `i -= OPT_SEAT0 - 1`) */
 #define NOPTS (OPT_SEAT0 + SEATS)
 static int  s_lock;                         /* 0 Classic, 1 Position lock */
 static int  s_format = NHL94_FORMAT_6V6;    /* 6v6 / 4v4 */
+static int  s_smooth = 1;                   /* Smooth play (CPU headroom in play), on by default */
 static char s_seat[SEATS][16] = { "home:C", "away:C", "none", "none", "none", "none",
                                   "none", "none", "none", "none", "none", "none" };
 static char s_file[700];
@@ -170,9 +172,11 @@ static int save(void)
                "# callicon = on | off (ring + ! for a teammate calling for the puck; needs name tags)\n"
                "# viewzoom = 1 | 1.25 | 1.5 | 2 (position lock's own view; display only)\n"
                "# format = 6v6 | 4v4 (4v4 = G, C, LW, LD per team; seats G|LD|LW|C only)\n"
-               "[control]\nmode = %s\nnametags = %s\ncallicon = %s\nviewzoom = %s\nformat = %s\n",
+               "# smooth = on | off (on: no slowdown frames in busy play; off: original timing)\n"
+               "[control]\nmode = %s\nnametags = %s\ncallicon = %s\nviewzoom = %s\nformat = %s\nsmooth = %s\n",
             s_lock ? "lock" : "classic", nhl94_tags_setting() ? "on" : "off",
-            nhl94_tags_callicon_setting() ? "on" : "off", zoom_value(), nhl94_format_name(s_format));
+            nhl94_tags_callicon_setting() ? "on" : "off", zoom_value(), nhl94_format_name(s_format),
+            s_smooth ? "on" : "off");
     for (int i = 0; i < SEATS; i++) fprintf(f, "seat%d = %s\n", i + 1, s_seat[i]);
     nhl94_builds_ini_write(f);
     int ok = fclose(f) == 0;
@@ -200,6 +204,7 @@ void nhl94_mode_load(const char *settings_ini)
             else if (!strcmp(key, "callicon")) nhl94_tags_set_callicon(strcmp(val, "off") && strcmp(val, "0"));
             else if (!strcmp(key, "viewzoom") && zoom_parse(val) > 0) nhl94_view_set_zoom_setting(zoom_parse(val));
             else if (!strcmp(key, "format") && nhl94_format_parse(val)) s_format = nhl94_format_parse(val);
+            else if (!strcmp(key, "smooth")) s_smooth = strcmp(val, "off") && strcmp(val, "0");
             else if (seat_key(key) >= 0 && (valid_role(val) || !strcmp(val, "none")))
                 snprintf(s_seat[seat_key(key)], sizeof s_seat[0], "%s", val);
             else nhl94_builds_ini_key(key, val);      /* build_skater / build_goalie (nhl94_builds.c) */
@@ -220,6 +225,8 @@ void nhl94_mode_load(const char *settings_ini)
     apply();
     nhl94_builds_announce();     /* the lobby member data: our picks, for the host's session image */
 }
+
+int nhl94_mode_smooth(void) { return s_smooth; }
 
 /* The waiting room's picker (nhl94_builds.c) changed the picks: persist them. */
 void nhl94_mode_save(void) { save(); }
@@ -257,6 +264,8 @@ static void status(char *out, size_t cap)
     if (s_lock) snprintf(out + l, cap - l, " | call icon %s", nhl94_tags_callicon_mode() ? "on" : "off");
     l = strlen(out);
     if (s_lock) snprintf(out + l, cap - l, " | view zoom %sx", zoom_value());
+    l = strlen(out);
+    snprintf(out + l, cap - l, " | %s", s_smooth ? "smooth play" : "original timing");
 }
 
 static int p_count(void *ctx) { (void)ctx; return base_count() + 1; }
@@ -328,6 +337,17 @@ static int p_option(void *ctx, const char *pkg, const char *feat, int i, RecompL
         CPY(out->value, preset_value()); CPY(out->default_value, "1v1");
         out->choice_count = 4;
         out->disabled = !s_lock;
+        return 1;
+    }
+    if (i == OPT_SMOOTH) {
+        CPY(out->id, "smooth"); CPY(out->label, "Smooth play");
+        CPY(out->description, "On: the game gets twice the original console's processor time while on the "
+                              "ice, so busy moments no longer drop a frame. Game speed and physics are "
+                              "unchanged, but bounces and other chance events play out differently. "
+                              "Off: the original console's timing, slowdown frames included. Online the "
+                              "host's setting is used; NHL94_CPU_HEADROOM=1..8 overrides this.");
+        CPY(out->value, s_smooth ? "on" : "off"); CPY(out->default_value, "on");
+        out->choice_count = 2;
         return 1;
     }
     if (i == OPT_ZOOM) {
@@ -409,6 +429,11 @@ static int p_choice(void *ctx, const char *pkg, const char *feat, const char *op
         CPY(out->value, v[i]); CPY(out->label, l[i]);
         return 1;
     }
+    if (!strcmp(opt, "smooth")) {
+        if (i > 1) return 0;
+        CPY(out->value, i ? "off" : "on"); CPY(out->label, i ? "Off (original timing)" : "On");
+        return 1;
+    }
     if (!strcmp(opt, "nametags") || !strcmp(opt, "callicon")) {
         if (i > 1) return 0;
         CPY(out->value, i ? "off" : "on"); CPY(out->label, i ? "Off" : "On");
@@ -452,6 +477,9 @@ static int p_set(void *ctx, const char *pkg, const char *feat, const char *opt, 
             if (p == k_preset_4v4) s_format = NHL94_FORMAT_4V4;     /* Full 4v4 is the 4v4 format */
             else if (p == k_preset_6v6) s_format = NHL94_FORMAT_6V6;
         }
+    } else if (!strcmp(opt, "smooth")) {
+        if (strcmp(val, "on") && strcmp(val, "off")) return 0;
+        s_smooth = !strcmp(val, "on");
     } else if (!strcmp(opt, "nametags")) {
         if (strcmp(val, "on") && strcmp(val, "off")) return 0;
         nhl94_tags_set_setting(!strcmp(val, "on"));

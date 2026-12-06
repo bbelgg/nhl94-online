@@ -78,6 +78,25 @@ int  genesis_netplay_sram_writes_allowed(void) { return !genesis_netplay_active(
 
 static GenesisNetplayState g_np;
 static int g_return_to_lobby;
+
+/* Link status bookkeeping (genesis_netplay_link_status); reset per session. */
+/* next_ms paces "waiting" lines before the first tick and "stalled" lines;
+ * periodic_ms paces the 10 s "running" lines. Separate so a stall is reported
+ * within a second even right after a periodic line. */
+static uint64_t s_link_started_ms, s_link_first_admit_ms, s_link_stall_since_ms, s_link_next_ms,
+                s_link_periodic_ms;
+static uint32_t s_link_lines;
+
+static uint64_t np_mono_ms(void)
+{
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+#endif
+}
 static GenesisNetplayRunTick g_tick_runner;
 
 /* ---- env ------------------------------------------------------------------ */
@@ -125,6 +144,18 @@ void genesis_netplay_apply_env(GenesisNetplayConfig *cfg)
     if ((v = getenv("GENESIS_NET_PREDICTION"))) cfg->input_prediction = atoi(v);
     if ((v = getenv("GENESIS_NET_MODE")) && v[0]) {
         if (!strcmp(v, "rollback") || !strcmp(v, "rb")) cfg->rollback = 1;
+        else if (!strcmp(v, "auth")) {
+            /* Host-authoritative timing (wire v8): rollback with the authority
+             * sealing every tick. Each seat paces itself against the authority
+             * and picks its own input delay, so there is no room-wide auto delay. */
+            cfg->rollback = 1;
+            if (!getenv("RBE_RB_AUTO_DELAY"))
+#if defined(_WIN32)
+                _putenv_s("RBE_RB_AUTO_DELAY", "0");
+#else
+                setenv("RBE_RB_AUTO_DELAY", "0", 0);
+#endif
+        }
         else if (!strcmp(v, "delay")) cfg->rollback = 0;
     }
     cfg->session_id = env_u("GENESIS_NET_SESSION_ID", cfg->session_id);
@@ -142,7 +173,10 @@ void genesis_netplay_apply_env(GenesisNetplayConfig *cfg)
         else if (!strcmp(v, "hub")) cfg->transport = GENESIS_NET_TRANSPORT_HUB;
         else if (!strcmp(v, "relay")) cfg->transport = GENESIS_NET_TRANSPORT_RELAY;
         else if (!strcmp(v, "ice-hub")) cfg->transport = GENESIS_NET_TRANSPORT_ICE_HUB;
+        else if (!strcmp(v, "wsrelay")) cfg->transport = GENESIS_NET_TRANSPORT_WSRELAY;
     }
+    if ((v = getenv("GENESIS_NET_RELAY_URL")) && v[0])
+        snprintf(cfg->relay_url, sizeof cfg->relay_url, "%s", v);
     /* Relay-only ICE through the lobby's TURN (validation / restrictive
      * networks). The lobby selftest host also publishes it in the room caps
      * (Force TURN), so every peer's agents go relay-only. */
@@ -278,6 +312,11 @@ uint32_t genesis_netplay_sim_tick(void)
     return g_np.rollback ? genesis_netplay_rb_sim_tick() : rnet_session_sim_tick(g_np.session);
 }
 
+uint32_t genesis_netplay_corrections(void)
+{
+    return genesis_netplay_rollback_active() ? genesis_netplay_rb_corrections() : 0;
+}
+
 const char *genesis_netplay_transport_name(void)
 {
     if (!genesis_netplay_active()) return "none";
@@ -286,6 +325,7 @@ const char *genesis_netplay_transport_name(void)
     case GENESIS_NET_TRANSPORT_HUB:   return "lan-hub";
     case GENESIS_NET_TRANSPORT_RELAY: return "relay";
     case GENESIS_NET_TRANSPORT_ICE_HUB: return "ice-hub";
+    case GENESIS_NET_TRANSPORT_WSRELAY: return "wsrelay";
     default:                          return "lan";
     }
 }
@@ -441,6 +481,13 @@ static int resolve_transport(const GenesisNetplayConfig *cfg, int seats)
 #endif
     }
     if (cfg->transport == GENESIS_NET_TRANSPORT_RELAY) return GENESIS_NET_TRANSPORT_RELAY;
+    if (cfg->transport == GENESIS_NET_TRANSPORT_WSRELAY) {
+        if (!cfg->relay_url[0]) {
+            fprintf(stderr, "genesis_netplay: wsrelay needs GENESIS_NET_RELAY_URL\n");
+            return -1;
+        }
+        return GENESIS_NET_TRANSPORT_WSRELAY;
+    }
     if (cfg->transport == GENESIS_NET_TRANSPORT_HUB) return GENESIS_NET_TRANSPORT_HUB;
     if (cfg->transport == GENESIS_NET_TRANSPORT_LAN) {
         if (seats > 2) return GENESIS_NET_TRANSPORT_HUB;
@@ -626,14 +673,16 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
 
     seats = cfg->slot_count > 0 ? cfg->slot_count : 2;
     if (seats > GENESIS_NETPLAY_MAX_SLOTS) {
-        fprintf(stderr, "genesis_netplay: %d seats requested; Genesis carries at most %d "
-                        "logical players — refusing\n", seats, GENESIS_NETPLAY_MAX_SLOTS);
+        fprintf(stderr, "genesis_netplay: %d seats requested; at most %d session slots "
+                        "(%d players + a server authority) — refusing\n", seats, GENESIS_NETPLAY_MAX_SLOTS,
+                GENESIS_SIM_MAX_PLAYERS);
         return -1;
     }
     transport = resolve_transport(cfg, seats);
     if (transport < 0) return -4;
     if (cfg->spectator && transport != GENESIS_NET_TRANSPORT_RELAY &&
-        transport != GENESIS_NET_TRANSPORT_HUB && transport != GENESIS_NET_TRANSPORT_ICE_HUB) {
+        transport != GENESIS_NET_TRANSPORT_HUB && transport != GENESIS_NET_TRANSPORT_ICE_HUB &&
+        transport != GENESIS_NET_TRANSPORT_WSRELAY) {
         fprintf(stderr, "genesis_netplay: a spectator needs a relay (the lobby's input "
                         "relay, a LAN hub or the host-ICE hub) — refusing rather than showing "
                         "a black screen\n");
@@ -670,10 +719,18 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
 #else
             setenv("RBE_RB_AUTO_DELAY", "0", 0);
 #endif
+        /* Auth mode: every seat keeps its own D (HELLO is not adopted) and,
+         * unless pinned, picks it from its own link ~3 s in (rnet_rb_auth.inc
+         * au_pick_delay). */
+        const char *mode = getenv("GENESIS_NET_MODE");
+        int auth = mode && !strcmp(mode, "auth");
+        if (auth && !cfg->spectator) rcfg.own_delay = 1;
         fprintf(stderr, "genesis_netplay: input delay D=%u (%s)%s\n", (unsigned)rcfg.input_delay,
                 pinned ? "GENESIS_NET_DELAY override; auto delay off"
-                       : "launch seed; auto delay fits it to the measured link",
-                (!cfg->spectator && cfg->local_slot != 0) ? " -- a guest adopts the host's D" : "");
+                       : auth ? "launch seed; this seat picks its own from its link"
+                              : "launch seed; auto delay fits it to the measured link",
+                auth ? " -- per-seat delay (auth)"
+                     : (!cfg->spectator && cfg->local_slot != 0) ? " -- a guest adopts the host's D" : "");
     }
     rcfg.session_id = cfg->session_id ? cfg->session_id : 1u;
     eff_occupied = cfg->occupied_mask;
@@ -698,7 +755,8 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
      * hub). The lobby's server relay drops a spectator's packets, and
      * two-seat ICE has none. */
     if (!cfg->spectator && rcfg.local_slot == 0 &&
-        (transport == GENESIS_NET_TRANSPORT_HUB || transport == GENESIS_NET_TRANSPORT_ICE_HUB) &&
+        (transport == GENESIS_NET_TRANSPORT_HUB || transport == GENESIS_NET_TRANSPORT_ICE_HUB ||
+         transport == GENESIS_NET_TRANSPORT_WSRELAY) &&
         cfg->expected_spectators > 0)
         rcfg.expected_observers = (rnet_u8)(cfg->expected_spectators > 255 ? 255
                                                                           : cfg->expected_spectators);
@@ -730,6 +788,10 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
         rc = -1;
 #endif
         break;
+    case GENESIS_NET_TRANSPORT_WSRELAY:
+        rc = rnet_session_start_wsrelay(g_np.session, cfg->relay_url,
+                                        !cfg->spectator && rcfg.local_slot == 0);
+        break;
     case GENESIS_NET_TRANSPORT_HUB:
         rc = (!cfg->spectator && rcfg.local_slot == 0)
                  ? rnet_session_start_lan_hub(g_np.session, cfg->bind_hostport)
@@ -748,6 +810,11 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
     }
 
     g_np.active = 1;
+    s_link_started_ms = np_mono_ms();
+    s_link_first_admit_ms = s_link_stall_since_ms = 0;
+    s_link_next_ms = s_link_started_ms + 1000u;
+    s_link_periodic_ms = 0;
+    s_link_lines = 0;
     g_np.slot_count = (int)rcfg.slot_count;
     g_np.spectator = cfg->spectator ? 1 : 0;
     g_np.input_player = cfg->input_player >= 0 && cfg->input_player < GENESIS_SIM_MAX_PLAYERS
@@ -823,6 +890,98 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
                 cfg->force_turn ? 1 : 0, g_np.spectator ? " SPECTATOR" : "");
     }
     return 0;
+}
+
+static const char *ice_state_name(RNetIceState s)
+{
+    switch (s) {
+    case RNET_ICE_STATE_IDLE:       return "idle";
+    case RNET_ICE_STATE_GATHERING:  return "gathering";
+    case RNET_ICE_STATE_CONNECTING: return "connecting";
+    case RNET_ICE_STATE_CONNECTED:  return "connected";
+    case RNET_ICE_STATE_COMPLETED:  return "completed";
+    case RNET_ICE_STATE_FAILED:     return "FAILED";
+    default:                        return "?";
+    }
+}
+
+static void print_link_status(const char *what, uint64_t now)
+{
+    RNetSessionStats st;
+    char seats[192];
+    size_t o = 0;
+    const char *refusal = genesis_netplay_refusal();
+    memset(&st, 0, sizeof st);
+    rnet_session_get_stats(g_np.session, &st);
+    seats[0] = 0;
+    for (int i = 0; i < g_np.slot_count && i < GENESIS_NETPLAY_MAX_SLOTS && o < sizeof seats - 24; ++i) {
+        if (i == g_np.local_slot) continue;
+        if (g_np.occupied_mask && !(g_np.occupied_mask & (1u << i))) continue;
+        rnet_u64 age = rnet_session_peer_rx_age_ms(g_np.session, i);
+        int n = age == RNET_PEER_RX_NEVER
+                    ? snprintf(seats + o, sizeof seats - o, "%s%d:never", o ? "," : "", i)
+                    : snprintf(seats + o, sizeof seats - o, "%s%d:%llums", o ? "," : "", i,
+                               (unsigned long long)age);
+        if (n > 0) o += (size_t)n;
+    }
+    fprintf(stderr,
+            "genesis_netplay: link %s t=%.1fs transport=%s mode=%s running=%d tick=%u "
+            "ice=%s path=%s local=%s remote=%s packets_rx=%u last_rx=%s%llums seat_rx=[%s] "
+            "peer_gone=%d stall=%s x%u wait=%ums sram=%s lobby=%d refusal=%s\n",
+            what, (double)(now - s_link_started_ms) / 1000.0, genesis_netplay_transport_name(),
+            g_np.rollback ? "rollback" : "delay", st.is_running, (unsigned)st.sim_tick,
+            ice_state_name(st.ice_state), st.ice_path[0] ? st.ice_path : "-",
+            st.ice_local[0] ? st.ice_local : "-", st.ice_remote[0] ? st.ice_remote : "-",
+            (unsigned)st.packets_rx, st.packets_rx ? "" : "never/",
+            (unsigned long long)st.last_peer_rx_age_ms, seats, st.peer_gone,
+            rnet_admit_stall_name(st.last_stall), (unsigned)st.consecutive_stalls,
+            (unsigned)st.last_admit_wait_ms,
+            !g_sram || !g_sram_size ? "none" : g_np.sram_sync_done ? "done"
+                : g_np.sram_sync_sent ? "sending" : "waiting",
+            rnet_lobby_connected(), refusal ? refusal : "-");
+    ++s_link_lines;
+}
+
+void genesis_netplay_link_status(int admitted, int periodic)
+{
+    uint64_t now;
+    if (!g_np.active || !g_np.session) return;
+    now = np_mono_ms();
+    if (admitted) {
+        if (!s_link_first_admit_ms) {
+            s_link_first_admit_ms = now;
+            fprintf(stderr, "genesis_netplay: link up: first tick admitted %.1fs after start\n",
+                    (double)(now - s_link_started_ms) / 1000.0);
+            print_link_status("up", now);
+            s_link_periodic_ms = now + 10000u;
+        } else if (s_link_stall_since_ms && now - s_link_stall_since_ms >= 1000u) {
+            fprintf(stderr, "genesis_netplay: link resumed after a %.1fs stall\n",
+                    (double)(now - s_link_stall_since_ms) / 1000.0);
+        } else if (periodic && now >= s_link_periodic_ms) {
+            print_link_status("running", now);
+            s_link_periodic_ms = now + 10000u;
+        }
+        s_link_stall_since_ms = 0;
+        return;
+    }
+    if (!s_link_first_admit_ms) {
+        /* Nothing is presented before the first tick: this is the black
+         * screen. One line a second; every 5 s once it has lasted 30 s. */
+        if (now >= s_link_next_ms) {
+            print_link_status("waiting-for-players", now);
+            s_link_next_ms = now + (now - s_link_started_ms >= 30000u ? 5000u : 1000u);
+        }
+        return;
+    }
+    if (!s_link_stall_since_ms) {
+        s_link_stall_since_ms = now;
+        s_link_next_ms = now + 1000u;   /* first "stalled" line one second in */
+        return;
+    }
+    if (now - s_link_stall_since_ms >= 1000u && now >= s_link_next_ms) {
+        print_link_status("stalled", now);
+        s_link_next_ms = now + 1000u;
+    }
 }
 
 void genesis_netplay_print_summary(void)
@@ -1216,6 +1375,9 @@ int genesis_netplay_humans_present(void)
     absent = rnet_session_absent_mask(g_np.session);
     for (int i = 0; i < g_np.slot_count && i < GENESIS_NETPLAY_MAX_SLOTS; i++) {
         if (g_np.occupied_mask && !(g_np.occupied_mask & (1u << i))) continue;
+        /* A slot that plays no player (a server-hosted room's authority) is
+         * nobody: a room whose humans all left must end. */
+        if (g_np.slot_port[i] >= GENESIS_SIM_MAX_PLAYERS) continue;
         if (!(absent & (1u << i))) n++;
     }
     return n;
@@ -1370,4 +1532,31 @@ void genesis_netplay_set_identity(uint32_t build_fp, const uint8_t rom_sha256[32
     for (int i = 0; rom_sha256 && i < 32; i++) { h ^= rom_sha256[i]; h *= 16777619u; }
     for (const char *p = s_config_image; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
     genesis_netplay_rb_set_identity(build_fp, h ? h : 1u);
+}
+
+/* Auth mode: extra ticks the host should run back to back, their sound
+ * discarded (> 0; never negative now). */
+int genesis_netplay_pace_take(void)
+{
+    if (!genesis_netplay_active() || !g_np.rollback) return 0;
+    return genesis_netplay_rb_pace_take();
+}
+
+/* Auth mode: tick-rate nudge in ppm (|v| <= 4000), see HOST_AUTHORITY_PLAN.md 3a. */
+int genesis_netplay_rate_ppm(void)
+{
+    if (!genesis_netplay_active() || !g_np.rollback) return 0;
+    return genesis_netplay_rb_rate_ppm();
+}
+
+int genesis_netplay_hud_stats(GenesisNetHudStats *out, int reset_window)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    out->slack = -128;
+    if (!genesis_netplay_active() || !g_np.rollback) return 0;
+    out->spectator = genesis_netplay_is_spectator();
+    out->slots = genesis_netplay_slot_count();
+    out->local_slot = genesis_netplay_local_slot();
+    return genesis_netplay_rb_hud_stats(out, reset_window);
 }

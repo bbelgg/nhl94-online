@@ -13,6 +13,8 @@
 #include "external/superzazu/z80.h"
 
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 Z80State g_z80;
 #ifdef GENESIS_CONFIGURED_Z80_STEP
@@ -20,6 +22,7 @@ extern void GENESIS_CONFIGURED_Z80_STEP(void);
 #endif
 
 static uint64_t s_fallback_steps;
+static uint64_t s_native_steps;
 static uint32_t s_fallback_unique_pcs;
 static uint8_t s_fallback_seen[0x10000 / 8];
 
@@ -106,6 +109,31 @@ int g_diff_active;
 
 void sms_dispatch_miss(uint16_t addr)
 {
+#if GENESIS_QA_STOP
+    fprintf(stderr,"[native Z80] unsupported code at %04X: %02X %02X %02X %02X\n",addr,
+        sms_read8(addr),sms_read8((uint16_t)(addr+1)),sms_read8((uint16_t)(addr+2)),sms_read8((uint16_t)(addr+3)));
+    const char* dump=getenv("GENESIS_Z80_MISS_DUMP");
+    if(dump&&*dump){FILE*f=fopen(dump,"wb");if(f){fwrite(g_machine.bus.z80_ram,1,sizeof g_machine.bus.z80_ram,f);fclose(f);}}
+    exit(3);
+#endif
+
+    unsigned byte = addr >> 3;
+    uint8_t bit = (uint8_t)(1u << (addr & 7));
+    if (!(s_fallback_seen[byte] & bit)) {
+        s_fallback_seen[byte] |= bit;
+        s_fallback_unique_pcs++;
+        /* Inspect RAM directly: a diagnostic must not read mapped devices.
+         * Capture before executing because the instruction may write itself. */
+        if (addr < 0x4000) {
+            const uint8_t *ram = g_machine.bus.z80_ram;
+            fprintf(stderr, "[Z80-AOT] first_fallback_pc=%04X ram_bytes=%02X %02X %02X %02X\n",
+                    addr, ram[addr & 0x1FFF], ram[(addr + 1) & 0x1FFF],
+                    ram[(addr + 2) & 0x1FFF], ram[(addr + 3) & 0x1FFF]);
+        } else {
+            fprintf(stderr, "[Z80-AOT] first_fallback_pc=%04X outside_ram\n", addr);
+        }
+    }
+
     z80 *fallback = &g_machine.z80;
     z80_recomp_mirror_to_interpreter(fallback);
     /* One real interpreted instruction, with interrupt acceptance still owned
@@ -121,12 +149,6 @@ void sms_dispatch_miss(uint16_t addr)
     g_z80.cyc=native_before+elapsed;
     g_z80.ei_block=(uint8_t)ei_boundary;
     s_fallback_steps++;
-    unsigned byte = addr >> 3;
-    uint8_t bit = (uint8_t)(1u << (addr & 7));
-    if (!(s_fallback_seen[byte] & bit)) {
-        s_fallback_seen[byte] |= bit;
-        s_fallback_unique_pcs++;
-    }
 }
 
 static void push16(uint16_t value)
@@ -168,6 +190,7 @@ void z80_recomp_init(void)
     g_z80.a=0xFF; g_z80.f=0xFF; g_z80.sp=0xFFFF;
     z80_recomp_reset();
     s_fallback_steps=0;
+    s_native_steps=0;
     s_fallback_unique_pcs=0;
     memset(s_fallback_seen, 0, sizeof(s_fallback_seen));
 }
@@ -186,12 +209,16 @@ static uint32_t step_architecture(void)
         g_z80.cyc += 4;
         g_z80.r=(uint8_t)((g_z80.r&0x80u)|((g_z80.r+1u)&0x7fu));
     }
-    else if (g_game_spec.z80_step) g_game_spec.z80_step();
+    else {
+        uint64_t fallbacks_before=s_fallback_steps;
+        if (g_game_spec.z80_step) g_game_spec.z80_step();
 #ifdef GENESIS_CONFIGURED_Z80_STEP
-    else GENESIS_CONFIGURED_Z80_STEP();
+        else GENESIS_CONFIGURED_Z80_STEP();
 #else
-    else sms_dispatch_miss(g_z80.pc);
+        else sms_dispatch_miss(g_z80.pc);
 #endif
+        if(s_fallback_steps==fallbacks_before)s_native_steps++;
+    }
     accept_interrupts();
     return (uint32_t)(g_z80.cyc-before);
 }
@@ -230,4 +257,5 @@ uint64_t z80_recomp_cycles(void) { return g_z80.cyc; }
 int z80_recomp_irq_pending(void) { return g_machine.z80.int_pending ? 1:0; }
 int z80_recomp_iff1(void) { return g_z80.iff1 ? 1:0; }
 uint64_t z80_recomp_fallback_steps(void) { return s_fallback_steps; }
+uint64_t z80_recomp_native_steps(void) { return s_native_steps; }
 uint32_t z80_recomp_fallback_unique_pcs(void) { return s_fallback_unique_pcs; }

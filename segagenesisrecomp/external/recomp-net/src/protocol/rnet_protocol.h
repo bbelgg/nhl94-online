@@ -107,6 +107,45 @@ extern "C" {
 #define RNET_PKT_SEAT_CLAIM 32
 #define RNET_PKT_SEAT_GRANT 33
 #define RNET_OCC_MAX 64u
+
+/* Host-authoritative input timing, wire version 7 (GENESIS_NET_MODE=auth,
+ * docs: NHL94Recomp docs/HOST_AUTHORITY_PLAN.md).
+ *
+ * The sim authority (seat 0) decides every tick's final row. A row that has
+ * reached the authority when its clock passes T + H is final as sent; a seat
+ * whose row has not is SUBSTITUTED (the authority picks the row and says so).
+ * Seats roll back locally to whatever the authority decided; nobody agrees on
+ * anything with anybody else.
+ *
+ *   AUTH_SEAL  authority -> all: sealed-through tick, the complete list of
+ *              substitutions in (from, through], the authority's sim tick and,
+ *              per seat, how early that seat's rows arrive (min over the last
+ *              window, in ticks past the authority's tick; time sync). Every
+ *              tick while running. A guest may not send it (hub drops it).
+ *   AUTH_ACK   seat -> authority ONLY (the hub does not relay it): the sealed
+ *              tick it holds (the authority's next `from`), and one state
+ *              digest of a confirmed tick for desync detection. */
+#define RNET_PKT_AUTH_SEAL 34
+#define RNET_PKT_AUTH_ACK 35
+/* Auth repair: a targeted, barrier-free blob transfer from the authority to
+ * ONE seat (e.g. a ~160 KB emulator snapshot) while every other seat keeps
+ * playing. Deliberately separate from STATE_*: that one is a barrier that
+ * stalls every seat; these packets touch no admit/stall state.
+ *   REPAIR_BEGIN  authority -> room: slot, target, id, total, crc32, tick, tag
+ *   REPAIR_CHUNK  authority -> room: slot, target, id, offset, size, bytes
+ *   REPAIR_ACK    seat -> authority ONLY: slot (the acker), target (= the
+ *                 authority's slot), id, contiguous watermark in bytes, and a
+ *                 bitmap of chunks held beyond the first hole (bit i = chunk
+ *                 watermark/CHUNK + 1 + i), so the sender skips what arrived.
+ * Hub/relay modes may show BEGIN/CHUNK to every peer; each packet names its
+ * `target` seat and everyone else drops it. Byte 0 of the body is the sender
+ * slot, as the hub's admission check requires. */
+#define RNET_PKT_REPAIR_BEGIN 36
+#define RNET_PKT_REPAIR_CHUNK 37
+#define RNET_PKT_REPAIR_ACK 38
+#define RNET_REPAIR_MAX (512u * 1024u)
+#define RNET_AUTH_SUB_MAX 64u
+#define RNET_AUTH_SEATS 16u
 #define RNET_GRANT_NONE 0xffu /* SEAT_GRANT slot: refused */
 #define RNET_GRANT_REASON_BUSY 1u    /* another join is still being agreed; retry */
 #define RNET_GRANT_REASON_NO_SEAT 2u /* no free seat (or the one asked for is taken) */
@@ -179,8 +218,11 @@ typedef struct RNetRbWireFrame
  * while a v6 peer plays it as CPU -- different games, so they must not link.
  * SEAT_CLAIM / SEAT_GRANT (join in progress) are new ids inside version 6: a
  * v6 peer without them ignores both, and no match is run on them unless the
- * room asked for late joins. */
-#define RNET_WIRE_VERSION 6u
+ * room asked for late joins.
+ * Version 7 (NHL94 local) adds host-authoritative input timing (AUTH_SEAL /
+ * AUTH_ACK, GENESIS_NET_MODE=auth): a v6 peer would run episodes against a
+ * v7 authority that never answers them. */
+#define RNET_WIRE_VERSION 8u /* v8: auth SEAL reports slack (lead + H), adaptive H, per-seat delay */
 /* RNET_RB_SEAL_ROWS_CHUNK_MAX is public (recomp_net/rollback.h): a host that
  * chunks its own seal rows has to know the bound the send path enforces. */
 
@@ -298,6 +340,12 @@ typedef struct RNetOccWire
 
 int rnet_proto_encode_occ_event(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
                                 rnet_u8 local_slot, const RNetOccWire *ev, rnet_u8 count);
+int rnet_proto_encode_auth_seal(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                rnet_u8 local_slot, rnet_u32 auth_sim, rnet_u32 through, rnet_u32 from,
+                                const rnet_s8 *lead, rnet_u8 sub_count, const rnet_u32 *sub_tick,
+                                const rnet_u8 *sub_slot, const RNetRbWireFrame *sub_row);
+int rnet_proto_encode_auth_ack(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                               rnet_u8 local_slot, rnet_u32 held, rnet_u32 dtick, rnet_u32 digest);
 int rnet_proto_encode_occ_ack(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
                               rnet_u8 local_slot, rnet_u16 gen);
 int rnet_proto_encode_seat_claim(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
@@ -390,7 +438,43 @@ typedef struct RNetDecodedPacket
     rnet_u8 claim_want_slot;
     rnet_u8 grant_slot;
     rnet_u32 grant_wire;
+    /* AUTH_SEAL: auth_sim, auth_through, auth_from, auth_lead[], auth_sub_*;
+     * AUTH_ACK: auth_through = sealed tick held, auth_dtick / auth_digest. */
+    rnet_u32 auth_sim;
+    rnet_u32 auth_through;
+    rnet_u32 auth_from;
+    rnet_s8 auth_lead[RNET_AUTH_SEATS];
+    rnet_u8 auth_sub_count;
+    rnet_u32 auth_sub_tick[RNET_AUTH_SUB_MAX];
+    rnet_u8 auth_sub_slot[RNET_AUTH_SUB_MAX];
+    RNetRbWireFrame auth_sub_row[RNET_AUTH_SUB_MAX];
+    rnet_u32 auth_dtick;
+    rnet_u32 auth_digest;
+    /* REPAIR_*: rep_target, rep_id, rep_total/crc/tick/tag (BEGIN),
+     * rep_offset + rep_size + the bytes in state_chunk (CHUNK),
+     * rep_offset = watermark + rep_holes (ACK). */
+    rnet_u8 rep_target;
+    rnet_u32 rep_id;
+    rnet_u32 rep_total;
+    rnet_u32 rep_crc;
+    rnet_u32 rep_tick;
+    rnet_u32 rep_tag;
+    rnet_u32 rep_offset;
+    rnet_u32 rep_holes;
+    rnet_u16 rep_size;
 } RNetDecodedPacket;
+
+/* CRC-32 (IEEE) of a blob, for the repair transfer's end-to-end check. */
+rnet_u32 rnet_proto_crc32(const rnet_u8 *data, size_t len);
+int rnet_proto_encode_repair_begin(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                   rnet_u8 local_slot, rnet_u8 target, rnet_u32 id, rnet_u32 total,
+                                   rnet_u32 crc, rnet_u32 tick, rnet_u32 tag);
+int rnet_proto_encode_repair_chunk(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                   rnet_u8 local_slot, rnet_u8 target, rnet_u32 id, rnet_u32 offset,
+                                   const rnet_u8 *data, rnet_u16 size);
+int rnet_proto_encode_repair_ack(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                 rnet_u8 local_slot, rnet_u8 target, rnet_u32 id, rnet_u32 watermark,
+                                 rnet_u32 holes);
 
 /* Add a generation trailer to rollback control packets. */
 int rnet_proto_is_rb_control(rnet_u16 type);

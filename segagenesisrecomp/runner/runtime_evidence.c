@@ -4,6 +4,7 @@
  */
 #include "runtime_evidence.h"
 #include "engine_worker.h"
+#include "host_atomic_file.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,70 @@
 #else
 #define GENESIS_BUILD_CONFIG "debug"
 #endif
+
+
+/* This string describes the compiled translation unit, not its CMake cache.
+ * It is retained through the normal build-info/log path, including with IPO.
+ * Packaging must reject an old quick executable after release-only configure.
+ */
+#ifndef GENESIS_BUILD_PROFILE
+#define GENESIS_BUILD_PROFILE "unknown"
+#endif
+#ifndef GENESIS_EXECUTION_PROFILE
+#define GENESIS_EXECUTION_PROFILE "unknown"
+#endif
+#ifdef GEN_ENABLE_TRACE
+#define GENESIS_QUALITY_TRACE "1"
+#else
+#define GENESIS_QUALITY_TRACE "0"
+#endif
+#ifdef GEN_DEV_TRACE
+#define GENESIS_QUALITY_DEV_TRACE "1"
+#else
+#define GENESIS_QUALITY_DEV_TRACE "0"
+#endif
+#ifdef SONIC_REVERSE_DEBUG
+#define GENESIS_QUALITY_REVERSE "1"
+#else
+#define GENESIS_QUALITY_REVERSE "0"
+#endif
+#ifdef GENESIS_COSIM
+#define GENESIS_QUALITY_COSIM "1"
+#else
+#define GENESIS_QUALITY_COSIM "0"
+#endif
+#if defined(GENESIS_QA_STOP) && GENESIS_QA_STOP
+#define GENESIS_QUALITY_QA_STOP "1"
+#else
+#define GENESIS_QUALITY_QA_STOP "0"
+#endif
+#if defined(GENESIS_LLE_BUILD) && GENESIS_LLE_BUILD
+#define GENESIS_QUALITY_LLE "1"
+#else
+#define GENESIS_QUALITY_LLE "0"
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__OPTIMIZE__) && __OPTIMIZE__
+#define GENESIS_QUALITY_OPTIMIZED "1"
+#else
+#define GENESIS_QUALITY_OPTIMIZED "0"
+#endif
+#ifdef NDEBUG
+#define GENESIS_QUALITY_NDEBUG "1"
+#else
+#define GENESIS_QUALITY_NDEBUG "0"
+#endif
+
+static const char s_build_quality[] =
+    "GENESIS_BUILD_QUALITY_V1|profile=" GENESIS_BUILD_PROFILE
+    "|execution=" GENESIS_EXECUTION_PROFILE
+    "|trace=" GENESIS_QUALITY_TRACE
+    "|dev_trace=" GENESIS_QUALITY_DEV_TRACE
+    "|reverse=" GENESIS_QUALITY_REVERSE
+    "|cosim=" GENESIS_QUALITY_COSIM
+    "|qa_stop=" GENESIS_QUALITY_QA_STOP
+    "|lle=" GENESIS_QUALITY_LLE
+    "|optimized=" GENESIS_QUALITY_OPTIMIZED
+    "|ndebug=" GENESIS_QUALITY_NDEBUG "|END";
 
 extern const char *exe_relative(const char *);
 
@@ -108,7 +173,7 @@ static int      s_fresh;
 static char     s_game[64]       = "game";
 static char     s_game_name[128] = "";
 static char     s_build_id[64];
-static char     s_build_info[256];
+static char     s_build_info[512];
 static unsigned long long s_session_frames;
 static unsigned long long s_flushed_frames = ~0ull;
 static time_t   s_last_flush;
@@ -172,11 +237,11 @@ uint32_t genesis_build_exe_fingerprint(void)
 
 const char *genesis_build_info_string(void)
 {
-    static char s[256];
+    static char s[512];
     if (!s[0])
-        snprintf(s, sizeof s, "game %s git %s; engine git %s; compiled %s %s; %s",
+        snprintf(s, sizeof s, "game %s git %s; engine git %s; compiled %s %s; %s; %s",
                  GENESIS_GAME_VERSION, GENESIS_BUILD_GAME_GIT, GENESIS_BUILD_ENGINE_GIT,
-                 __DATE__, __TIME__, GENESIS_BUILD_CONFIG);
+                 __DATE__, __TIME__, GENESIS_BUILD_CONFIG, s_build_quality);
     return s;
 }
 
@@ -387,7 +452,7 @@ static int emit_file(FILE *fp, const EvFile *f, const char *when,
 #ifdef _WIN32
     if (ok && _commit(_fileno(fp))) ok = 0;
 #else
-    if (ok && fsync(fileno(fp))) ok = 0;
+    if (ok && genesis_host_fsync(fileno(fp))) ok = 0;
 #endif
     return (fclose(fp) == 0) && ok;
 }

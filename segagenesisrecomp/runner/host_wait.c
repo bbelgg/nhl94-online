@@ -48,6 +48,11 @@ void genesis_host_wait_shutdown(void) { }
 
 void genesis_host_wait_until(uint64_t deadline, uint64_t frequency)
 {
+#if defined(__EMSCRIPTEN__)
+    /* Browser: never block the main thread. The JS pacer (web_host.js)
+     * resumes one host frame per due 59.92 Hz tick from requestAnimationFrame. */
+    (void)deadline; (void)frequency; return;
+#endif
     uint64_t now = SDL_GetPerformanceCounter();
     if (!frequency || now >= deadline) return;
     if (!wait_native(deadline - now, frequency, 1)) {
@@ -59,6 +64,9 @@ void genesis_host_wait_until(uint64_t deadline, uint64_t frequency)
 
 void genesis_host_park_until(uint64_t deadline, uint64_t frequency)
 {
+#if defined(__EMSCRIPTEN__)
+    (void)deadline; (void)frequency; return;   /* see genesis_host_wait_until */
+#endif
     if (!frequency) return;
     uint64_t now = SDL_GetPerformanceCounter();
     while (now < deadline) {

@@ -52,6 +52,7 @@ set(RNET_CORE_SOURCES
   src/lobby/rnet_ice_xfer.c
   src/transport/rnet_netsim.c
   src/transport/rnet_transport.c
+  src/relay/rnet_relay.c
   src/session/rnet_session.c
   src/chat/rnet_chat_filter.c
   src/chat/rnet_chat_report.c
@@ -491,6 +492,10 @@ if(RNET_BUILD_TESTS)
   add_executable(rb_driver_test tests/rb_driver_test.c)
   target_link_libraries(rb_driver_test PRIVATE recomp_net)
   add_test(NAME rb_driver_test COMMAND rb_driver_test)
+  add_executable(rb_hold_retry_test tests/rb_hold_retry_test.c)
+  target_include_directories(rb_hold_retry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(rb_hold_retry_test PRIVATE recomp_net)
+  add_test(NAME rb_hold_retry_test COMMAND rb_hold_retry_test)
   add_executable(rb_prefix_retry_test tests/rb_prefix_retry_test.c)
   target_link_libraries(rb_prefix_retry_test PRIVATE recomp_net)
   target_include_directories(rb_prefix_retry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -516,6 +521,14 @@ if(RNET_BUILD_TESTS)
   add_executable(session_observer_test tests/session_observer_test.c)
   target_link_libraries(session_observer_test PRIVATE recomp_net)
   add_test(NAME session_observer_test COMMAND session_observer_test)
+
+  if(UNIX)
+    add_executable(session_auth_repair_test tests/session_auth_repair_test.c)
+    target_link_libraries(session_auth_repair_test PRIVATE recomp_net)
+    target_compile_definitions(session_auth_repair_test PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
+    add_test(NAME session_auth_repair_test COMMAND session_auth_repair_test)
+    add_test(NAME session_auth_repair_loss_test COMMAND session_auth_repair_test loss)
+  endif()
 
   add_executable(session_observer_catchup_test tests/session_observer_catchup_test.c)
   target_link_libraries(session_observer_catchup_test PRIVATE recomp_net)

@@ -103,6 +103,24 @@ int main(int argc, char **argv)
     CHECK(nhl94_seats_label(img, 1, lab, sizeof lab) && strstr(lab, "Away G: Potvin (TOR)"), "label 1 = %s", lab);
     CHECK(nhl94_seats_label(img, 2, lab, sizeof lab) && strstr(lab, "Home LW: Messier"), "label 2 = %s", lab);
     CHECK(nhl94_seats_adopt(img) == 0, "adopt own image");
+    {   /* "@<token>" picks (the web page's form) give the same image as the name picks */
+        const char *b = strstr(img, "+B") + 6;
+        char spec[96], img2[96];
+        snprintf(spec, sizeof spec, "home:C=@%.2s,away:G=@%.2s,home:LW=@%.2s", b, b + 2, b + 4);
+        setenv("NHL94_BUILDS", spec, 1);
+        nhl94_seats_reload();
+        img2[0] = 0;
+        nhl94_seats_config_image(img2, sizeof img2);
+        CHECK(!strcmp(img, img2), "token picks %s -> %s", spec, img2);
+        snprintf(spec, sizeof spec, "away:G=@%.2s", b);           /* a skater's token on the G seat */
+        setenv("NHL94_BUILDS", spec, 1);
+        nhl94_seats_reload();
+        img2[0] = 0;
+        nhl94_seats_config_image(img2, sizeof img2);
+        CHECK(strstr(img2, "+B") && !strncmp(strstr(img2, "+B") + 8, "--", 2), "skater token refused on G (%s)", img2);
+        setenv("NHL94_BUILDS", "home:C=LA:Gretzky,away:G=TOR:Potvin,S=ASE:Messier", 1);
+        nhl94_seats_reload();
+    }
     char bad[96];
     snprintf(bad, sizeof bad, "%s", img);
     char *p = strstr(bad, "+B");

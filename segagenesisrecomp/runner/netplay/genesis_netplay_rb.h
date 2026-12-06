@@ -45,6 +45,7 @@ void genesis_netplay_rb_finish_frame(void);
 int  genesis_netplay_rb_in_resim(void);
 
 uint32_t genesis_netplay_rb_sim_tick(void);
+uint32_t genesis_netplay_rb_corrections(void);
 const char *genesis_netplay_rb_refusal(void);
 int  genesis_netplay_rb_quiesced(void);
 int  genesis_netplay_rb_draining(void);
@@ -72,4 +73,8 @@ void genesis_netplay_rb_print_summary(void);
 }
 #endif
 
+int genesis_netplay_rb_pace_take(void);
+int genesis_netplay_rb_rate_ppm(void);
+struct GenesisNetHudStats;
+int genesis_netplay_rb_hud_stats(struct GenesisNetHudStats *out, int reset_window);
 #endif

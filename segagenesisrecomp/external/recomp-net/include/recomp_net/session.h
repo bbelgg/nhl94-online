@@ -46,6 +46,9 @@ int rnet_session_start_lan_hub(RNetSession *s, const char *bind_hostport);
  * Start ICE-backed session (requires RNET_ENABLE_ICE). After create, host must
  * exchange signals via on_signal / rnet_session_push_signal until COMPLETED.
  */
+/* One WebSocket to a relay (recomp_net/relay.h): ws:// natively, ws:// or
+ * wss:// in a browser build. is_host: this end is the room's hub (seat 0). */
+int rnet_session_start_wsrelay(RNetSession *s, const char *url, int is_host);
 int rnet_session_start_ice(RNetSession *s, const RNetIceConfig *ice);
 
 /*
@@ -589,6 +592,57 @@ int rnet_session_send_rb_sync(RNetSession *s, rnet_u32 epoch_id, rnet_u32 mismat
 int rnet_session_take_rb_sync(RNetSession *s, rnet_u32 *epoch_id, rnet_u32 *mismatch_tick,
                               rnet_u32 *load_tick, rnet_u32 *target_tick,
                               rnet_u8 *corrected_slot, rnet_u8 *op, rnet_u8 *flags);
+
+/* Host-authoritative timing (wire v7; rb_driver auth mode). The session keeps
+ * the substitution ring and the sealed watermark; the driver decides. */
+void rnet_session_auth_reset(RNetSession *s);
+/* Authority: record a substitution / advance the sealed watermark (next = first
+ * unsealed tick) / broadcast a SEAL covering [from, next-1]. */
+void rnet_session_auth_put_sub(RNetSession *s, int slot, rnet_u32 tick, const RNetRbFrame *row);
+void rnet_session_auth_set_next(RNetSession *s, rnet_u32 next);
+/* A SEAL carries at most RNET_AUTH_SUB_MAX substitutions, so it may end
+ * before next-1: *through_out (optional) is the last tick it covered. */
+int rnet_session_auth_send_seal(RNetSession *s, rnet_u32 auth_sim, rnet_u32 from, const rnet_s8 *lead,
+                                rnet_u32 *through_out);
+/* The link already has more queued than it is sending (relay send backlog
+ * over the catch-up limit): optional traffic should wait. */
+int rnet_session_link_congested(const RNetSession *s);
+
+/* Auth repair: a targeted, barrier-free blob transfer from the session
+ * authority (local_slot 0) to ONE seat -- e.g. a ~160 KB emulator snapshot --
+ * while every other seat keeps playing. Independent of the STATE_* transfer
+ * (never sets state_busy / stalls admit), paced (<= ~200 chunks/s, bursts of
+ * 16, nothing new while rnet_session_link_congested) and driven by the normal
+ * rnet_session_pump. Wire: RNET_PKT_REPAIR_*. */
+/* Authority only: start sending `len` bytes (copied; len <= 512 KiB) to seat
+ * `target` (not itself, not an observer). tick and tag are opaque values
+ * delivered with the blob. One transfer in flight per target; returns 1
+ * started, 0 refused (not authority, busy, bad args). */
+int rnet_session_auth_repair_send(RNetSession *s, int target, rnet_u32 tick, rnet_u32 tag, const void *data,
+                                  rnet_u32 len);
+/* Authority: 0 = nothing for target, 1 = in flight, 2 = the target
+ * acknowledged all of it (reading 2 clears it back to 0). */
+int rnet_session_auth_repair_status(RNetSession *s, int target);
+/* Authority: abandon a transfer (e.g. the seat left). */
+void rnet_session_auth_repair_cancel(RNetSession *s, int target);
+/* Client: 1 when a complete, CRC-verified blob addressed to THIS seat is
+ * ready; pointers stay valid until release. */
+int rnet_session_auth_repair_take(RNetSession *s, rnet_u32 *tick, rnet_u32 *tag, const void **data,
+                                  rnet_u32 *len);
+void rnet_session_auth_repair_release(RNetSession *s);
+/* 0 = never heard; 1 = next known; 2 = next and a digest (dtick, digest). */
+int rnet_session_auth_peer(const RNetSession *s, int slot, rnet_u32 *next, rnet_u32 *dtick, rnet_u32 *digest);
+/* Everyone: first unsealed tick held; whether (slot, tick) was substituted. */
+rnet_u32 rnet_session_auth_next(const RNetSession *s);
+int rnet_session_auth_sub(const RNetSession *s, int slot, rnet_u32 tick, RNetRbFrame *out);
+/* Client: the authority's last SEAL (its sim tick, per-seat arrival lead). */
+/* Auth mode, own_delay: change this seat's input delay (ticks, <= 20). */
+void rnet_session_set_local_delay(RNetSession *s, rnet_u8 delay);
+int rnet_session_auth_info(const RNetSession *s, rnet_u32 *auth_sim, rnet_s8 *lead);
+/* Client: how many of our own rows adopted SEALs substituted (we were late). */
+rnet_u32 rnet_session_auth_own_subs(const RNetSession *s);
+/* Client -> authority: our watermark plus one digest (dtick 0xffffffff = none). */
+int rnet_session_auth_send_ack(RNetSession *s, rnet_u32 dtick, rnet_u32 digest);
 
 int rnet_session_send_rb_seal_rows(RNetSession *s, rnet_u32 epoch_id, rnet_u32 mismatch_tick,
                                    rnet_u32 target_tick, rnet_u8 slot, rnet_u32 row_begin,

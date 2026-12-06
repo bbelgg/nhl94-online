@@ -21,6 +21,7 @@
  */
 
 #include "recomp_net/rb_driver.h"
+#include "protocol/rnet_protocol.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -54,7 +55,63 @@ static const char *rb_stage_name(RbEpisodeStage st)
     return "?";
 }
 
+#define RB_AU_RING 256u
+typedef struct RbAuth {
+    int on, authority;
+    uint32_t H, margin, P;
+    uint32_t conf;              /* every tick < conf is final for every seat */
+    uint32_t seal_next;         /* authority: first unsealed tick */
+    uint32_t seal_sent_for, ack_sent_for;
+    int32_t lead_min[RNET_AUTH_SEATS];
+    uint8_t lead_have[RNET_AUTH_SEATS];
+    rnet_s8 lead_out[RNET_AUTH_SEATS];
+    uint32_t lead_win_end;
+    uint32_t subs, subs_seat[RNET_AUTH_SEATS];
+    uint32_t dig[RB_AU_RING], dig_tick[RB_AU_RING];
+    uint32_t dig_sent, dig_checked[RNET_AUTH_SEATS];
+    int32_t pace, pace_total;
+    uint32_t pace_next, pace_adjusts;
+    uint32_t predicted, rollbacks, depth_max, depth_win_max, lost, pcap_stalls;
+    uint64_t depth_sum;
+    uint32_t dbg_next;
+    int32_t ahead;
+    uint32_t asim_seen, asim_ms, run_next, pace_stalls;
+    uint32_t catchup_rr, catchup_seals;   /* authority: catch-up SEALs to seats that fell behind */
+    /* authority, per lagging seat: next tick its catch-up SEALs start at (the
+     * ranges below are in flight), the ack watermark last seen and when it
+     * last moved; SEALs held back because the link was congested. */
+    uint32_t cu_next[RNET_AUTH_SEATS], cu_ack[RNET_AUTH_SEATS], cu_ms[RNET_AUTH_SEATS];
+    uint32_t catchup_held;
+    /* client: the audio-safe clock (rnet_rb_auth.inc au_pace_gate). err_q8 is
+     * the filtered offset error in 1/256 ticks; rate_ppm the tick-rate nudge
+     * the host applies (|rate_ppm| <= AU_RATE_MAX_PPM); bursts/burst_ticks the
+     * silent catch-ups asked for, holds the ticks held while far ahead. */
+    int32_t err_q8, rate_ppm, rate_min, rate_max;
+    uint32_t settled_since;               /* client: tick the rate loop reached its target (0 = not there) */
+    uint32_t resyncs;                     /* desync repairs applied (client) / served (authority) */
+    uint32_t bursts, burst_ticks, holds;
+    /* authority: adaptive seal horizon. Rows and substitutions of seats that
+     * keep up, counted per window; quiet_from = the last tick such a seat was
+     * substituted (or H last moved). */
+    int h_adapt;
+    uint32_t h_win_end, h_rows, h_subs, h_quiet_from, h_changes, h_max_seen;
+    uint32_t h_rows_seat[RNET_AUTH_SEATS], h_subs_seat[RNET_AUTH_SEATS];
+    /* per-seat input delay: pick our own D from the link once (auth_delay_auto) */
+    uint32_t delay_pick_at;
+    int delay_picked;
+    int hopeless;                         /* client: fell behind beyond the rows anyone keeps */
+    /* desync repair (rnet_rb_auth.inc au_repair_*): the last tick pinned; per
+     * seat (authority) the repair in flight (state 1), its tick, how many were
+     * sent, and the authority tick before which a seat's digest reports still
+     * predate the repair it acknowledged (ignored). */
+    uint32_t pin_last;
+    uint8_t rep_state[RNET_AUTH_SEATS], rep_n[RNET_AUTH_SEATS];
+    uint32_t rep_tick[RNET_AUTH_SEATS], rep_quiet[RNET_AUTH_SEATS];
+    uint32_t rep_refused, pin_fail;
+} RbAuth;
+
 struct RNetRbDriver {
+    RbAuth             au;
     RNetRbDriverConfig cfg;
     RNetRbHost         host;
     RNetRbSession     *rb;
@@ -248,6 +305,7 @@ struct RNetRbDriver {
      * hold_at, and nothing is predicted while the hold is set, so every row
      * before hold_at is a real one by the time the sim reaches it. */
     int      hold_active;
+    uint32_t held_retry_ms;
     uint32_t hold_at;
     int      hold_logged;
 
@@ -378,6 +436,9 @@ struct RNetRbDriver {
 
     int      rollback_flag;      /* the scheduler bridge's live "rollback" */
 };
+
+static void au_start(RNetRbDriver *d);
+static void au_summary(RNetRbDriver *d);
 
 /* ── log ─────────────────────────────────────────────────────────────── */
 
@@ -1667,6 +1728,13 @@ static const char *rb_host_missing(const RNetRbDriverConfig *cfg, const RNetRbHo
 
 int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const RNetRbHost *host)
 {
+    return rnet_rb_driver_start_with_snapshot_interval(d, cfg, host, 0);
+}
+
+int rnet_rb_driver_start_with_snapshot_interval(RNetRbDriver *d, const RNetRbDriverConfig *cfg,
+                                                const RNetRbHost *host, uint32_t default_interval)
+{
+    enum { SNAP_INTERVAL_MAX = 16 };
     RNetRbConfig rcfg;
     RNetRollbackVTable vt;
     int slots;
@@ -1735,6 +1803,11 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
                   "so there is no wire to run an episode over.\n");
         return 0;
     }
+    if (default_interval > SNAP_INTERVAL_MAX) {
+        rb_log(d, "RB start refused: default snapshot interval exceeds %d ticks\n",
+               SNAP_INTERVAL_MAX);
+        return 0;
+    }
     slots = rb_slot_count(d);
 
     /* Session-settled P (recomp-ui: P = 4 + D) when the host bound one;
@@ -1755,7 +1828,9 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
         }
         d->prediction_cap = rb_env_int(d, "PREDICTION", dflt, 1, 32);
     }
-    d->snap_interval = (uint32_t)rb_env_int(d, "SNAP_INTERVAL", 1, 1, 16);
+    d->snap_interval = (uint32_t)rb_env_int(d, "SNAP_INTERVAL",
+                                           default_interval ? (int)default_interval : 1,
+                                           1, SNAP_INTERVAL_MAX);
     d->seal_timeout_ms = (uint32_t)rb_env_int(d, "EPISODE_TIMEOUT_MS", 2000, 100, 30000);
     d->lockstep_ticks = (uint32_t)rb_env_int(d, "LOCKSTEP_TICKS",
                                              (int)RB_LOCKSTEP_TICKS_DEFAULT, 0, 600);
@@ -1807,6 +1882,7 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
     /* Seal completion waits on the same seats the episode FSM does
      * (rb_expect_mask): never on an empty seat of a sparse room. */
     rcfg.occupied_mask = d->cfg.occupied_mask;
+    rcfg.strict_inputs = d->cfg.strict_inputs;
     rcfg.tip_runway = (uint32_t)rb_env_int(d, "TIP_RUNWAY",
                                            RNET_RB_TIP_RUNWAY_DEFAULT, 0, 32);
     /* Keep the light-tip ceiling at the runway: a coalesced episode's depth
@@ -1862,6 +1938,8 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
     d->stage = kRbIdle;
     d->started = 1;
     d->stall_tag = NULL;
+    if (d->cfg.auth_mode)
+        au_start(d);
     rb_log(d, "ROLLBACK start slot=%d slots=%d D=%d P=%d "
               "snap_interval=%u snap_depth=%u (reach %u ticks) "
               "tip_runway=%u\n",
@@ -1960,6 +2038,9 @@ void rnet_rb_driver_shutdown(RNetRbDriver *d)
 {
     if (!d)
         return;
+    if (d->au.on && d->started)
+        au_summary(d);
+    d->au.on = 0;
     /* A shutdown mid-replay (INCREMENTAL) must not leave the host with
      * presentation suppressed. */
     if (d->in_resim && d->host.resim_end)
@@ -3909,6 +3990,23 @@ static void rb_reconcile_wire(RNetRbDriver *d)
     if (!s)
         return;
 
+    /* Frame-based abort backoff cannot expire at a session hold. Permit an
+     * owed repair there on a bounded wall-clock cadence, without advancing
+     * the guest past the requested boundary or relaxing baseline checks. */
+    if (d->hold_active && d->sim >= d->hold_at && d->stage == kRbIdle &&
+        (rb_cooldown_active(d) || d->sim < d->owed_retry_after)) {
+        uint32_t owed, now = rb_now(d);
+        int owed_slot;
+        if (rb_owed_first(d, &owed, &owed_slot) &&
+            (uint32_t)(now - d->held_retry_ms) >= 50u) {
+            d->held_retry_ms = now;
+            d->cooldown_until_tick = d->sim;
+            d->owed_retry_after = d->sim;
+            rb_log(d, "RB held correction retry tick=%u slot=%d at sim=%u\n",
+                   (unsigned)owed, owed_slot, (unsigned)d->sim);
+        }
+    }
+
     /* A correction owed from an episode that did not commit comes first: it is
      * the oldest thing wrong with our timeline. */
     if (d->stage == kRbIdle && !rb_cooldown_active(d) && d->sim >= d->owed_retry_after &&
@@ -4109,6 +4207,13 @@ static void rb_quiesce_pump(RNetRbDriver *d, int wire_ok)
      * open here too. */
     if (d->stage != kRbIdle || d->defer_valid)
         return;
+    /* A held final state must settle before our marker permits a peer to
+     * leave. Otherwise it can exit before answering our last missing digest
+     * request, stranding a confirmed-save consumer at the terminal hold. */
+    if (d->hold_active && d->sim >= d->hold_at &&
+        (!rnet_rb_driver_hold_settled(d) ||
+         (d->sim && !rb_hc_confirm_through(d, d->sim - 1u))))
+        return;
     if (wire_ok && (d->quiesce_sent_ms == 0u ||
                     (uint32_t)(now - d->quiesce_sent_ms) >= RB_QUIESCE_RESEND_MS))
         rb_quiesce_send(d);
@@ -4226,6 +4331,8 @@ static RNetRbAdmit rb_replay_step(RNetRbDriver *d)
 
 static void rb_check_chain_fork(RNetRbDriver *d);
 
+#include "rnet_rb_auth.inc"
+
 RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
 {
     RNetSession *s;
@@ -4256,6 +4363,8 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
          * with no "RB quiesced" line. */
         if (d->quiesce == RNET_RB_QUIESCE_DRAINING)
             rb_drain_wire(d);
+        if (d->rb)
+            rnet_rb_set_peer_convergence(d->rb, rb_hc_resolved(d));
         rb_quiesce_pump(d, 0);
         return RNET_RB_ADMIT_STALL;
     }
@@ -4263,6 +4372,15 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
     local = rb_local_slot(d);
 
     rb_drain_wire(d);
+    if (d->au.on) {
+        /* Host-authoritative timing: no episodes, no hash chain past tick 0. */
+        if (!d->boot_dig_settled)
+            rb_request_missing_frame_commits(d);
+        rb_modset_pump(d);
+        rb_send_identity(d);
+        rb_occ_sync(d);
+        return au_poll_admit(d);
+    }
     rb_request_missing_frame_commits(d);
     rb_defer_pump(d);
     /* Before anything else: the gate below stops the frame from happening
@@ -4287,6 +4405,12 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
     /* The hash-chain watermark can stop all frame admission. Its recovery
      * timer must advance from the poll path, including while no frame runs. */
     rb_check_chain_fork(d);
+
+    /* A hold admits no frame, but its last FRAME_COMMITs still arrive here.
+     * Publish the already-agreed chain frontier without requiring another
+     * finish_frame; confirmed-save consumers must not stay one tick behind. */
+    if (d->rb)
+        rnet_rb_set_peer_convergence(d->rb, rb_hc_resolved(d));
 
     if (d->stage == kRbReplaying)
         return rb_replay_step(d);   /* INCREMENTAL: the episode just loaded */
@@ -4620,6 +4744,11 @@ void rnet_rb_driver_finish_frame(RNetRbDriver *d)
         return;
     admitted = d->pending_admit;
     d->pending_admit = RNET_RB_ADMIT_STALL;
+    if (d->au.on) {
+        if (admitted == RNET_RB_ADMIT_LIVE && !d->in_resim)
+            au_finish_frame(d);
+        return;
+    }
 
     if (admitted == RNET_RB_ADMIT_REPLAY) {
         /* INCREMENTAL: the host ran replayed tick replay_next. Its digest is
@@ -4698,6 +4827,7 @@ void rnet_rb_driver_set_hold(RNetRbDriver *d, uint32_t tick)
     if (!d)
         return;
     d->hold_active = 1;
+    d->held_retry_ms = 0u;
     d->hold_at = tick;
     d->hold_logged = 0;
     rb_log(d, "RB hold set at %u (sim %u)\n", (unsigned)tick, (unsigned)d->sim);
@@ -4740,6 +4870,8 @@ int rnet_rb_driver_hold_settled(const RNetRbDriver *d)
 
 uint32_t rnet_rb_driver_confirmed_through(const RNetRbDriver *d)
 {
+    if (d && d->au.on)
+        return d->au.conf ? d->au.conf - 1u : 0u;
     return (d && d->rb) ? rnet_rb_resolved_through(d->rb) : 0u;
 }
 
@@ -4856,5 +4988,54 @@ int rnet_rb_driver_fork_digests(const RNetRbDriver *d, uint32_t *mine, uint32_t 
         *mine = d->fork_mine;
     if (theirs)
         *theirs = d->fork_theirs;
+    return 1;
+}
+
+int rnet_rb_driver_pace_take(RNetRbDriver *d)
+{
+    int v;
+    if (!d || !d->au.on)
+        return 0;
+    v = (int)d->au.pace;
+    d->au.pace = 0;
+    return v;
+}
+
+int rnet_rb_driver_rate_ppm(const RNetRbDriver *d)
+{
+    if (!d || !d->au.on || d->au.authority)
+        return 0;
+    return (int)d->au.rate_ppm;
+}
+
+int rnet_rb_driver_auth_mode(const RNetRbDriver *d)
+{
+    return d && d->au.on;
+}
+
+int rnet_rb_driver_hud_stats(RNetRbDriver *d, RNetRbHudStats *out, int reset_window)
+{
+    if (!out)
+        return 0;
+    memset(out, 0, sizeof(*out));
+    out->slack = -128;
+    if (!d || !d->rb)
+        return 0;
+    if (!d->au.on) {
+        RNetSession *s = rb_session(d);
+        RNetSessionStats st;
+        out->rtt_ms = d->rtt_ema_ms;
+        if (s) {
+            rnet_session_get_stats(s, &st);
+            out->delay = st.delay;
+        }
+        out->rollbacks = d->episode_count;
+        out->resim_ticks = d->resim_ticks;
+        out->desyncs = d->desync_count;
+        return 1;
+    }
+    au_hud_stats(d, out);
+    if (reset_window)
+        d->au.depth_win_max = 0u;
     return 1;
 }

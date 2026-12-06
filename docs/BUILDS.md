@@ -135,7 +135,7 @@ Offline / test controls:
 
 ```
 NHL94_BUILDS=off | key=pick[,key=pick...]   key: home:C | away:G | ... (that seat) | S (all skater seats) | G (all goalie seats)
-                                            pick: default | TEAM:<part of the name> | TEAM:#<jersey>   (ambiguous / unknown = reported, ignored)
+                                            pick: default | TEAM:<part of the name> | TEAM:#<jersey> | @<token>   (ambiguous / unknown = reported, ignored)
 --builds <same>                              e.g. --builds "home:C=PIT:Mario Lemieux,away:G=TOR:Potvin,S=ASE:Messier"
 NHL94_MEMBER_BUILD="S=BOS:Bourque;G=TOR:Potvin"   TEST: this process's lobby member data
 NHL94_BUILDS_TRACE=1                         latch lines (with the record bytes), every seat object's +$67..+$76 when they change,
@@ -171,6 +171,24 @@ the picker, read by `nhl94_mode_load` (which also announces them to the lobby).
   rollback handshake refuses a mismatch (test 8).
 * **Known limit:** at lobby time the real teams are unknown (chosen in the game's own menus after launch), so
   "Team default" says "the team's own player", not his name.
+
+### Web page (`web/app.js`, 2026-12-04)
+
+The browser lobby has no recomp-net lobby client, so the page does the same job itself over the
+server's JSON protocol:
+
+* **Roster:** `parseRoster` walks the player's own ROM as `nhl94_roster_runtime.c` does and checks
+  the same table CRC (`B097E261`); a mismatch disables the picker (Team default only).
+* **Picks:** kept in `localStorage` (`nhl94.pick.S` / `nhl94.pick.G`, a token). A guest sends them
+  to the host as `signal` type 140 with the desktop's text (`1;S=<tok>;G=<tok>`), on joining, on
+  every change, and again when the room caps still don't show its pick after 3 s.
+* **Positions:** each guest chooses its own position (`signal` type 141, `role:away:G`); a CPU
+  seat's position is swapped with yours, a human's cannot be taken.
+* **The host** folds both into `match_caps.nhl94.roles` (position per seat) and `.builds` (token or
+  `--` per seat, the pick for the seat's class, checked against its own roster) with
+  `set_match_caps`. At launch every seat sets `NHL94_SEATS` from `roles` and spells out every
+  seat in `NHL94_BUILDS` (`home:C=@A3,away:G=default,...`), so no peer can fall back to a local
+  setting, and the runner refuses the match if any seat's image differs.
 
 ## 5. Name tags
 

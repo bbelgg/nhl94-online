@@ -12,6 +12,11 @@
  * a teammate off-screen is exactly when "who is where" is most useful; a
  * tag that would hide is information lost).
  *
+ * OPPONENTS. While the clock runs (no whistle, no faceoff) a viewer sees only its
+ * own team's tags; at stoppages and faceoffs every human's tag shows. The viewer's
+ * team is the local seat's (an explicit NHL94_VIEWS view: that view's team);
+ * Classic and spectators have no team and see every tag.
+ *
  * WHO. nhl94_seats_human_objects (nhl94_seats.c): Position lock = each seat's
  * object as the lock resolves it this frame; Classic = the objects the pads
  * control (c1playernum.. with cont1team..). Names: nhl94_tagnames.c from the
@@ -56,6 +61,7 @@
 #include "nhl94_seats.h"
 #include "nhl94_tagnames.h"
 #include "nhl94_builds.h"
+#include "nhl94_view.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,8 +135,8 @@ int  nhl94_tags_enabled(void)
 /* ---- records ---- */
 #define TE_CALL   1     /* the human is calling for the puck (nhl94_seats_call_flags bit 0) */
 #define TE_QUEUED 2     /* an AI carrier was asked for him (bit 1) */
-typedef struct { int8_t seat; uint8_t team; uint8_t flags; int16_t dx, dy; } TagEnt;
-typedef struct { int valid, n; TagEnt e[12]; } TagRec;
+typedef struct { int8_t seat; uint8_t team; uint8_t flags; int8_t obj; int16_t dx, dy; } TagEnt;
+typedef struct { int valid, n, play; TagEnt e[12]; } TagRec;   /* play: the clock runs, no faceoff */
 
 static TagRec  s_pend, s_shown;
 static TagRec  s_view[GENESIS_MULTIVIEW_MAX];
@@ -160,6 +166,7 @@ static void capture(TagRec *r)
     nhl94_seats_call_flags(cf);
     int hpos = rds16(NHL94_HPOS), vpos = rds16(NHL94_VPOS);
     r->valid = 1;
+    r->play = !(gmode & NHL94_GMODE_CLOCK_W) && !(sflags2 & NHL94_SFLAGS2_FACEOFF_W);
     for (int i = 0; i < 12; i++) {
         if (os[i] < 0) continue;
         uint32_t b = NHL94_SC_ADDR((unsigned)i);
@@ -168,6 +175,7 @@ static void capture(TagRec *r)
         if (z < 0) z = 0;
         TagEnt *e = &r->e[r->n++];
         e->seat = os[i];
+        e->obj = (int8_t)i;
         e->team = i >= 6;
         e->flags = cf[i];
         e->dx = (int16_t)(x - hpos);
@@ -498,6 +506,8 @@ static void draw_tag(const Img *im, const TagEnt *e, int flags, int local_seat, 
     }
 }
 
+static void draw_rec(uint32_t *pixels, int w, int h, int stride, int view_index, const TagRec *r);
+
 void nhl94_tags_present_overlay(uint32_t *pixels, int w, int h, int stride, int view_index)
 {
     if (!pixels || w <= 0 || h <= 0 || !nhl94_tags_enabled()) return;
@@ -511,6 +521,26 @@ void nhl94_tags_present_overlay(uint32_t *pixels, int w, int h, int stride, int 
         r = &s_view[view_index];
         trace("view", view_index, r);
     }
+    draw_rec(pixels, w, h, stride, view_index, r);
+}
+
+void nhl94_tags_present_overlay_shifted(uint32_t *pixels, int w, int h, int stride, int view_index,
+                                        const int *sdx, const int *sdy, int nobj)
+{
+    if (!pixels || w <= 0 || h <= 0 || !nhl94_tags_enabled()) return;
+    if (view_index < 0 || view_index >= GENESIS_MULTIVIEW_MAX) return;
+    TagRec r = s_view[view_index];
+    for (int i = 0; i < r.n; i++) {
+        int o = r.e[i].obj;
+        if (o < 0 || o >= nobj) continue;
+        r.e[i].dx = (int16_t)(r.e[i].dx + sdx[o]);   /* tag x = origin + dx */
+        r.e[i].dy = (int16_t)(r.e[i].dy - sdy[o]);   /* tag y = origin - dy */
+    }
+    draw_rec(pixels, w, h, stride, view_index, &r);
+}
+
+static void draw_rec(uint32_t *pixels, int w, int h, int stride, int view_index, const TagRec *r)
+{
     if (!r || !r->valid || r->n == 0) return;
     NhlTagMember mem[16];
     int nmem;
@@ -521,6 +551,10 @@ void nhl94_tags_present_overlay(uint32_t *pixels, int w, int h, int stride, int 
      * NHL94_CALLICON=all). */
     int imode = nhl94_tags_callicon_mode(), lteam = -1;
     if (!nhl94_seats_get(local, &lteam, NULL)) lteam = -1;
+    /* Opponents' tags only while play is stopped (whistles, faceoffs): during play a
+     * viewer sees its own team's humans. The viewer's team is the local seat's (or an
+     * explicit view's own); Classic and spectators have none and see everyone. */
+    int vteam = view_index >= 0 && nhl94_view_team(view_index) >= 0 ? nhl94_view_team(view_index) : lteam;
     Img im = { pixels, w, h, stride };
     s_sc = 1.0;
     /* the local seat first: it gets the place nearest its skater */
@@ -528,7 +562,7 @@ void nhl94_tags_present_overlay(uint32_t *pixels, int w, int h, int stride, int 
     int nplaced = 0;
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < r->n; i++)
-            if ((r->e[i].seat == local) == (pass == 0))
+            if ((r->e[i].seat == local) == (pass == 0) && !(r->play && vteam >= 0 && r->e[i].team != vteam))
                 draw_tag(&im, &r->e[i],
                          imode && (imode == 2 || lteam < 0 || r->e[i].team == lteam) ? r->e[i].flags : 0,
                          local, mem, nmem, local_name, placed, &nplaced);

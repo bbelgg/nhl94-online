@@ -102,6 +102,9 @@ function(_recomp_ui_utf8_manifest TGT)
     file(TO_CMAKE_PATH "${_manifest}" _manifest)
     if(MSVC)
         target_sources(${TGT} PRIVATE "${_manifest}")
+        # Our manifest already supplies asInvoker. Merging the linker's
+        # generated trustInfo can give its attributes the wrong namespace.
+        target_link_options(${TGT} PRIVATE /MANIFESTUAC:NO)
     else()
         set(_rc "${CMAKE_CURRENT_BINARY_DIR}/${TGT}_recomp_utf8_manifest.rc")
         file(WRITE "${_rc}.in" "1 24 \"${_manifest}\"\n")
@@ -208,14 +211,12 @@ function(recomp_target_launcher_ui TGT)
         ${RUI_SRC}/common/launcher_gl.c
         ${RUI_SRC}/common/launcher_input.c
         ${RUI_SRC}/common/launcher_files.c
-    ${RUI_SRC}/common/launcher_icons.c   # desktop shortcut + "add to Steam"
         ${RUI_SRC}/common/launcher_debug.c
         ${RUI_SRC}/common/launcher_binds.c
         ${RUI_SRC}/common/kb_profiles.c        # named keyboard profiles (every console with a keyboard bind card)
         ${RUI_SRC}/common/pad_binds.c          # per-GUID input.ini store (all consoles)
         ${RUI_SRC}/common/launcher_udp_port.c  # host-lobby UDP port probe / auto-pick
         ${RUI_SRC}/common/launcher_cover.c     # the cover button: fetch with the system curl, check, save
-        ${RUI_SRC}/common/launcher_icon.c      # a desktop icon file from the cover or from a save's icon
         ${RUI_SRC}/common/recomp_runtime_ui.c # renderer-agnostic in-game overlay
         ${RUI_SRC}/common/recomp_runtime_settings.c # shared cross-ecosystem setting catalog
         ${RUI_SRC}/common/recomp_frame_blend.c # shared presentation blend (Settings.frame_blend)

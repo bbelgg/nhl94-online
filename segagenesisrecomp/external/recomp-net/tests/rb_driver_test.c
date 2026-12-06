@@ -91,6 +91,7 @@ typedef struct Toy {
 typedef struct Child {
     int slot;
     int mode;
+    int packed_inputs;
     unsigned snap_capacity;
     Toy state;
     struct { uint32_t tick; int valid; Toy s; } snaps[TOY_SNAPS];
@@ -142,8 +143,12 @@ static void toy_step(void)
     int i;
     uint32_t tick = g_c.state.tick;
     uint32_t acc = fold(g_c.state.acc, tick);
-    for (i = 0; i < g_c.pub_slots; ++i)
+    for (i = 0; i < g_c.pub_slots; ++i) {
         acc = fold(acc, (uint32_t)g_c.pub[i].buttons | ((uint32_t)i << 16));
+        if (g_c.packed_inputs)
+            acc = fold(acc, (uint8_t)g_c.pub[i].stick_x |
+                            ((uint32_t)(uint8_t)g_c.pub[i].stick_y << 8));
+    }
     g_c.state.acc = acc;
     g_c.state.tick = tick + 1u;
     if (tick < TOY_TICKS)
@@ -246,6 +251,10 @@ static void h_decode(void *ctx, int slot, const RNetInputSample *in, RNetRbFrame
     (void)ctx;
     (void)slot;
     out->buttons = (uint16_t)((in->bytes[0] | ((uint16_t)in->bytes[1] << 8)) & 0x0FFFu);
+    if (g_c.packed_inputs && in->size >= 4) {
+        memcpy(&out->stick_x, in->bytes + 2, 1);
+        memcpy(&out->stick_y, in->bytes + 3, 1);
+    }
 }
 
 static void h_sanitize(void *ctx, int slot, RNetRbFrame *f)
@@ -262,6 +271,7 @@ static void h_neutral(void *ctx, int slot, RNetRbFrame *out)
     (void)ctx;
     (void)slot;
     out->buttons = 0;
+    out->stick_x = out->stick_y = 0;
 }
 
 static void h_lobby(void *ctx)
@@ -323,11 +333,19 @@ static void h_log(void *ctx, const char *line)
 static void sample_local(rnet_u32 tick, RNetInputSample *out, void *opaque)
 {
     uint16_t b = toy_pad(g_c.slot, tick);
+    if (g_c.packed_inputs) b = (uint16_t)(0x100u + g_c.slot);
     (void)opaque;
     memset(out, 0, sizeof(*out));
     out->size = 2;
     out->bytes[0] = (rnet_u8)(b & 0xffu);
     out->bytes[1] = (rnet_u8)(b >> 8);
+    if (g_c.packed_inputs) {
+        /* Only low extra-byte bits change. Analog micro-drift promotion would
+         * drop real button changes from another local player in a bundle. */
+        out->size = 4;
+        out->bytes[2] = (uint8_t)(64u | ((tick / 3u + (unsigned)g_c.slot) & 1u));
+        out->bytes[3] = (uint8_t)(64u | ((tick / 5u + (unsigned)g_c.slot) & 1u));
+    }
     out->valid = 1;
 }
 
@@ -446,7 +464,7 @@ typedef struct Report {
     uint32_t timeline[TOY_TICKS];
     /* Hold scenarios: where the sim stood once settled, the engine's digest
      * there, the furthest it got while held, and whether it ever settled. */
-    uint32_t hold_sim, hold_digest, hold_max_sim;
+    uint32_t hold_sim, hold_digest, hold_max_sim, hold_confirmed;
     int hold_settled, hold_released;
 } Report;
 
@@ -516,6 +534,7 @@ typedef struct Scenario {
     uint32_t run_timeout_ms;
     /* Grade the settled frontier at the final hold in the prefix-loss case. */
     int settle_final;
+    int packed_inputs;
 } Scenario;
 
 static int write_all(int fd, const void *buf, size_t n)
@@ -583,6 +602,7 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
     int started;
 
     memset(&g_c, 0, sizeof(g_c));
+    g_c.packed_inputs = sc->packed_inputs;
     g_c.slot = slot;
     g_c.snap_capacity = sc->snap_capacity;
     g_c.mode = slot == 0 ? sc->mode_a : sc->mode_b;
@@ -660,6 +680,7 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
     cfg.slot_count = &slots;
     cfg.input_delay = &delay;
     cfg.occupied_mask = sc->occupied_mask;
+    cfg.strict_inputs = (uint8_t)sc->packed_inputs;
     cfg.replay_mode = g_c.mode ? RNET_RB_REPLAY_INCREMENTAL : RNET_RB_REPLAY_INLINE;
     cfg.part_names[0] = "acc_lo";
     cfg.part_names[1] = "acc_hi";
@@ -745,6 +766,11 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
                     r->hold_sim = sim;
                     r->hold_digest = toy_digest(&g_c.state);
                     settled_ms = mono_ms();
+                }
+                if (hold_set && sim == sc->hold_at) {
+                    uint32_t confirmed = rnet_rb_driver_confirmed_through(d);
+                    if (confirmed > r->hold_confirmed)
+                        r->hold_confirmed = confirmed;
                 }
                 if (r->hold_settled && (uint32_t)(mono_ms() - settled_ms) >= 1000u) {
                     rnet_rb_driver_clear_hold(d);
@@ -1033,6 +1059,10 @@ static void run_scenario(const Scenario *sc, unsigned port_base)
             snprintf(msg, sizeof(msg), "%s: seat %d held the same state as seat 0 "
                      "(%08x vs %08x)", sc->name, seat_of[k], rr[k]->hold_digest, rr[0]->hold_digest);
             expect_true(rr[k]->hold_digest == rr[0]->hold_digest, msg);
+            snprintf(msg, sizeof(msg), "%s: seat %d confirmed the paused state without "
+                     "running another tick (confirmed %u, hold %u)", sc->name,
+                     seat_of[k], rr[k]->hold_confirmed, sc->hold_at);
+            expect_true(rr[k]->hold_confirmed + 1u >= sc->hold_at, msg);
         }
     }
     for (k = 0; k < nseats; ++k) {
@@ -1045,7 +1075,7 @@ static void run_scenario(const Scenario *sc, unsigned port_base)
                     msg);
     }
     snprintf(msg, sizeof(msg), "%s: episodes ran (nothing exercised otherwise)", sc->name);
-    expect_true(sum_init > 0u && sum_follow > 0u, msg);
+    expect_true((sum_init > 0u && sum_follow > 0u) || sc->force_mispredict == 0, msg);
     snprintf(msg, sizeof(msg), "%s: 0 forks", sc->name);
     expect_true(sum_fork == 0u, msg);
     snprintf(msg, sizeof(msg), "%s: no match refused to start", sc->name);
@@ -1093,7 +1123,7 @@ static void run_scenario(const Scenario *sc, unsigned port_base)
      * longer leaves a stale digest behind, and nothing else should stall. */
     snprintf(msg, sizeof(msg), "%s: no chain stall (%u)", sc->name, sum_stall);
     expect_true(sum_stall == 0u || (sc->loss_pct && sc->loss_pct[0]), msg);
-    if (sc->mode_a || sc->mode_b) {
+    if ((sc->mode_a || sc->mode_b) && sc->force_mispredict > 0) {
         uint32_t ra = 0;
         for (k = 0; k < nseats; ++k)
             if (k == 0 ? sc->mode_a : sc->mode_b)
@@ -1143,6 +1173,11 @@ int main(int argc, char **argv)
      * 60 Hz frontend cadence, so a pass here means what a pass there means.
      * RNET_SIM_LATENCY_MS is one-way per peer: RTT is double. */
     static const Scenario scenarios[] = {
+        { .name = "packed-digital-inline", .latency_ms = "45", .jitter_ms = "5",
+          .ticks = 480u, .initial_delay = 2, .packed_inputs = 1 },
+        { .name = "packed-digital-incremental", .mode_a = 1, .mode_b = 1,
+          .latency_ms = "45", .jitter_ms = "5", .ticks = 480u,
+          .initial_delay = 2, .packed_inputs = 1 },
         /* name                  mode A, B   latency jitter force  ticks  one-side */
         { "inline-loopback",     0, 0,       "0",   "0",   45,    420u,  0 },
         { "mixed-rtt60",         0, 1,       "30",  "8",   45,    420u,  0 },
@@ -1205,6 +1240,8 @@ int main(int argc, char **argv)
         /* A paused menu: every seat stops on one tick with predictions still
          * being corrected around it (forced mispredicts, jitter, loss), holds
          * for a second, and resumes in the same epoch. */
+        { "hold-confirmed",      1, 1,       "0",   "0",   0,     240u,  0,
+          0, 0, NULL, 0, 0u, 1, 0, 0, 0u, NULL, 0u, 0, 120u },
         { "hold-rtt60",          0, 1,       "30",  "8",   45,    420u,  0,
           0, 0, NULL, 0, 0u, 1, 0, 0, 0u, NULL, 0u, 0, 200u },
         { "hold-4seat-loss2",    1, 1,       "30",  "8",   45,    420u,  0,

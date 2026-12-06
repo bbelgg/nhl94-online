@@ -19,8 +19,13 @@ See RELEASING.md. Exit code is non-zero on any compliance failure.
 import argparse
 import fnmatch
 import os
+from pathlib import Path
+import shutil
+import subprocess
 import sys
 import zipfile
+
+from release.source_identity import verify_binary_quality
 
 # Forbidden in a release zip. NOTE: ".md" is intentionally NOT here — README.md
 # is markdown. Genesis ROMs in this project are *.bin, covered below.
@@ -62,6 +67,21 @@ def main():
                          "assets/...). Used for the recomp-ui pre-boot launcher UI "
                          "assets (assets/fonts + assets/img).")
     args = ap.parse_args()
+
+    cmake = shutil.which('cmake')
+    if not cmake:
+        fail('CMake is required to verify the release build profile')
+    gate = Path(__file__).resolve().parents[1] / 'cmake/GenesisRequireRelease.cmake'
+    result = subprocess.run([cmake,
+        '-DGENESIS_RELEASE_BUILD_DIR=' + str(Path(args.exe).resolve().parent),
+        '-P', str(gate)])
+    if result.returncode:
+        fail('Refusing to package: build the release profile first')
+    if args.kind == 'game':
+        try:
+            verify_binary_quality(Path(args.exe))
+        except (ValueError, OSError) as error:
+            fail(str(error))
 
     allow = [args.exe, args.license, args.notices, args.readme] + list(args.extra)
     permission_path = os.path.join(os.path.dirname(os.path.abspath(args.license)), "PERMISSIONS.md")

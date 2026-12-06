@@ -5,6 +5,9 @@
 # verdict with seats leaving mid-game, and the pause-orphan run.
 #   tools/seats/drop_checks.sh <build dir> <out dir>
 set -u
+# Smooth play is on by default (game/nhl94_spec.c) and changes every hash; the
+# baselines are the console's original timing.
+export NHL94_CPU_HEADROOM=${NHL94_CPU_HEADROOM:-1}
 B=$(cd "${1:?build dir}" && pwd); OUT="${2:?out dir}"
 HERE=$(cd "$(dirname "$0")" && pwd); ROM="$HERE/../../game/NHL94.bin"
 mkdir -p "$OUT"

@@ -101,6 +101,46 @@ typedef struct RNetIceHubBridge
     int slot;
 } RNetIceHubBridge;
 
+/* Auth repair (RNET_PKT_REPAIR_*): a targeted blob transfer from the authority
+ * to ONE seat. Kept entirely apart from RNetStateTx/RNetStateRx: that transfer
+ * is a barrier (state_stall_sim) that holds every seat at admit, while this one
+ * must never hold anyone, so it shares none of its state, ids or flags. */
+#define RNET_REPAIR_RATE_PER_S 200u  /* chunks/s the token bucket refills at */
+#define RNET_REPAIR_BURST 16u        /* bucket depth = max chunks back to back */
+#define RNET_REPAIR_STALL_MS 250u    /* no ack progress: resend from watermark */
+#define RNET_REPAIR_BEGIN_MS 250u    /* BEGIN retransmit period until acked */
+#define RNET_REPAIR_ACK_MS 20u       /* min gap between receiver ACKs */
+#define RNET_REPAIR_HOLE_BITS 32u    /* chunks past the watermark the ACK maps */
+
+typedef struct RNetRepairTx
+{
+    int active;      /* in flight */
+    int done;        /* fully acked, not yet read by status() */
+    int begun;       /* BEGIN acked (any ACK for this id) */
+    rnet_u32 id;
+    rnet_u32 total, crc, tick, tag;
+    rnet_u8 *buf;
+    rnet_u32 acked;      /* receiver's contiguous watermark, bytes */
+    rnet_u32 holes;      /* chunks held past the watermark (see ACK) */
+    rnet_u32 cursor;     /* next offset to send */
+    rnet_u64 begin_ms;   /* last BEGIN sent; 0 = never */
+    rnet_u64 progress_ms;
+} RNetRepairTx;
+
+typedef struct RNetRepairRx
+{
+    int active;      /* assembling id */
+    int ready;       /* verified blob waiting for take()/release() */
+    rnet_u32 id;
+    rnet_u32 total, crc, tick, tag;
+    rnet_u8 *buf;
+    rnet_u8 *got;        /* one byte per chunk */
+    rnet_u32 nchunks, wm;/* wm = contiguous chunks held */
+    int dirty;           /* ACK owed */
+    rnet_u64 last_ack_ms;
+    rnet_u32 done_id, done_total; /* last completed: stale/re-ack filter */
+} RNetRepairRx;
+
 struct RNetSession
 {
     /* Fixed startup agreement. Reserved RB_SYNC ops are consumed here, never
@@ -284,11 +324,15 @@ struct RNetSession
     int rb_fc_q_tail; /* next read */
     int rb_fc_q_count;
 
-    /* Peer RB episode control queues (small FIFOs). 32, not 8: with more than
-     * two seats every peer's IDENT, COMMIT, QUIESCE and BEGIN land in the same
-     * queue between two drains, and a hub relays them in bursts. A full queue
-     * refuses (and logs) rather than overwriting. */
-#define RNET_RB_CTRL_QUEUE 32
+    /* Peer RB episode control queues (small FIFOs), sized per seat: every
+     * peer's IDENT, COMMIT, QUIESCE and BEGIN land in the same queue between
+     * two drains, and a hub relays them in bursts. A flat 32 held 4 seats but
+     * not 12 (a 12-seat hub on a perfect link overflowed every episode and ran
+     * at ~3 ticks/s, 2026-12-03). Retransmits coalesce (below), so a handful
+     * of entries per sender is the real need. A full queue refuses (and logs)
+     * rather than overwriting. */
+#define RNET_RB_CTRL_PER_SEAT 32
+#define RNET_RB_CTRL_QUEUE (RNET_RB_CTRL_PER_SEAT * RNET_MAX_SLOTS)
     struct {
         rnet_u32 epoch_id, mismatch_tick, load_tick, target_tick;
         rnet_u8 corrected_slot, initiator, flags;
@@ -346,6 +390,41 @@ struct RNetSession
         rnet_u8 from;
     } rb_resolved_q[RNET_RB_CTRL_QUEUE];
     int rb_resolved_head, rb_resolved_tail, rb_resolved_count;
+
+    /* Host-authoritative timing (wire v7, AUTH_SEAL / AUTH_ACK). Substitutions
+     * per seat in a ring keyed by tick; auth_next = first tick whose seal this
+     * session does not hold yet (the authority writes its own here too). */
+/* Rows per catch-up burst (send_input_bundle): two INPUT packets. */
+#define RNET_CATCHUP_ROWS (2u * RNET_MAX_BUNDLE)
+/* Catch-up traffic is sent once, not every tick: a row burst or SEAL range
+ * already in flight is resent only if the peer's ack has not moved for this
+ * long (lost, or dropped outside its accept window). Resending every tick
+ * multiplied the authority's upload ~20x the moment one seat stalled; over a
+ * home uplink the WebSocket buffer filled, the relay link shed EVERYTHING and
+ * the whole room froze for good. */
+#define RNET_CATCHUP_REWIND_MS 250u
+/* A peer whose ack trails our tip by at least this many rows is served by the
+ * catch-up cursor, not by widening every bundle. */
+#define RNET_CATCHUP_NEAR 32u
+/* ...and none at all while this much is already queued on the link. */
+#define RNET_CATCHUP_BACKLOG (24u * 1024u)
+#define RNET_AUTH_RING 512u   /* = RNET_HISTORY_LENGTH: a seat that far behind still gets its SEALs */
+    struct {
+        rnet_u32 tick;
+        rnet_u8 used;
+        RNetRbWireFrame row;
+    } auth_sub[RNET_AUTH_SEATS][RNET_AUTH_RING];
+    rnet_u32 auth_next;
+    rnet_u32 auth_sim;          /* the authority's sim tick in its last SEAL */
+    rnet_u32 auth_seal_count;   /* SEALs adopted (0 = none yet) */
+    rnet_u32 auth_own_subs;     /* client: own rows substituted by adopted SEALs */
+    rnet_s8 auth_lead[RNET_AUTH_SEATS];
+    /* Authority side, per seat: its auth_next (from AUTH_ACK) and its last digest. */
+    rnet_u32 auth_peer_next[RNET_AUTH_SEATS];
+    rnet_u8 auth_peer_seen[RNET_AUTH_SEATS];
+    rnet_u32 auth_peer_dtick[RNET_AUTH_SEATS];
+    rnet_u32 auth_peer_digest[RNET_AUTH_SEATS];
+    rnet_u8 auth_peer_dvalid[RNET_AUTH_SEATS];
 
     /* Peer GBA Multi SEND barrier (0-delay; not pad INPUT). */
 #define RNET_SIO_XFER_QUEUE 32
@@ -416,6 +495,13 @@ struct RNetSession
      * provisioning D. Not the lobby's figure: that one is a WebSocket round
      * trip through the lobby server, i.e. two WAN legs per direction, and
      * on a LAN pair it reads 10x the real path. */
+    /* Catch-up burst for a peer more than 64 rows behind (send_input_bundle). */
+    rnet_u64 catchup_ms;
+    rnet_u64 catchup_prog_ms;   /* far_lo last advanced (or the cursor rewound) */
+    rnet_u32 catchup_next;      /* next catch-up row to send: rows below it are in flight */
+    rnet_u32 catchup_far;       /* far_lo the cursor last saw */
+    rnet_u32 catchup_rows_sent;
+    rnet_u32 catchup_held;      /* bursts skipped: the link's send backlog was full */
     rnet_u64 tip_sent_ms[RNET_HISTORY_LENGTH];
     rnet_u32 tip_sent_tick[RNET_HISTORY_LENGTH];
     /* Per remote seat (the hub topology: each guest has its own path to
@@ -462,6 +548,13 @@ struct RNetSession
     /* Authority: claims are answered BUSY until this (after a join was
      * abandoned: one stuck joiner cannot make the room stall back to back). */
     rnet_u64 claim_cooldown_until_ms;
+    /* Auth repair (authority: one tx per target seat; seat: one rx). */
+    RNetRepairTx rep_tx[RNET_AUTH_SEATS];
+    RNetRepairRx rep_rx;
+    rnet_u32 rep_next_id;
+    rnet_u32 rep_tokens;   /* token bucket, thousandths of a chunk */
+    rnet_u64 rep_tok_ms;
+    unsigned rep_rr;       /* round-robin start so one seat cannot starve another */
 };
 
 static rnet_u64 session_now(RNetSession *s)
@@ -525,6 +618,7 @@ static void note_admit_ok(RNetSession *s)
 }
 
 static void send_raw(RNetSession *s, const rnet_u8 *buf, int len);
+static void auth_on_seal(RNetSession *s, const RNetDecodedPacket *pkt);
 
 /* Additive RB_SYNC startup ops, deliberately separate from episode state.
  * Offers are copied once. Retries do not observe or change host capabilities. */
@@ -714,6 +808,9 @@ static void obs_on_catchup(RNetSession *s, const RNetDecodedPacket *pkt);
 static void obs_on_state_ack(RNetSession *s, const RNetDecodedPacket *pkt);
 static void obs_on_refuse(RNetSession *s, const RNetDecodedPacket *pkt);
 static void obs_pump(RNetSession *s);
+static void repair_on_packet(RNetSession *s, const RNetDecodedPacket *pkt);
+static void repair_pump(RNetSession *s);
+static void repair_free_all(RNetSession *s);
 static void link_rtt_note_ack(RNetSession *s, rnet_u8 slot, rnet_u32 ack);
 static int obs_wire_is_spectator(const RNetSession *s, rnet_u8 wire);
 static void rlog_put(RNetSession *s, int slot, rnet_u32 tick, const rnet_u8 *bytes, rnet_u16 size);
@@ -804,6 +901,17 @@ static int remote_tick_in_live_window(const RNetSession *s, rnet_u8 slot, rnet_u
     ancient = 64u;
     if (tick > remote_hi && tick <= hi &&
         (s->sim_tick <= ancient || tick + ancient >= s->sim_tick))
+    {
+        return 1;
+    }
+    /* A hole: a row we still lack below rows we already hold (it was lost on
+     * the link while we were stalled, and later rows got in). The sender's
+     * catch-up resends it from our contiguous ack, and it sits below both lo
+     * and remote_hi -- refusing it here stalled the seat for good (12 seats,
+     * 1 % loss, four seats paused 1.8 s). Take it while it is above what we
+     * hold contiguously and cannot evict a live row of the ring. */
+    if (s->remote_contiguous_ack[slot] != 0xffffffffu && tick > s->remote_contiguous_ack[slot] &&
+        tick <= hi && tick + (rnet_u32)RNET_HISTORY_LENGTH > hi + 1u)
     {
         return 1;
     }
@@ -1200,6 +1308,43 @@ static void occ_seed_open(RNetSession *s)
         if ((s->cfg.open_mask & (1u << slot)) && rnet_config_slot_occupied(&s->cfg, (rnet_u8)slot) &&
             s->occ_n < RNET_OCC_MAX)
             occ_append(s, 0u, slot, 0, "open seat at launch");
+}
+
+static void auth_store_sub(RNetSession *s, int slot, rnet_u32 tick, const RNetRbWireFrame *row)
+{
+    if (slot < 0 || slot >= (int)RNET_AUTH_SEATS)
+        return;
+    if (slot == (int)s->cfg.local_slot &&
+        !(s->auth_sub[slot][tick % RNET_AUTH_RING].used && s->auth_sub[slot][tick % RNET_AUTH_RING].tick == tick))
+        s->auth_own_subs++;
+    s->auth_sub[slot][tick % RNET_AUTH_RING].tick = tick;
+    s->auth_sub[slot][tick % RNET_AUTH_RING].used = 1;
+    s->auth_sub[slot][tick % RNET_AUTH_RING].row = *row;
+}
+
+/* A SEAL is complete for [from, through]: adopt it when it starts at or before
+ * the first tick we lack, so the sealed range stays contiguous. */
+static void auth_on_seal(RNetSession *s, const RNetDecodedPacket *pkt)
+{
+    int i;
+    if (s->is_sim_authority || pkt->local_slot != 0)
+        return;
+    s->auth_sim = pkt->auth_sim;
+    for (i = 0; i < (int)RNET_AUTH_SEATS; ++i)
+        s->auth_lead[i] = pkt->auth_lead[i];
+    if ((rnet_s32)(pkt->auth_from - s->auth_next) > 0)
+        return; /* a gap: wait for a SEAL that starts early enough */
+    if ((rnet_s32)(pkt->auth_through + 1u - s->auth_next) <= 0)
+        return; /* nothing new */
+    for (i = 0; i < pkt->auth_sub_count; ++i)
+    {
+        if ((rnet_s32)(pkt->auth_sub_tick[i] - pkt->auth_from) < 0 ||
+            (rnet_s32)(pkt->auth_sub_tick[i] - pkt->auth_through) > 0)
+            continue;
+        auth_store_sub(s, pkt->auth_sub_slot[i], pkt->auth_sub_tick[i], &pkt->auth_sub_row[i]);
+    }
+    s->auth_next = pkt->auth_through + 1u;
+    s->auth_seal_count++;
 }
 
 static void occ_on_event(RNetSession *s, const RNetDecodedPacket *pkt)
@@ -1742,7 +1887,7 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
             s->phase = RNET_PHASE_READY;
         }
         /* Guest adopts host delay before RUNNING (host slot 0 is authoritative). */
-        if (s->cfg.local_slot != 0 && pkt->local_slot == 0)
+        if (s->cfg.local_slot != 0 && pkt->local_slot == 0 && !s->cfg.own_delay)
         {
             rnet_u8 hello_delay = pkt->delay;
             if (hello_delay >= 2 && hello_delay <= 20 && hello_delay != s->delay)
@@ -1919,6 +2064,29 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
             if (pkt->local_slot < RNET_MAX_SLOTS)
             {
                 s->peer_gone_mask |= 1u << pkt->local_slot;
+            }
+        }
+        break;
+    case RNET_PKT_AUTH_SEAL:
+        auth_on_seal(s, pkt);
+        break;
+    case RNET_PKT_REPAIR_BEGIN:
+    case RNET_PKT_REPAIR_CHUNK:
+    case RNET_PKT_REPAIR_ACK:
+        repair_on_packet(s, pkt);
+        break;
+    case RNET_PKT_AUTH_ACK:
+        if (s->is_sim_authority && pkt->local_slot < RNET_AUTH_SEATS && pkt->local_slot != s->wire_slot)
+        {
+            int k = pkt->local_slot;
+            if (!s->auth_peer_seen[k] || (rnet_s32)(pkt->auth_through - s->auth_peer_next[k]) > 0)
+                s->auth_peer_next[k] = pkt->auth_through;
+            s->auth_peer_seen[k] = 1;
+            if (pkt->auth_dtick != 0xffffffffu)
+            {
+                s->auth_peer_dtick[k] = pkt->auth_dtick;
+                s->auth_peer_digest[k] = pkt->auth_digest;
+                s->auth_peer_dvalid[k] = 1;
             }
         }
         break;
@@ -2542,7 +2710,8 @@ static void state_probe_clear(RNetSession *s)
 
 static int state_transport_is_ice(const RNetSession *s)
 {
-    return s != NULL && (s->transport.mode == RNET_TRANSPORT_ICE || s->transport.mode == RNET_TRANSPORT_ICE_HUB);
+    return s != NULL && (s->transport.mode == RNET_TRANSPORT_ICE || s->transport.mode == RNET_TRANSPORT_ICE_HUB ||
+                          s->transport.mode == RNET_TRANSPORT_WSRELAY);
 }
 
 static void state_pacing_reset(RNetSession *s)
@@ -4127,41 +4296,91 @@ static void send_input_bundle(RNetSession *s)
     }
     lo = (tip + 1U > (rnet_u32)red) ? (tip + 1U - (rnet_u32)red) : 0U;
     /* Peer ACK of our tips: resend from ack+1 when they fell behind the
-     * tip-redundancy window (WAN/TURN loss). Cap so one pump cannot emit
-     * the whole 128-slot history. */
-    if (s->cfg.slot_count > 2)
+     * tip-redundancy window (WAN/TURN loss). The everyday window is capped at
+     * 64 rows; a peer further behind than that (a seat that stalled for a
+     * second or more: hidden tab, GC pause, a starved CPU) gets a separate
+     * catch-up burst below that starts at ITS oldest missing row. Capping alone
+     * used to resend only the newest 64, which such a peer drops as too far
+     * ahead of its sim -- it then waited for ever for rows nobody sent. */
     {
-        rnet_u32 ack_lo = tip + 1u;
+        rnet_u32 ack_lo = tip + 1u, far_lo = tip + 1u;
         rnet_u32 max_back = (rnet_u32)RNET_HISTORY_LENGTH / 2u;
         if (max_back < 32u) max_back = 32u;
         if (max_back > 64u) max_back = 64u;
-        for (slot = 0; slot < s->cfg.slot_count; ++slot)
+        if (s->cfg.slot_count > 2)
         {
-            rnet_u32 peer_lo;
-            if (slot == s->cfg.local_slot || !rnet_config_slot_occupied(&s->cfg, slot) ||
-                occ_absent_latest(s, slot) ||
-                (occ_absent_now(s, slot) && !s->peer_ack_seen[slot]))
-                continue;
-            peer_lo = (!s->peer_ack_seen[slot] || s->peer_ack_tick[slot] == 0xffffffffu)
-                          ? 0u : s->peer_ack_tick[slot] + 1u;
-            if (peer_lo < ack_lo) ack_lo = peer_lo;
+            for (slot = 0; slot < s->cfg.slot_count; ++slot)
+            {
+                rnet_u32 peer_lo;
+                if (slot == s->cfg.local_slot || !rnet_config_slot_occupied(&s->cfg, slot) ||
+                    occ_absent_latest(s, slot) ||
+                    (occ_absent_now(s, slot) && !s->peer_ack_seen[slot]))
+                    continue;
+                peer_lo = (!s->peer_ack_seen[slot] || s->peer_ack_tick[slot] == 0xffffffffu)
+                              ? 0u : s->peer_ack_tick[slot] + 1u;
+                /* Only a peer that has acked at all can be "behind": one never
+                 * heard from is the startup/link budget's business. A peer more
+                 * than RNET_CATCHUP_NEAR rows behind is left to the catch-up
+                 * cursor below (each row once); widening every bundle to cover
+                 * it resent 64 rows (3+ datagrams) per tick to everyone for as
+                 * long as it was stalled. */
+                if (s->peer_ack_seen[slot] && s->peer_ack_tick[slot] != 0xffffffffu &&
+                    peer_lo + RNET_CATCHUP_NEAR <= tip)
+                {
+                    if (peer_lo < far_lo) far_lo = peer_lo;
+                    continue;
+                }
+                if (peer_lo < ack_lo) ack_lo = peer_lo;
+            }
+        }
+        else if (s->highest_remote_ack < tip)
+        {
+            ack_lo = s->highest_remote_ack + 1U;
+            if (s->highest_remote_ack != 0u)
+                far_lo = ack_lo;
         }
         if (tip + 1u > max_back && ack_lo + max_back <= tip)
             ack_lo = tip + 1u - max_back;
         if (ack_lo < lo) lo = ack_lo;
-    }
-    else if (s->highest_remote_ack < tip)
-    {
-        rnet_u32 ack_lo = s->highest_remote_ack + 1U;
-        rnet_u32 max_back = (rnet_u32)RNET_HISTORY_LENGTH / 2U;
-        if (max_back < 32U)
-            max_back = 32U;
-        if (max_back > 64U)
-            max_back = 64U;
-        if (tip + 1U > max_back && ack_lo + max_back <= tip)
-            ack_lo = tip + 1U - max_back;
-        if (ack_lo < lo)
-            lo = ack_lo;
+        if (far_lo + RNET_CATCHUP_NEAR <= tip && (s->catchup_ms == 0u || now - s->catchup_ms >= 16u))
+        {
+            /* Oldest first, at most RNET_CATCHUP_ROWS ahead of what the peer
+             * has acked (it drops rows far past its own sim anyway), each row
+             * sent once: the cursor moves on, and rewinds to the ack only when
+             * the ack stalls for RNET_CATCHUP_REWIND_MS. */
+            rnet_u32 oldest = tip + 1u > (rnet_u32)RNET_HISTORY_LENGTH - 8u
+                                  ? tip + 1u - ((rnet_u32)RNET_HISTORY_LENGTH - 8u) : 0u;
+            rnet_u32 c_lo, c_hi;
+            if (s->catchup_prog_ms == 0u || far_lo > s->catchup_far)
+            {
+                s->catchup_far = far_lo;
+                s->catchup_prog_ms = now ? now : 1u;
+            }
+            else if (now - s->catchup_prog_ms >= RNET_CATCHUP_REWIND_MS)
+            {
+                s->catchup_next = far_lo;
+                s->catchup_prog_ms = now ? now : 1u;
+            }
+            if (s->catchup_next < far_lo)
+                s->catchup_next = far_lo;
+            c_lo = s->catchup_next < oldest ? oldest : s->catchup_next;
+            c_hi = far_lo + RNET_CATCHUP_ROWS - 1u;
+            if (c_hi >= lo) c_hi = lo - 1u;
+            if (c_lo <= c_hi)
+            {
+                if (rnet_transport_tx_backlog(&s->transport) > RNET_CATCHUP_BACKLOG)
+                {
+                    s->catchup_held++;
+                }
+                else
+                {
+                    (void)emit_local_rows(s, c_lo, c_hi);
+                    s->catchup_rows_sent += c_hi - c_lo + 1u;
+                    s->catchup_next = c_hi + 1u;
+                }
+            }
+            s->catchup_ms = now ? now : 1u;
+        }
     }
     sent_any = emit_local_rows(s, lo, tip);
     if (!sent_any)
@@ -4456,6 +4675,7 @@ void rnet_session_destroy(RNetSession *s)
         return;
     }
     state_clear(s);
+    repair_free_all(s);
     free(s->served_buf);
     s->served_buf = NULL;
     {
@@ -4501,6 +4721,21 @@ int rnet_session_start_lan_hub(RNetSession *s, const char *bind_hostport)
     /* Transport fan-out hub (lobby owner). Sim local_slot is independent —
      * seats may be reordered; guests still dial this peer's endpoint. */
     if (rnet_transport_start_lan_hub(&s->transport, bind_hostport) != 0)
+    {
+        return -1;
+    }
+    s->phase = RNET_PHASE_LINKING;
+    s->last_hello_ms = 0;
+    return 0;
+}
+
+int rnet_session_start_wsrelay(RNetSession *s, const char *url, int is_host)
+{
+    if (s == NULL)
+    {
+        return -1;
+    }
+    if (rnet_transport_start_wsrelay(&s->transport, url, is_host) != 0)
     {
         return -1;
     }
@@ -4980,6 +5215,7 @@ void rnet_session_pump(RNetSession *s)
     maybe_bootstrap(s);
     profiles_drive(s);
     obs_pump(s);
+    repair_pump(s); /* own pacing; never touches the STATE_* machinery */
     if (s->state_probe_active)
     {
         state_drive_probe(s);
@@ -6580,6 +6816,18 @@ int rnet_session_take_rb_frame_commit(RNetSession *s, rnet_u32 *through_tick,
     return 1;
 }
 
+void rnet_session_set_local_delay(RNetSession *s, rnet_u8 delay)
+{
+    if (s == NULL || delay > 20u)
+        return;
+    /* Only this seat's own rows move: from the next prepare_local_tip on the
+     * local sample is stored at sim + delay. A raise back-fills the wires in
+     * between with the current sample (below); a lower finds its wire already
+     * produced and skips one sample. */
+    s->delay = delay;
+    s->cfg.input_delay = delay;
+}
+
 int rnet_session_prepare_local_tip(RNetSession *s, rnet_u32 sim_tick)
 {
     rnet_u32 sample_wire;
@@ -7217,5 +7465,559 @@ int rnet_session_ice_selected(const RNetSession *s, int slot, char *path, size_t
     if (a == NULL)
         return 0;
     rnet_ice_agent_selected_info(a, path, path_len, local, local_len, remote, remote_len);
+    return 1;
+}
+
+/* ---- host-authoritative timing (wire v7) ---------------------------------- */
+
+static void auth_frame_to_wire(const RNetRbFrame *f, RNetRbWireFrame *w)
+{
+    w->buttons = f->buttons;
+    w->stick_x = (rnet_s8)f->stick_x;
+    w->stick_y = (rnet_s8)f->stick_y;
+    w->source = f->analog;
+    w->is_predicted = 0;
+    w->is_valid = 1;
+    w->rx = f->rx;
+    w->ry = f->ry;
+}
+
+void rnet_session_auth_reset(RNetSession *s)
+{
+    if (!s)
+        return;
+    memset(s->auth_sub, 0, sizeof(s->auth_sub));
+    s->auth_next = 0;
+    s->auth_sim = 0;
+    s->auth_seal_count = 0;
+    memset(s->auth_lead, 0, sizeof(s->auth_lead));
+    memset(s->auth_peer_next, 0, sizeof(s->auth_peer_next));
+    memset(s->auth_peer_seen, 0, sizeof(s->auth_peer_seen));
+    memset(s->auth_peer_dvalid, 0, sizeof(s->auth_peer_dvalid));
+    repair_free_all(s);
+}
+
+void rnet_session_auth_put_sub(RNetSession *s, int slot, rnet_u32 tick, const RNetRbFrame *row)
+{
+    RNetRbWireFrame w;
+    if (!s || !row)
+        return;
+    auth_frame_to_wire(row, &w);
+    auth_store_sub(s, slot, tick, &w);
+}
+
+void rnet_session_auth_set_next(RNetSession *s, rnet_u32 next)
+{
+    if (s)
+        s->auth_next = next;
+}
+
+rnet_u32 rnet_session_auth_next(const RNetSession *s)
+{
+    return s ? s->auth_next : 0u;
+}
+
+int rnet_session_auth_sub(const RNetSession *s, int slot, rnet_u32 tick, RNetRbFrame *out)
+{
+    const RNetRbWireFrame *w;
+    if (!s || slot < 0 || slot >= (int)RNET_AUTH_SEATS)
+        return 0;
+    if (!s->auth_sub[slot][tick % RNET_AUTH_RING].used || s->auth_sub[slot][tick % RNET_AUTH_RING].tick != tick)
+        return 0;
+    if (out)
+    {
+        w = &s->auth_sub[slot][tick % RNET_AUTH_RING].row;
+        memset(out, 0, sizeof(*out));
+        out->tick = tick;
+        out->buttons = w->buttons;
+        out->stick_x = w->stick_x;
+        out->stick_y = w->stick_y;
+        out->analog = w->source;
+        out->is_valid = 1;
+        out->rx = w->rx;
+        out->ry = w->ry;
+    }
+    return 1;
+}
+
+int rnet_session_auth_info(const RNetSession *s, rnet_u32 *auth_sim, rnet_s8 *lead)
+{
+    if (!s || !s->auth_seal_count)
+        return 0;
+    if (auth_sim)
+        *auth_sim = s->auth_sim;
+    if (lead)
+        memcpy(lead, s->auth_lead, sizeof(s->auth_lead));
+    return 1;
+}
+
+rnet_u32 rnet_session_auth_own_subs(const RNetSession *s)
+{
+    return s ? s->auth_own_subs : 0u;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Auth repair transfer                                                      */
+/* ------------------------------------------------------------------------ */
+
+static void repair_tx_free(RNetRepairTx *tx)
+{
+    free(tx->buf);
+    memset(tx, 0, sizeof(*tx));
+}
+
+static void repair_rx_free(RNetRepairRx *rx)
+{
+    rnet_u32 done_id = rx->done_id, done_total = rx->done_total;
+    free(rx->buf);
+    free(rx->got);
+    memset(rx, 0, sizeof(*rx));
+    rx->done_id = done_id; /* keep the stale-id filter across a release */
+    rx->done_total = done_total;
+}
+
+static void repair_free_all(RNetSession *s)
+{
+    int i;
+    for (i = 0; i < (int)RNET_AUTH_SEATS; ++i)
+        repair_tx_free(&s->rep_tx[i]);
+    repair_rx_free(&s->rep_rx);
+    memset(&s->rep_rx, 0, sizeof(s->rep_rx));
+}
+
+static int repair_is_authority(const RNetSession *s)
+{
+    return s->is_sim_authority && !s->is_observer && s->cfg.local_slot == 0;
+}
+
+/* Receiver: tell the authority how much is contiguous and which chunks past
+ * the first hole already arrived, so it resends only what is missing. */
+static void repair_send_ack(RNetSession *s, rnet_u32 id, rnet_u32 watermark_bytes, rnet_u32 holes)
+{
+    rnet_u8 buf[RNET_MAX_PACKET];
+    int n = rnet_proto_encode_repair_ack(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
+                                         s->wire_slot, 0u, id, watermark_bytes, holes);
+    if (n > 0)
+        send_raw(s, buf, n);
+}
+
+static void repair_rx_ack(RNetSession *s, rnet_u64 now)
+{
+    RNetRepairRx *rx = &s->rep_rx;
+    rnet_u32 holes = 0, i, bytes;
+    if (rx->active || rx->ready)
+    {
+        for (i = 0; i < RNET_REPAIR_HOLE_BITS && rx->wm + 1u + i < rx->nchunks; ++i)
+            if (rx->got[rx->wm + 1u + i])
+                holes |= 1u << i;
+        bytes = rx->wm >= rx->nchunks ? rx->total : rx->wm * RNET_STATE_CHUNK_MAX;
+        repair_send_ack(s, rx->id, bytes, holes);
+    }
+    rx->dirty = 0;
+    rx->last_ack_ms = now ? now : 1u;
+}
+
+static void repair_on_packet(RNetSession *s, const RNetDecodedPacket *pkt)
+{
+    rnet_u64 now = session_now(s);
+    RNetRepairRx *rx = &s->rep_rx;
+    if (s->is_observer)
+        return;
+    if (pkt->type == RNET_PKT_REPAIR_ACK)
+    {
+        RNetRepairTx *tx;
+        rnet_u32 wm;
+        /* Seat -> authority only; target field names the authority. */
+        if (!repair_is_authority(s) || pkt->rep_target != s->cfg.local_slot || pkt->local_slot == 0u ||
+            pkt->local_slot >= RNET_AUTH_SEATS)
+            return;
+        tx = &s->rep_tx[pkt->local_slot];
+        if (!tx->active || tx->id != pkt->rep_id)
+            return; /* stale transfer */
+        wm = pkt->rep_offset;
+        if (wm > tx->total)
+            return;
+        tx->begun = 1;
+        if (wm >= tx->total)
+        {
+            repair_tx_free(tx);
+            tx->done = 1;
+            return;
+        }
+        if (wm > tx->acked || (wm == 0u && tx->acked != 0u))
+        {
+            /* Advance -- or a receiver restart (CRC failure) re-acking from 0:
+             * rewind so everything is sent again. */
+            if (wm < tx->acked)
+                tx->cursor = 0;
+            tx->acked = wm;
+            tx->holes = pkt->rep_holes;
+            tx->progress_ms = now;
+            if (tx->cursor < wm)
+                tx->cursor = wm;
+        }
+        else if (wm == tx->acked && pkt->rep_holes != tx->holes)
+        {
+            tx->holes = pkt->rep_holes;
+            tx->progress_ms = now;
+        }
+        return;
+    }
+    /* BEGIN / CHUNK: authority -> one seat. Hubs show them to every peer, so
+     * anything not for this seat or not from seat 0 is dropped here. */
+    if (pkt->local_slot != 0u || s->cfg.local_slot == 0u || pkt->rep_target != s->cfg.local_slot)
+        return;
+    if (pkt->type == RNET_PKT_REPAIR_BEGIN)
+    {
+        if (pkt->rep_id == 0u || pkt->rep_total == 0u || pkt->rep_total > RNET_REPAIR_MAX)
+            return;
+        if (rx->done_id != 0u && pkt->rep_id == rx->done_id)
+        {
+            /* Our final ACK was lost: say it again, without re-delivering. */
+            repair_send_ack(s, rx->done_id, rx->done_total, 0u);
+            return;
+        }
+        if (rx->done_id != 0u && (rnet_s32)(pkt->rep_id - rx->done_id) < 0)
+            return;
+        if (rx->ready)
+            return; /* the caller has not taken the last one; the sender retries */
+        if (rx->active)
+        {
+            if (rx->id == pkt->rep_id)
+            {
+                repair_rx_ack(s, now); /* BEGIN retransmit: our ACK was lost */
+                return;
+            }
+            if ((rnet_s32)(pkt->rep_id - rx->id) < 0)
+                return;
+            repair_rx_free(rx); /* the authority restarted with a newer id */
+        }
+        rx->nchunks = (pkt->rep_total + RNET_STATE_CHUNK_MAX - 1u) / RNET_STATE_CHUNK_MAX;
+        rx->buf = (rnet_u8 *)malloc(pkt->rep_total);
+        rx->got = (rnet_u8 *)calloc(rx->nchunks, 1u);
+        if (rx->buf == NULL || rx->got == NULL)
+        {
+            repair_rx_free(rx);
+            return;
+        }
+        rx->active = 1;
+        rx->id = pkt->rep_id;
+        rx->total = pkt->rep_total;
+        rx->crc = pkt->rep_crc;
+        rx->tick = pkt->rep_tick;
+        rx->tag = pkt->rep_tag;
+        repair_rx_ack(s, now);
+        return;
+    }
+    /* CHUNK */
+    if (rx->done_id != 0u && pkt->rep_id == rx->done_id && !rx->active)
+    {
+        if (now - rx->last_ack_ms >= RNET_REPAIR_ACK_MS)
+        {
+            repair_send_ack(s, rx->done_id, rx->done_total, 0u);
+            rx->last_ack_ms = now ? now : 1u;
+        }
+        return;
+    }
+    if (!rx->active || rx->id != pkt->rep_id)
+        return;
+    {
+        rnet_u32 ci = pkt->rep_offset / RNET_STATE_CHUNK_MAX;
+        rnet_u32 want;
+        if (pkt->rep_offset % RNET_STATE_CHUNK_MAX != 0u || pkt->rep_offset >= rx->total)
+            return;
+        want = rx->total - pkt->rep_offset;
+        if (want > RNET_STATE_CHUNK_MAX)
+            want = RNET_STATE_CHUNK_MAX;
+        if (pkt->rep_size != want)
+            return;
+        if (!rx->got[ci])
+        {
+            memcpy(rx->buf + pkt->rep_offset, pkt->state_chunk, want);
+            rx->got[ci] = 1;
+            while (rx->wm < rx->nchunks && rx->got[rx->wm])
+                rx->wm++;
+        }
+        rx->dirty = 1;
+    }
+    if (rx->wm >= rx->nchunks)
+    {
+        if (rnet_proto_crc32(rx->buf, rx->total) == rx->crc)
+        {
+            rx->active = 0;
+            rx->ready = 1;
+            rx->done_id = rx->id;
+            rx->done_total = rx->total;
+            repair_rx_ack(s, now); /* final ACK completes the sender */
+        }
+        else
+        {
+            /* Corrupt in a way the packet checksums missed: start over. */
+            memset(rx->got, 0, rx->nchunks);
+            rx->wm = 0;
+            repair_rx_ack(s, now);
+        }
+    }
+}
+
+static int repair_chunk_held(const RNetRepairTx *tx, rnet_u32 off)
+{
+    rnet_u32 ci = off / RNET_STATE_CHUNK_MAX, wc = tx->acked / RNET_STATE_CHUNK_MAX;
+    return ci > wc && ci - wc - 1u < RNET_REPAIR_HOLE_BITS && (tx->holes >> (ci - wc - 1u)) & 1u;
+}
+
+/* Every pump: receiver owes an ACK / authority sends BEGINs and paced chunks.
+ * The token bucket (RNET_REPAIR_RATE_PER_S, bursts <= RNET_REPAIR_BURST) and
+ * the link_congested() check exist because the uplink can be a browser
+ * WebSocket relay that sheds everything past 512 KB buffered: a snapshot must
+ * never be what makes it drop the seat's inputs. */
+static void repair_pump(RNetSession *s)
+{
+    rnet_u64 now = session_now(s);
+    unsigned k, any = 0;
+    if (s->rep_rx.dirty && now - s->rep_rx.last_ack_ms >= RNET_REPAIR_ACK_MS)
+        repair_rx_ack(s, now);
+    if (!repair_is_authority(s))
+        return;
+    for (k = 0; k < RNET_AUTH_SEATS; ++k)
+        any |= (unsigned)s->rep_tx[k].active;
+    if (!any)
+    {
+        s->rep_tok_ms = 0;
+        return;
+    }
+    if (s->rep_tok_ms == 0u)
+    {
+        s->rep_tok_ms = now ? now : 1u;
+        s->rep_tokens = 0u;
+    }
+    else if (now > s->rep_tok_ms)
+    {
+        rnet_u64 dt = now - s->rep_tok_ms;
+        rnet_u64 add = dt * RNET_REPAIR_RATE_PER_S + s->rep_tokens;
+        s->rep_tokens = add > RNET_REPAIR_BURST * 1000u ? RNET_REPAIR_BURST * 1000u : (rnet_u32)add;
+        s->rep_tok_ms = now;
+    }
+    {
+        int congested = rnet_session_link_congested(s);
+        unsigned sent = 0;
+        for (k = 0; k < RNET_AUTH_SEATS; ++k)
+        {
+            unsigned t = (k + s->rep_rr) % RNET_AUTH_SEATS;
+            RNetRepairTx *tx = &s->rep_tx[t];
+            rnet_u8 buf[RNET_MAX_PACKET];
+            if (!tx->active)
+                continue;
+            if (!tx->begun)
+            {
+                if (tx->begin_ms == 0u || now - tx->begin_ms >= RNET_REPAIR_BEGIN_MS)
+                {
+                    int n = rnet_proto_encode_repair_begin(buf, sizeof(buf), s->cfg.protocol_magic,
+                                                           s->cfg.session_id, s->wire_slot, (rnet_u8)t,
+                                                           tx->id, tx->total, tx->crc, tx->tick, tx->tag);
+                    tx->begin_ms = now ? now : 1u;
+                    tx->progress_ms = tx->begin_ms;
+                    if (n > 0 && !congested)
+                        send_raw(s, buf, n);
+                }
+                continue;
+            }
+            if (congested)
+            {
+                tx->progress_ms = now; /* a shed link is not the receiver's fault */
+                continue;
+            }
+            /* No ACK progress for a while: whatever is in flight is lost or
+             * its ACKs were; go back to the watermark (as obs_on_state_ack). */
+            if (now - tx->progress_ms >= RNET_REPAIR_STALL_MS)
+            {
+                tx->cursor = (tx->acked / RNET_STATE_CHUNK_MAX) * RNET_STATE_CHUNK_MAX;
+                tx->progress_ms = now;
+            }
+            while (tx->cursor < tx->total && s->rep_tokens >= 1000u && sent < RNET_REPAIR_BURST)
+            {
+                rnet_u32 left = tx->total - tx->cursor;
+                rnet_u16 chunk = left > RNET_STATE_CHUNK_MAX ? (rnet_u16)RNET_STATE_CHUNK_MAX : (rnet_u16)left;
+                int n;
+                if (repair_chunk_held(tx, tx->cursor))
+                {
+                    tx->cursor += chunk; /* the receiver already has it */
+                    continue;
+                }
+                n = rnet_proto_encode_repair_chunk(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
+                                                   s->wire_slot, (rnet_u8)t, tx->id, tx->cursor,
+                                                   tx->buf + tx->cursor, chunk);
+                if (n <= 0)
+                    break;
+                send_raw(s, buf, n);
+                tx->cursor += chunk;
+                s->rep_tokens -= 1000u;
+                sent++;
+            }
+        }
+        s->rep_rr++;
+    }
+}
+
+int rnet_session_auth_repair_send(RNetSession *s, int target, rnet_u32 tick, rnet_u32 tag, const void *data,
+                                  rnet_u32 len)
+{
+    RNetRepairTx *tx;
+    if (s == NULL || data == NULL || len == 0u || len > RNET_REPAIR_MAX || !repair_is_authority(s) ||
+        target <= 0 || target >= (int)RNET_AUTH_SEATS || target >= (int)s->cfg.slot_count)
+        return 0;
+    tx = &s->rep_tx[target];
+    if (tx->active)
+        return 0;
+    repair_tx_free(tx); /* drops an unread 'done' too: a new transfer supersedes it */
+    tx->buf = (rnet_u8 *)malloc(len);
+    if (tx->buf == NULL)
+        return 0;
+    memcpy(tx->buf, data, len);
+    if (++s->rep_next_id == 0u)
+        s->rep_next_id = 1u;
+    tx->id = s->rep_next_id;
+    tx->total = len;
+    tx->crc = rnet_proto_crc32(tx->buf, len);
+    tx->tick = tick;
+    tx->tag = tag;
+    tx->active = 1;
+    return 1;
+}
+
+int rnet_session_auth_repair_status(RNetSession *s, int target)
+{
+    RNetRepairTx *tx;
+    if (s == NULL || target < 0 || target >= (int)RNET_AUTH_SEATS)
+        return 0;
+    tx = &s->rep_tx[target];
+    if (tx->active)
+        return 1;
+    if (tx->done)
+    {
+        tx->done = 0;
+        return 2;
+    }
+    return 0;
+}
+
+void rnet_session_auth_repair_cancel(RNetSession *s, int target)
+{
+    if (s == NULL || target < 0 || target >= (int)RNET_AUTH_SEATS)
+        return;
+    repair_tx_free(&s->rep_tx[target]);
+}
+
+int rnet_session_auth_repair_take(RNetSession *s, rnet_u32 *tick, rnet_u32 *tag, const void **data,
+                                  rnet_u32 *len)
+{
+    const RNetRepairRx *rx;
+    if (s == NULL)
+        return 0;
+    rx = &s->rep_rx;
+    if (!rx->ready)
+        return 0;
+    if (tick)
+        *tick = rx->tick;
+    if (tag)
+        *tag = rx->tag;
+    if (data)
+        *data = rx->buf;
+    if (len)
+        *len = rx->total;
+    return 1;
+}
+
+void rnet_session_auth_repair_release(RNetSession *s)
+{
+    if (s != NULL && s->rep_rx.ready)
+        repair_rx_free(&s->rep_rx);
+}
+
+int rnet_session_link_congested(const RNetSession *s)
+{
+    return s != NULL && rnet_transport_tx_backlog(&s->transport) > RNET_CATCHUP_BACKLOG;
+}
+
+int rnet_session_auth_send_seal(RNetSession *s, rnet_u32 auth_sim, rnet_u32 from, const rnet_s8 *lead,
+                                rnet_u32 *through_out)
+{
+    rnet_u8 buf[RNET_MAX_PACKET];
+    rnet_u32 tick[RNET_AUTH_SUB_MAX];
+    rnet_u8 slot[RNET_AUTH_SUB_MAX];
+    RNetRbWireFrame row[RNET_AUTH_SUB_MAX];
+    rnet_u32 through, t;
+    rnet_u8 n = 0;
+    int k, n_out;
+    if (!s || !s->is_sim_authority || s->auth_next == 0u)
+        return 0;
+    through = s->auth_next - 1u;
+    if ((rnet_s32)(through + 1u - from) > (rnet_s32)RNET_AUTH_RING)
+        from = through + 1u - RNET_AUTH_RING;
+    /* Oldest first; when the list would overflow, the SEAL covers less (a
+     * smaller `through`) rather than dropping entries: completeness of
+     * [from, through] is the contract. */
+    for (t = from; (rnet_s32)(t - through) <= 0; ++t)
+    {
+        int here = 0;
+        for (k = 0; k < (int)RNET_AUTH_SEATS; ++k)
+            if (s->auth_sub[k][t % RNET_AUTH_RING].used && s->auth_sub[k][t % RNET_AUTH_RING].tick == t)
+                here++;
+        if (n + here > (int)RNET_AUTH_SUB_MAX)
+        {
+            through = t - 1u;
+            break;
+        }
+        for (k = 0; k < (int)RNET_AUTH_SEATS; ++k)
+        {
+            if (s->auth_sub[k][t % RNET_AUTH_RING].used && s->auth_sub[k][t % RNET_AUTH_RING].tick == t)
+            {
+                tick[n] = t;
+                slot[n] = (rnet_u8)k;
+                row[n] = s->auth_sub[k][t % RNET_AUTH_RING].row;
+                n++;
+            }
+        }
+    }
+    if ((rnet_s32)(through - from) < -1)
+        return 0;
+    n_out = rnet_proto_encode_auth_seal(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
+                                        s->wire_slot, auth_sim, through, from, lead, n, tick, slot, row);
+    if (n_out <= 0)
+        return 0;
+    send_raw(s, buf, n_out);
+    if (through_out)
+        *through_out = through;
+    return 1;
+}
+
+int rnet_session_auth_send_ack(RNetSession *s, rnet_u32 dtick, rnet_u32 digest)
+{
+    rnet_u8 buf[64];
+    int n;
+    if (!s || s->is_sim_authority)
+        return 0;
+    n = rnet_proto_encode_auth_ack(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
+                                   s->wire_slot, s->auth_next, dtick, digest);
+    if (n <= 0)
+        return 0;
+    send_raw(s, buf, n);
+    return 1;
+}
+
+int rnet_session_auth_peer(const RNetSession *s, int slot, rnet_u32 *next, rnet_u32 *dtick, rnet_u32 *digest)
+{
+    if (!s || slot < 0 || slot >= (int)RNET_AUTH_SEATS || !s->auth_peer_seen[slot])
+        return 0;
+    if (next)
+        *next = s->auth_peer_next[slot];
+    if (s->auth_peer_dvalid[slot])
+    {
+        if (dtick)
+            *dtick = s->auth_peer_dtick[slot];
+        if (digest)
+            *digest = s->auth_peer_digest[slot];
+        return 2;
+    }
     return 1;
 }

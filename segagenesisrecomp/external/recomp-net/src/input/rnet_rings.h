@@ -11,6 +11,10 @@ extern "C" {
 typedef struct RNetInputRing
 {
     RNetInputSample slots[RNET_HISTORY_LENGTH];
+    /* rnet_ring_highest_valid without a scan: kept exact by rnet_ring_store
+     * (zeroed by rnet_ring_clear / memset = "nothing held"). */
+    rnet_u32 hi_tick;
+    int hi_any;
 } RNetInputRing;
 
 void rnet_ring_clear(RNetInputRing *ring);

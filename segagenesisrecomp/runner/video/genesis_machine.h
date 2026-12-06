@@ -87,6 +87,8 @@ int    machine_rb_load(const void *src, size_t len);
 void machine_z80_sync_to(uint32_t master_now);
 /* Monotonic executed-Z80-cycle count (progress witness, not simulation). */
 uint64_t machine_z80_progress(void);
+/* Process lifetime real interpreted instructions; excludes HALT refreshes. */
+uint64_t machine_z80_interpreted_instructions(void);
 /* [Z80-SYNC] counters: calls, runs, cycles run, halted advances, IRQ caps,
  * Z80 cycles that passed halted (68K owned the bus / reset) inside handlers. */
 void machine_z80_sync_stats(uint64_t out[6]);
@@ -96,5 +98,22 @@ void machine_z80_sync_stats(uint64_t out[6]);
 void machine_run_frame(GenesisScanlineSink sink, void *user);
 void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
                           const GenesisScanlineProducer *producer);
+/* Draw one frame from the VDP state as it stands, with no CPU: no 68K or Z80
+ * time, no interrupts, the master cycle unchanged. Only for a speculative
+ * view (multiview.h) whose picture is complete in the VDP: the VDP's own
+ * per-line state (counters, sprite status) still advances as a real frame
+ * would, so the caller restores the machine afterwards. */
+void machine_raster_frame(GenesisScanlineSink sink, void *user,
+                          const GenesisScanlineProducer *producer);
+/* Called once a drawn frame's last active line is out (the picture is
+ * complete; the vblank that follows has not run). NULL = off. Host
+ * bookkeeping: multiview.c saves the view's VDP there for high-refresh
+ * view pictures. */
+void machine_set_picture_hook(void (*fn)(void *user), void *user);
+/* Swap a saved VDP picture in for a CPU-free raster and back: *live gets the
+ * machine's VDP, the machine gets *picture (host pointers kept, colour cache
+ * refreshed). machine_vdp_restore puts *live back. Presentation only. */
+void machine_vdp_load_picture(const GVDP *picture, GVDP *live);
+void machine_vdp_restore(const GVDP *live);
 
 #endif /* GENESIS_MACHINE_H */

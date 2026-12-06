@@ -2,7 +2,9 @@
 
 > **Historical snapshot (July 2026).** This handoff preserves the investigation
 > state at that time; it is not the authoritative framework build or test guide.
-> Use the repository [README](../../README.md) and current `puyo/game.toml`.
+> Current source and supported inputs belong to
+> [PuyoPuyoRecomp](https://github.com/mstan/PuyoPuyoRecomp).
+> Paths and commands below describe the historical checkout.
 
 **Branch:** `feat/puyo-puyo-bringup`
 **Updated:** 2026-07-28
@@ -119,19 +121,16 @@ and the proper colorful `GAME OVER`/continue screen.
 
 ## Interpreter coverage
 
-`GENESIS_FORCE_INTERP=1` is now available in an ordinary native build; it is no
-longer gated by `GENESIS_COSIM`. This is the in-tree clean-room interpreter.
-`--exec-coverage-out` therefore provides full-ROM executed-PC coverage when
-forced interpretation is enabled, while a normal native run records only any
-Tier-3 floor work.
+For current builds, use the named `GENESIS_EXECUTION_PROFILE=lle` build for
+interpreter coverage. The historical runtime override has been removed.
+`--exec-coverage-out` records executed PCs in that reference build; a normal
+native run records only its counted interpreter floor work.
 
 Example:
 
 ```powershell
-$env:GENESIS_FORCE_INTERP = "1"
-.\PuyoRecomp.exe .\puyo.bin --no-launcher --turbo --max-frames 1800 `
+.\build-lle\bin\PuyoRecomp.exe .\puyo.bin --no-launcher --turbo --max-frames 1800 `
     --exec-coverage-out .\puyo_full_coverage.bin
-Remove-Item Env:\GENESIS_FORCE_INTERP
 ```
 
 ## Final validation

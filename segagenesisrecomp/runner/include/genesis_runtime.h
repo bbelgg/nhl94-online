@@ -210,13 +210,24 @@ int genesis_game_instruction_hook(uint32_t pc);
 /* Generated table lookup: nonzero when `pc` is a configured game_hook site.
  * The tier-3 interpreter uses it to run the same hooks as generated code. */
 int game_instruction_hook_site(uint32_t pc);
+/* Guest stack reset (e.g. `movea.w #top,sp`, then a loop that never returns).
+ * Call from a game_hook at the instruction AFTER the reset, declared as a
+ * function entry. Drops the dead native frames of the chain that reached the
+ * reset: the scheduler resets the game fiber in place and resumes it at
+ * resume_pc from an empty native stack, in the same scheduler slice. Guest
+ * state, cycles and scheduling are unchanged. Returns 0 (continue the
+ * instruction) when it does not rebase: on the fresh chain, or where a rebase
+ * is not safe (interrupt service, RTE propagation, interpreter, precise step). */
+int genesis_guest_stack_reset(uint32_t resume_pc);
 
 /* ---- Frame counter ---- */
 extern uint64_t g_frame_count;
 
 /* ---- Instruction-count telemetry (Stage C) ----
- * Ticked by generated C once per decoded 68K instruction; defined in
- * runner/glue.c. 0 on oracle (generated functions don't execute). */
+ * Historical name: both generated C and the interpreter tick this counter
+ * once per cycle-accounted 68K instruction. Native register spans add their
+ * decoded instruction count. Defined in runner/glue.c; also used by pacing
+ * and watchdogs, so its semantics must not change for execution reporting. */
 extern uint64_t g_native_insn_count;
 /* Host diagnostic only; not simulated state or a speedup measurement. */
 extern uint64_t g_native_span_count;

@@ -11,21 +11,24 @@ for bug reports, including settings, active mods, inputs, and state checks.
 includes `GenesisRecomp.exe`, its license/notices and usage instructions. Game
 runners and their launcher assets are distributed by the title projects below.
 
-**A beta static-recompilation framework for the Sega Genesis / Mega Drive
-and Sega CD / Mega-CD.** The cartridge pipeline translates 68000 code into
+**A beta static-recompilation framework for the Sega Genesis / Mega Drive.**
+The cartridge pipeline translates 68000 code into
 native C and supplies a shared VDP, audio, bus, scheduler and Z80 runtime,
 with an interpreter fallback for unresolved cartridge targets. Each game
 owns its input identity and integration.
 
-Sega CD support currently lives on **`feature/segacd-backend`**. Its first
-released consumer, **Sonic CD 0.0.1**, runs original Main/Sub 68000 and Z80
-programs as native code, with terminal misses and no interpreter fallback.
+See [building a cartridge title](docs/BUILDING.md) for the shared build command,
+MinGW setup, quick/release profiles and named execution builds.
+
+**Sega CD / Mega-CD support lives in [segacdrecomp](https://github.com/mstan/segacdrecomp).**
+That separate engine pins this repository for shared Genesis hardware and host
+code. Start there for Sega CD engine builds and game integration.
 
 The Sonic trilogy, Sonic CD and Rocket Knight Adventures show what that enables:
 **adaptive ultrawide stages, modern controls, mods, multiplayer, save states
 and rewind**, with different feature limits for each game.
 
-**[Choose a game](#games)** · **[Start a cartridge integration](docs/GETTING_STARTED.md)** · **[Set up a Sega CD recomp](docs/SEGA_CD_SETUP.md)**
+**[Choose a game](#games)** · **[Start a cartridge integration](docs/GETTING_STARTED.md)** · **[Set up a Sega CD recomp](https://github.com/mstan/segacdrecomp#build-and-use)**
 — command-line tools and source code, with no AI required.
 
 ## Games
@@ -127,10 +130,10 @@ Screenshot provenance and version boundaries are recorded in
 | Runtime hardware | Active | Own VDP, bus, scheduler, YM2612, SN76489, and Z80 integration |
 | Function discovery | Evidence-driven | Static analysis plus disassembly and runtime evidence declared by `game.toml` |
 | Validation | Local | Synthetic harnesses, boot/regression scripts, and recomp-vs-interpreter cosim |
-| Cartridge Z80 static recompilation | Experimental | Optional cartridge backend; see [docs/Z80_STATIC_RECOMP.md](docs/Z80_STATIC_RECOMP.md) |
+| Cartridge Z80 static recompilation | Default for HLE | Engine-generated guarded cartridge programs with counted interpreter fallback; see [docs/Z80_STATIC_RECOMP.md](docs/Z80_STATIC_RECOMP.md) |
 | Widescreen injection | Per game | Current status and remaining conversions are in [WIDESCREEN_ISSUES.md](WIDESCREEN_ISSUES.md) |
 | Local rewind | Active | rbengine snapshots of the complete machine, with a paused filmstrip and branch trimming |
-| Sega CD hardware/runtime | Feature branch | Reusable Main/Sub buses, Word RAM, CDD/CDC/DMA, stamp graphics, PCM/CDDA and backup RAM on `feature/segacd-backend` |
+| Sega CD hardware/runtime | Separate engine | [segacdrecomp](https://github.com/mstan/segacdrecomp) owns Main/Sub coordination, Word RAM, CDD/CDC/DMA, stamp graphics, PCM/CDDA and backup RAM. |
 | Sega CD native execution | Released consumer | Sonic CD 0.0.1 executes Main/Sub 68000 and Z80 natively; see [CD setup and scope](docs/SEGA_CD_SETUP.md) |
 
 The save-state and rewind controls below apply to the cartridge runner.
@@ -163,16 +166,16 @@ Defaults are 60 slots every 6 frames, about six seconds at 60 Hz.
 | `external/m68k-recomp-core/` | Shared 68000 decoder, validator, discovery, and code-emission profiles |
 | `external/z80-recomp-core/` | [Shared Z80 generated-code ABI and verified instruction semantics](https://github.com/mstan/z80-recomp-core) — pinned submodule shared with SMS/GG Recomp |
 | `runner/` | Clean-room runtime, debugger, audio, video, input, and netplay integration |
-| `tests/` | ROM-independent synthetic harnesses plus optional ROM-backed decoder fixtures |
-| `sonicthehedgehog/`, `puyo/`, `rka/` | Legacy game implementations awaiting separate ownership migrations; not a pattern for new work |
+| `tests/` | Synthetic framework fixtures and optional decoder tools with explicit inputs |
+| `components/sonic/` | Opt-in Sonic-family diagnostic frame format shared by title adapters |
 | `<game build>/generated/<prefix>/` | Ignored output regenerated from the ROM, config, and current recompiler |
 
 Game-specific adapters, ROM addresses/layouts, mods, campaign formats, assets,
 disassembly pins and game tests belong in the consuming game repository.
-Sonic 2 now owns these under `SonicTheHedgehog2Recomp/game/`, `tests/`, `tools/`
-and `docs/`; the Sonic 3 family owns them under `Sonic3AndKnucklesRecomp/game/`
-(`common/`, `sonic3/`, `sonic3k/`, `sandk/`, pinned `skdisasm/`), `tests/`,
-`tools/`, `ghidra/` and `docs/`. The shared engine provides reusable opt-in interfaces only.
+These live in the Sonic 1, Sonic 2, Sonic 3 family, Rocket Knight Adventures
+and Puyo Puyo title repositories. Each title declares its source files and
+resources in `title.json` and calls the engine's `genesisrecomp_add_title`
+function. The shared engine provides reusable opt-in interfaces.
 `genesisrecomp_add_generated_sources` accepts an absolute caller-owned game
 directory; legacy engine-relative paths remain supported for other consumers.
 
@@ -215,20 +218,20 @@ disassembly submodules. See [DISASSEMBLIES.md](docs/DISASSEMBLIES.md) for
 ROM-verified annotation regeneration and headless Ghidra imports.
 There is no emulator-core or AGPL dependency in the repository.
 
-For Sega CD, use the [CD setup guide](docs/SEGA_CD_SETUP.md). It selects the
-backend branch and the two required CPU submodules, or the released game's
-pinned engine and Z80 generation frontend. The Genesis CLI and `game.toml`
-workflow above describe cartridge integration.
+For Sega CD, follow [segacdrecomp's build and integration instructions](https://github.com/mstan/segacdrecomp#build-and-use).
+The Sega CD engine pins its Genesis dependency and required CPU cores. The
+Genesis CLI and `game.toml` workflow above describe cartridge integration.
 
 ## Platform Support
 
-The cartridge runner builds and runs natively on **Windows (MSVC)**, **macOS (Apple
+The cartridge runner builds and runs natively on **Windows (MinGW)**, **macOS (Apple
 Silicon & Intel)**, and **Linux**. The cooperative game-fiber scheduler is
-backed by Win32 Fibers on Windows and by `ucontext` on macOS/Linux via
+backed by the shared minicoro assembly context switch via
 `runner/fiber_compat.{h,c}`; SDL2 handles windowing, rendering, audio, and
 `SDL_GameController` gamepads on all platforms. See the
 [SonicTheHedgehogRecomp](https://github.com/mstan/SonicTheHedgehogRecomp)
-README for per-platform build steps.
+README for per-platform build steps. Android packaging and runtime support
+are shared by the engine; see [Android builds](docs/ANDROID.md).
 
 Sonic CD 0.0.1 is qualified on **Windows x64** and **Linux x86_64**. Its Linux
 AppImage requires glibc 2.39+ (Ubuntu 24.04 baseline) and Python 3. CD macOS
@@ -241,9 +244,9 @@ The recompiler is C11 and builds with CMake and a C toolchain.
 ```bash
 cd recompiler
 
-# Windows (MSVC)
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release
+# Windows (MinGW GCC/G++ and Ninja on PATH)
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 3
 
 # macOS / Linux (Ninja)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -260,18 +263,21 @@ cmake --build build/tests --config Release
 ctest --test-dir build/tests -C Release --output-on-failure
 ```
 
-`l1_decoder_test` is built but not registered with CTest because it requires a
-user-supplied Sonic ROM. Its `--help` output documents the fixture and ROM
-arguments.
+`l1_decoder_test` is built but not registered with CTest. It accepts explicit
+instruction-fixture and image inputs; its default fixture is the handwritten
+three-instruction example under `tests/fixtures/neutral/`. Its `--help` output
+documents the arguments.
 
 ## Regenerating Output
 
+From the engine checkout root:
+
 ```bash
-cd sonicthehedgehog
-../recompiler/build/Release/GenesisRecomp.exe sonic.bin --game game.toml --output-dir generated
+recompiler/build/GenesisRecomp /path/to/original/game.bin --game /path/to/title/game/game.toml --output-dir build/generated
 ```
 
-The manual command writes ignored files under `generated/`. Normal game CMake
+On Windows the compiler has the `.exe` suffix. The manual command writes
+ignored files under `build/generated/`. Normal game CMake
 builds isolate them under that build tree's `generated/<prefix>/` directory
 and rebuild whenever the ROM, game config, discovery inputs, annotations,
 recompiler, or generation options change. Generated C is deliberately not
@@ -348,6 +354,25 @@ and the 4:3 path reassembles byte-identically to the canonical ROMs):
 
 With thanks to the Sonic Retro community for maintaining these disassemblies.
 
+## Headless capture
+
+Any game built on the runner can record exactly what its window presents, with
+no visible window, audio device or desktop input:
+
+```text
+Game.exe rom.bin --input-script in.txt --capture-out frames --capture-size 1920x1080     --capture-from 600 --capture-to 3299 --capture-wav out.wav --exit-at-frame 3300
+```
+
+- `--capture-out DIR` writes `frame_%06u.png` (numbered from 0) for game frames
+  `--capture-from`..`--capture-to`, every `--capture-every` frames. The hidden window's
+  drawable is `--capture-size WxH`, so widescreen, HD and presentation mods render as in a window.
+- `--capture-wav FILE` writes the mixed output (raw ~223.7 kHz PCM, rate in the header) from
+  `--capture-from`; resample to 48 kHz when packing video.
+- `--input-script FILE` accepts frame-indexed lines `<frame> [P<n>:]BUTTONS` (`-` releases;
+  `RIGHT+A`); each line replaces that player's held buttons. The `WAIT/HOLD/PRESS` forms still work.
+- `--load-state FILE` starts from a saved state. The run is unpaced; `--exit-at-frame N` stops it
+  and a `[capture]` summary line is printed on exit.
+
 ## Key Files
 
 | File | Purpose |
@@ -358,7 +383,8 @@ With thanks to the Sonic Retro community for maintaining these disassemblies.
 | `runner/include/genesis_runtime.h` | Shared interface: `M68KState`, `g_rte_pending`, `g_early_return`, bus access |
 | `<game build>/generated/<prefix>/*_partNN.c` | Ignored build output containing generated functions |
 | `<game build>/generated/<prefix>/*_dispatch.c` | Ignored build output containing the dispatch table |
-| `sonicthehedgehog/game.toml` | Sonic 1 configuration, evidence inputs, and optional transforms |
+| `<title>/game/game.toml` | Title-owned configuration, discovery inputs and optional transforms |
+| `<title>/title.json` | Programs, source files, opt-in components and distribution resources |
 
 ## License
 

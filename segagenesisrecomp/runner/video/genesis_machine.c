@@ -13,6 +13,7 @@
 #include "genesis_frame_pixels.h"
 #include "genesis_dac.h"  /* authentic Genesis output-DAC color ladder */
 #include "chip_trace.h"   /* [CHIP-TRACE] shared FM/PSG stream ring + g_snd_* globals */
+#include "../genesis_stage.h"
 #include <string.h>
 #include <stdio.h>   /* [SND-TRACE] temporary sound-command lifecycle trace */
 
@@ -440,6 +441,8 @@ static uint32_t s_z80_line_target = 0;
  * for glue.c's bounded no-progress poll fallback, compared only within one
  * interrupt service; never feeds simulation otherwise. */
 static uint64_t s_z80_progress = 0;
+/* Host lifetime diagnostic: not guest state and never restored or rewound. */
+static uint64_t s_z80_interpreted_instructions;
 /* [Z80-SYNC] always-on counters (see machine_z80_sync_to). */
 static uint64_t s_z80_sync_calls, s_z80_sync_runs, s_z80_sync_cycles,
                 s_z80_sync_halted, s_z80_sync_halted_cycles, s_z80_sync_capped;
@@ -474,7 +477,10 @@ static uint32_t z80_run_span(GenesisMachine *m, uint32_t done, uint32_t target)
     m->z80.cyc = 0;            /* per-slice t-state counter (kept bounded) */
 #endif
 #if defined(GENESIS_Z80_RECOMP) && !defined(GENESIS_Z80_STEP_PUBLICATION_REFERENCE)
+    uint64_t steps_before = z80_recomp_native_steps() + z80_recomp_fallback_steps();
     done=z80_recomp_run_slice(done,target,&s_z80_off,MASTER_PER_Z80);
+    gunit_add(GUNIT_Z80_INSNS,
+              z80_recomp_native_steps() + z80_recomp_fallback_steps() - steps_before);
 #else
     while (done < target) {
         /* Stamp chip writes made by this instruction at its start cycle
@@ -482,14 +488,21 @@ static uint32_t z80_run_span(GenesisMachine *m, uint32_t done, uint32_t target)
         s_z80_off = done * MASTER_PER_Z80;
 #ifdef GENESIS_Z80_RECOMP
         done+=z80_recomp_step_one();
+        gunit_add(GUNIT_Z80_INSNS, 1);
 #else
         unsigned long c0 = m->z80.cyc;
+        /* A halted step only refreshes the bus; it retires no instruction. */
+        if (!m->z80.halted) s_z80_interpreted_instructions++;
         z80_step(&m->z80);     /* one instruction, then interrupt processing */
         done += (uint32_t)(m->z80.cyc - c0);
+        gunit_add(GUNIT_Z80_INSNS, 1);
 #endif
     }
 #endif
-    if (done > start) s_z80_progress += done - start;
+    if (done > start) {
+        s_z80_progress += done - start;
+        gunit_add(GUNIT_Z80_CYCLES, done - start);
+    }
     return done;
 }
 
@@ -550,13 +563,19 @@ void machine_z80_sync_to(uint32_t master_now)
         return;
     }
     if (clamped) s_z80_sync_capped++;   /* a running Z80 stopped short of the 68K */
+    const GenesisStage stage = gstage_enter_fine(GSTAGE_Z80);
     uint32_t done = z80_run_span(m, have, want);
+    gstage_leave_fine(stage);
     m->z80_cycle_debt = done - s_z80_line_target;
     s_z80_sync_runs++;
     s_z80_sync_cycles += done - have;
 }
 
 uint64_t machine_z80_progress(void) { return s_z80_progress; }
+uint64_t machine_z80_interpreted_instructions(void)
+{
+    return s_z80_interpreted_instructions;
+}
 
 void machine_z80_sync_stats(uint64_t out[6])
 {
@@ -602,6 +621,8 @@ typedef struct NativeRowContext {
 static void native_row_prepare(NativeRowContext *r)
 {
     if(r->indices_ready)return;
+    const GenesisStage stage = gstage_enter_fine(GSTAGE_VDP);
+    gunit_add(GUNIT_VDP_ROWS, 1);
     r->width=r->raster ? gvdp_compose_captured(r->raster,r->indices) :
                          gvdp_render_scanline(r->vdp,r->line,r->indices);
     const uint32_t *host_palette=r->raster ? r->raster->host_palette : gvdp_host_palette();
@@ -610,12 +631,14 @@ static void native_row_prepare(NativeRowContext *r)
     else if(gvdp_ext_active())for(int k=0;k<GVDP_EXT_LINES*16;++k)
         s_cram_argb[GVDP_HOST_PALETTE_BASE+k]=bgr9_to_argb(gvdp_ext_color(r->line,1+k/16,k%16),0);
     r->indices_ready=1;
+    gstage_leave_fine(stage);
 }
 static const uint32_t *native_row_fetch(void *ctx)
 {
     NativeRowContext *r=(NativeRowContext *)ctx;
-    if(!r->ready){native_row_prepare(r);genesis_pixels_expand(r->pixels,r->indices,r->width,
-        s_cram_argb,GVDP_OUTPUT_PALETTE_SIZE,0xff000000u);r->ready=1;}
+    if(!r->ready){const GenesisStage stage=gstage_enter_fine(GSTAGE_VDP);
+        native_row_prepare(r);genesis_pixels_expand(r->pixels,r->indices,r->width,
+        s_cram_argb,GVDP_OUTPUT_PALETTE_SIZE,0xff000000u);r->ready=1;gstage_leave_fine(stage);}
     return r->pixels;
 }
 void genesis_indexed_sink_adapter(void *ctx,int line,const uint32_t *argb,int width)
@@ -651,6 +674,32 @@ static void render_virtual_rows(GenesisMachine *m, GenesisScanlineSink sink, voi
     m->vdp.sprite_overflow = ov; m->vdp.sprite_collision = co;
 }
 
+static int s_raster_only;   /* machine_raster_frame: draw, run no CPU */
+static void (*s_picture_hook)(void *);
+static void *s_picture_hook_user;
+void machine_set_picture_hook(void (*fn)(void *user), void *user)
+{
+    s_picture_hook = fn; s_picture_hook_user = user;
+}
+static void machine_vdp_put(const GVDP *src)
+{
+    GVDP_BusReadWord br = g_machine.vdp.bus_read;
+    void *bru = g_machine.vdp.bus_read_user;
+    GVDP_ColourUpdated cu = g_machine.vdp.colour_updated;
+    void *cuu = g_machine.vdp.colour_updated_user;
+    memcpy(&g_machine.vdp, src, sizeof g_machine.vdp);
+    g_machine.vdp.bus_read = br;       g_machine.vdp.bus_read_user = bru;
+    g_machine.vdp.colour_updated = cu; g_machine.vdp.colour_updated_user = cuu;
+    for (unsigned c = 0; c < GVDP_CRAM_ENTRIES; c++)
+        colour_cb(NULL, c, g_machine.vdp.cram[c]);
+}
+void machine_vdp_load_picture(const GVDP *picture, GVDP *live)
+{
+    memcpy(live, &g_machine.vdp, sizeof *live);
+    machine_vdp_put(picture);
+}
+void machine_vdp_restore(const GVDP *live) { machine_vdp_put(live); }
+
 void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
                           const GenesisScanlineProducer *producer)
 {
@@ -669,7 +718,10 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
         s_z80_off   = 0;   /* 68K writes during the chunk below land at the line start */
         s_z80_line_target = 0;   /* Z80 sits at line-relative z80_cycle_debt */
 
+        GenesisStage stage;
+        if (!s_raster_only) {
         /* Advance the recompiled 68K ~one scanline (it parks at WaitForVBlank). */
+        stage = gstage_enter_fine(GSTAGE_M68K);
         glue_run_game_chunk(M68K_PER_LINE);
 
         /* If a prior V-int was latched while the 68K had IRQs masked (e.g. a
@@ -680,11 +732,14 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
         glue_own_hint_service_latched(&m->vdp);
 
         /* Step the Z80 (SMPS driver) for its share of the line. */
+        (void)gstage_enter_fine(GSTAGE_Z80);
         step_z80(m, Z80_PER_LINE);
+        gstage_leave_fine(stage);
         s_z80_line_target = Z80_PER_LINE;   /* halted or not, the line's time passed */
+        }
 
         /* Deliver interrupts to the 68K (and the Z80 at vblank). */
-        if (irq & GVDP_IRQ_VBLANK) {
+        if ((irq & GVDP_IRQ_VBLANK) && !s_raster_only) {
             /* Assert the Z80 vblank IRQ and LEAVE it pending — the Z80 takes it
              * on a later step_z80 (when IFF1 is enabled) and superzazu clears
              * int_pending on accept. The old code de-asserted immediately with
@@ -711,7 +766,9 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
 #else
             m->z80.int_pending = 1;   /* level-triggered vblank IRQ assert */
 #endif
+            stage = gstage_enter_fine(GSTAGE_M68K);
             glue_own_interrupt(6, &m->vdp);
+            gstage_leave_fine(stage);
         }
 
         /* Render + emit active scanlines. In interlace mode 2 each raster
@@ -733,11 +790,13 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
         if (vrows && line == 0)
             render_virtual_rows(m, sink, user, pixels, -vrows, 0, vrows, idxbuf, rowbuf);
         if (line < active_h) {
+            stage = gstage_enter_fine(GSTAGE_VDP);
             int dbl = gvdp_interlace_double(&m->vdp);
             for (int sub = 0; sub <= dbl; sub++) {
                 int row = (line << dbl) + sub;
                 if (!sink) {
                     gvdp_evaluate_scanline(&m->vdp, row);
+                    gunit_add(GUNIT_VDP_EVAL_ROWS, 1);
                     continue;
                 }
                 NativeRowContext native = { &m->vdp, row, 0, 0, 0, idxbuf, rowbuf, NULL };
@@ -753,35 +812,66 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
                         else
                             native_row_fetch(&native);
                     } else gvdp_evaluate_scanline(&m->vdp, row);
+                    const GenesisStage vdp_stage = gstage_enter_fine(GSTAGE_TITLE_VIDEO);
                     producer->render(producer_user, &m->vdp, row, gvdp_active_width(&m->vdp),
                                      native_row_fetch, &native, native.raster);
+                    gstage_leave_fine(vdp_stage);
+                    gunit_add(GUNIT_PRODUCER_ROWS, 1);
                 } else {
 #if GENESIS_FINAL_PIXEL_PIPELINE
                     if(pixels && pixels->indexed) {
                         native_row_prepare(&native);
                         if(!pixels->accepts || pixels->accepts(pixels->user,row+vrows,native.width)) {
+                            const GenesisStage sink_stage = gstage_enter_fine(GSTAGE_TITLE_VIDEO);
                             pixels->indexed(pixels->user,row+vrows,native.indices,native.width,s_cram_argb);
+                            gstage_leave_fine(sink_stage);
                             continue;
                         }
                     }
 #endif
                     const uint32_t *argb=native_row_fetch(&native);
+                    const GenesisStage sink_stage = gstage_enter_fine(GSTAGE_TITLE_VIDEO);
                     sink(user,row+vrows,argb,native.width);
+                    gstage_leave_fine(sink_stage);
                 }
             }
+            gstage_leave_fine(stage);
         }
 
+        if (line == active_h - 1) gvdp_picture_writes_arm(0);   /* the picture is drawn */
+        if (line == active_h - 1 && sink && s_picture_hook) s_picture_hook(s_picture_hook_user);
         if (vrows && line == active_h - 1)
             render_virtual_rows(m, sink, user, pixels, active_h, active_h + vrows, vrows, idxbuf, rowbuf);
 
         /* IRQ4 follows the completed active scanline. Its palette/plane
          * writes affect the next row, including a counter of223 used to
          * prepare an offscreen water palette after the last visible row. */
-        if (irq & GVDP_IRQ_HBLANK) glue_own_interrupt(4, &m->vdp);
+        if ((irq & GVDP_IRQ_HBLANK) && !s_raster_only) {
+            stage = gstage_enter_fine(GSTAGE_M68K);
+            glue_own_interrupt(4, &m->vdp);
+            gstage_leave_fine(stage);
+        }
 
-        m->master_cycle += MASTER_PER_LINE;
+        if (!s_raster_only) m->master_cycle += MASTER_PER_LINE;
+        else if (line + 1 >= active_h) break;   /* the picture is done */
     }
-    g_snd_frame++;   /* [SND-TRACE] */
+    if (!s_raster_only) g_snd_frame++;   /* [SND-TRACE] */
+}
+
+void machine_raster_frame(GenesisScanlineSink sink, void *user,
+                          const GenesisScanlineProducer *producer)
+{
+    /* The line loop also steps the sound/Z80 line clock. A raster runs no
+     * CPU and is not time: put it back, so a picture drawn between ticks
+     * (multiview.h, high-refresh pictures) leaves the next rollback snapshot
+     * (snd_line) exactly as the tick left it. */
+    const unsigned snd_line = g_snd_line;
+    const uint32_t line_base = s_line_base, z80_off = s_z80_off, z80_target = s_z80_line_target;
+    s_raster_only = 1;
+    machine_run_frame_ex(sink, user, producer);
+    s_raster_only = 0;
+    g_snd_line = snd_line;
+    s_line_base = line_base; s_z80_off = z80_off; s_z80_line_target = z80_target;
 }
 
 void machine_run_frame(GenesisScanlineSink sink, void *user)

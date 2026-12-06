@@ -10,6 +10,12 @@
 void nhl94_view_prepare(int view_index, void *user);
 /* GameSpec.view_ready: the last view tick displayed the view's frame. */
 int  nhl94_view_ready(int view_index, void *user);
+int  nhl94_view_display_needs_tick(int view_index, void *user);
+/* GameSpec.view_interp_edit / view_interp_overlay: high-refresh pictures
+ * (SMOOTH_PLAY_PLAN.md lever F). */
+struct GVDP;
+int  nhl94_view_interp_edit(int view_index, void *user, double t, uint32_t tick, struct GVDP *vdp);
+void nhl94_view_interp_overlay(uint32_t *pixels, int w, int h, int stride, int view_index, double t);
 /* GameSpec.view_default_count: number of entries in the view list. */
 int  nhl94_view_default_count(void);
 /* GameSpec.view_geometry: the zoomed view's extra columns / rows. */
@@ -20,6 +26,10 @@ void nhl94_view_present_overlay(uint32_t *pixels, int w, int h, int stride, int 
 /* GameSpec.instruction_hook (game.toml game_hook sites). Returns 1 only for
  * find3d in a zoomed view's speculative tick (replaced by a wider cull). */
 int  nhl94_view_instruction_hook(uint32_t pc);
+
+/* The team (0 home, 1 away) whose player view `view_index` is, for the name tags;
+ * -1 when the view belongs to the local seat (the seat-derived view) or is unknown. */
+int  nhl94_view_team(int view_index);
 
 /* Launcher "View zoom" (nhl94_mode.c): quarter steps 4 (1x), 5 (1.25x),
  * 6 (1.5x), 8 (2x); 0 = default (1.5x for position lock, else 1x). */

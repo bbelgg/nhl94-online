@@ -28,6 +28,10 @@ uint32_t g_m68ki_bad_pc = 0;
 uint16_t g_m68ki_bad_op = 0;
 uint64_t g_m68ki_insn_count = 0;
 
+/* Lifetime host telemetry, independent of capsule diagnostics and snapshots. */
+uint64_t g_m68ki_retired_accounted_insns = 0;
+uint64_t g_m68ki_retired_capsule_returns = 0;
+
 /* Coverage discovery (see header): distinct call/jump targets this run. */
 uint32_t g_m68ki_discover[M68KI_MAX_DISCOVER];
 int      g_m68ki_discover_count = 0;
@@ -624,7 +628,7 @@ static void do_movem(const M68KInstr *ins, M68KSize sz) {
  * Replaces the coverage the deleted clown68000 oracle used to provide. Every
  * instruction the interpreter retires marks a bit here, so the record is
  * complete from process start rather than from the moment a probe attached —
- * whether the interpreter is driving the whole program (GENESIS_FORCE_INTERP)
+ * whether the interpreter is driving the whole program (the named LLE build)
  * or only running Tier-3 floor capsules.
  *
  * One bit per word-aligned address over the 4 MB cart space = 256 KB, lazily
@@ -661,6 +665,10 @@ long m68k_interp_cov_dump(FILE *f) {
 }
 
 static M68kiStatus exec_one(const M68KInstr *ins, uint32_t *next_pc) {
+#if GENESIS_QA_STOP
+    fprintf(stderr, "[native 68K] unsupported code at %06X: %04X\n", ins->addr, ins->words[0]);
+    exit(3);
+#endif
     cov_mark(ins->addr);   /* every interpreted instruction, all entry paths */
     ExtR er; er_init(&er, ins);
     uint32_t fall = ins->addr + ins->byte_length;
@@ -1308,6 +1316,7 @@ static void interp_account_cycles(const M68KInstr *ins) {
     if (cyc < 0) cyc = interp_estimate_cycles(ins);
     if (cyc < 0) cyc = 4;                          /* never stall the clock */
     g_native_insn_count++;
+    ++g_m68ki_retired_accounted_insns;
     g_cycle_accumulator   += (uint32_t)cyc;
     g_audio_cycle_counter += (uint32_t)cyc;
     if (g_cycle_accumulator >= g_vblank_threshold)
@@ -1404,18 +1413,22 @@ M68kiStatus m68k_interp_run_framed(uint32_t entry_pc, uint32_t *out_exit_pc) {
     g_m68ki_discover_count = 0;
     if (out_exit_pc) *out_exit_pc = 0;
 
-    int depth = 0;
+    /* The capsule's own return is the one that would pop the caller's return
+     * address, which sits at A7 on entry. Detect it by the stack position,
+     * not by counting JSR/RTS: guest routines that drop their caller's frame
+     * (`addq.l #4,sp` then RTS, e.g. Sonic 1's Sonic_Jump) unwind two levels
+     * with one RTS, and a counter then runs on into the caller's code. */
+    const uint32_t entry_sp = g_cpu.A[7] & 0xFFFFFFu;
     for (;;) {
         uint32_t pc = g_cpu.PC & 0xFFFFFFu;
         if (!pc_fetchable(pc)) { g_m68ki_bad_pc = pc; return M68KI_HALT_BADADDR; }
         if (interp_game_hook(pc)) {
-            /* Implicit RTS: at depth 0 the capsule's own return (peeked). */
-            if (depth == 0) {
+            /* Implicit RTS: at the entry frame it is the capsule's own return (peeked). */
+            if ((g_cpu.A[7] & 0xFFFFFFu) >= entry_sp) {
                 if (out_exit_pc) *out_exit_pc = m68k_read32(g_cpu.A[7]) & 0xFFFFFFu;
                 return M68KI_OK;
             }
             g_cpu.PC = pop32_rts() & 0xFFFFFFu;
-            depth--;
             continue;
         }
 
@@ -1427,11 +1440,13 @@ M68kiStatus m68k_interp_run_framed(uint32_t entry_pc, uint32_t *out_exit_pc) {
 
         /* The capsule's own return: peek, don't pop (A7-neutral). RTS pops PC;
          * RTR pops a CCR word first, so its PC is one word deeper. */
-        if (depth == 0 && (ins.mnemonic == MN_RTS || ins.mnemonic == MN_RTR)) {
+        if ((ins.mnemonic == MN_RTS && (g_cpu.A[7] & 0xFFFFFFu) >= entry_sp) ||
+            (ins.mnemonic == MN_RTR && ((g_cpu.A[7] + 2u) & 0xFFFFFFu) >= entry_sp)) {
             uint32_t ret = (ins.mnemonic == MN_RTR)
                                ? m68k_read32(g_cpu.A[7] + 2u)
                                : m68k_read32(g_cpu.A[7]);
             if (out_exit_pc) *out_exit_pc = ret & 0xFFFFFFu;
+            ++g_m68ki_retired_capsule_returns;
             return M68KI_OK;
         }
 
@@ -1445,13 +1460,6 @@ M68kiStatus m68k_interp_run_framed(uint32_t entry_pc, uint32_t *out_exit_pc) {
         }
         g_cpu.PC = next & 0xFFFFFFu;
         interp_account_cycles(&ins);
-        /* Net-depth bookkeeping (after exec). A nested RTS/RTR balances a prior
-         * JSR/BSR within the capsule; depth never goes below 0 because a
-         * depth-0 return is intercepted above. */
-        if (ins.mnemonic == MN_JSR || ins.mnemonic == MN_BSR)
-            depth++;
-        else if (ins.mnemonic == MN_RTS || ins.mnemonic == MN_RTR)
-            depth--;
 
         if (++g_m68ki_insn_count > M68KI_INSN_GUARD) {
             g_m68ki_bad_pc = g_cpu.PC; return M68KI_HALT_GUARD;
@@ -1590,6 +1598,7 @@ M68kiStatus m68k_interp_run_ram_handler(uint32_t entry_pc, uint32_t *out_exit_pc
                                ? m68k_read32(g_cpu.A[7] + 2u)
                                : m68k_read32(g_cpu.A[7]);
             if (out_exit_pc) *out_exit_pc = ret & 0xFFFFFFu;
+            ++g_m68ki_retired_capsule_returns;
             return M68KI_OK;
         }
 

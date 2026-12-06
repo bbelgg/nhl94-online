@@ -20,6 +20,7 @@
  */
 #include "game_spec.h"
 #include "genesis_runtime.h"
+#include "genesis_host_mem.h"
 #include "nhl94_view.h"
 #include "nhl94_seats.h"
 #include "nhl94_format.h"
@@ -30,6 +31,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* ---- Entry-point / interrupt dispatchers (canonical org-0 addresses) ---- */
 static void nhl94_call_entry_point(void) { recomp_call_addr(0x000200u); }
@@ -52,6 +56,9 @@ static void nhl94_call_hblank(void)      { recomp_call_addr(0x015E6Cu); }
 static int nhl94_instruction_hook(uint32_t pc)
 {
     int mine = 0;
+    /* After the stack resets (game.toml): drop the dead native frames. */
+    if (pc == 0x0076C0u || pc == 0x00787Eu || pc == 0x017306u)
+        return genesis_guest_stack_reset(pc);
     /* Per-player builds (nhl94_builds.c; no-ops unless the guest block is latched). The latch
      * runs BEFORE the format hook, which returns first for this pc. */
     if (pc == NHL94_ROM_RESTORETEAMS_R) nhl94_builds_latch();
@@ -74,11 +81,49 @@ static int nhl94_handle_arg(const char *key, const char *val)
     return nhl94_seats_handle_arg(key, val);
 }
 
+/* Smooth play: CPU headroom in play (docs/SMOOTH_PLAY_PLAN.md lever B).
+ * While the game's on-ice VBlank handler is installed, main-program 68000
+ * time runs `n` times faster than the native clock; the game still waits for
+ * the real VBlank, so speed and physics stay the same and only frames that
+ * overran stop overrunning. Menus keep native timing. n = 2 with Smooth play
+ * on (the default, nhl94_mode.c), 1 (exact native timing) with it off;
+ * NHL94_CPU_HEADROOM=<1..8> overrides both. It changes the simulation (H/V
+ * counter reads land elsewhere), so online it rides in the session image
+ * ("nhl94.cpu=<n>", written only when n > 1) and a guest runs the host's. */
+#define NHL94_SMOOTH_HEADROOM 2u
+static int s_headroom_env = -1;                 /* -1 not read, 0 unset, else 1..8 */
+static unsigned s_headroom_adopted;             /* 0 = none: the local choice */
+static unsigned headroom_local(void)
+{
+    if (s_headroom_env < 0) {
+        const char *e = getenv("NHL94_CPU_HEADROOM");
+        long v = e && *e ? strtol(e, NULL, 10) : 0;
+        s_headroom_env = v >= 1 && v <= 8 ? (int)v : 0;
+        if (e && *e && !s_headroom_env)
+            fprintf(stderr, "nhl94: NHL94_CPU_HEADROOM=%s ignored (1..8)\n", e);
+    }
+    if (s_headroom_env) return (unsigned)s_headroom_env;
+    return nhl94_mode_smooth() ? NHL94_SMOOTH_HEADROOM : 1u;
+}
+static unsigned nhl94_main_cpu_divisor(void)
+{
+    unsigned h = s_headroom_adopted ? s_headroom_adopted : headroom_local();
+    if (h <= 1) return 1;
+    uint32_t vb = ((uint32_t)glue_peek16(NHL94_VBINT) << 16) | glue_peek16(NHL94_VBINT + 2);
+    return vb == NHL94_VBINT_GAME ? h : 1u;
+}
+
 /* The format (6v6 / 4v4) rides inside the seats value ("4v4", "4v4,<list>",
  * "*4<letters>"), so a build without 4v4 refuses a 4v4 host: nhl94_seats.c
  * parse_seats, docs/FOUR_ON_FOUR_PLAN.md section 5. */
 static void nhl94_netplay_config_image(char *out, size_t cap)
 {
+    /* The headroom first: the seats image fits itself into what is left of
+     * the room's GenesisSessionConfig.game (compact form when needed). */
+    unsigned h = headroom_local();
+    size_t l = out ? strnlen(out, cap) : 0;
+    if (out && h > 1 && l < cap)
+        snprintf(out + l, cap - l, "%snhl94.cpu=%u", l ? ";" : "", h);
     nhl94_seats_config_image(out, cap);
 }
 
@@ -86,7 +131,16 @@ static void nhl94_netplay_config_image(char *out, size_t cap)
  * own image to end the adoption. */
 static int nhl94_netplay_config_adopt(const char *line)
 {
-    return nhl94_seats_adopt(line);
+    const char *k = line ? strstr(line, "nhl94.cpu=") : NULL;
+    unsigned h = 1;
+    if (k) {
+        long v = strtol(k + strlen("nhl94.cpu="), NULL, 10);
+        if (v < 1 || v > 8) return 1;                 /* cannot run it: refuse */
+        h = (unsigned)v;
+    }
+    if (nhl94_seats_adopt(line)) return 1;
+    s_headroom_adopted = h == headroom_local() ? 0u : h;   /* our own value: keep following the setting */
+    return 0;
 }
 
 static const char *nhl94_state_unavailable(void) {
@@ -113,12 +167,9 @@ const GameSpec g_game_spec = {
     .expected_rom_crc32     = 0x9438F5DDu,
     .expected_rom_size      = 0x100000u,
 
-    /* Native by default (2026-09-23): discovery is disassembly-driven and
-     * human games plus the attract loop run with an empty floor manifest,
-     * so a dispatch miss is now a loud regression, as for the Sonic titles.
-     * Set GENESIS_FLOOR=1 in the environment to re-enable the Tier-3 miss
-     * fallback while diagnosing one (it feeds floor_coverage.toml). */
-    .tier3_floor_default    = 0,
+    /* The engine's interpreter floor is unconditional (upstream 2026-12):
+     * a dispatch miss runs correctly on the interpreter and is reported in
+     * dispatch_misses.toml / floor_coverage.toml; the gate requires it empty. */
 
     /* NHL 94's V-blank routines drive the Z80 sound driver through a
      * request/acknowledge handshake in Z80 RAM ($A00096/97) and busy-wait
@@ -153,6 +204,7 @@ const GameSpec g_game_spec = {
     /* game_hook sites (game.toml): per-player camera views (nhl94_view.c,
      * speculative view ticks only) and the player lock (nhl94_seats.c). */
     .instruction_hook       = nhl94_instruction_hook,
+    .main_cpu_divisor       = nhl94_main_cpu_divisor,
 
     .fill_frame_record      = NULL,
     .frame_record_version   = 0u,
@@ -166,6 +218,13 @@ const GameSpec g_game_spec = {
     .view_prepare           = nhl94_view_prepare,
     .view_user              = NULL,
     .view_ticks             = 2,
+    /* The view's frame is complete in the VDP after the first tick's vblank
+     * (DumpSprites); logic writes only RAM and HInt is a bare RTE, so the
+     * displaying tick is a CPU-free draw (GENESIS_VIEW_RASTER=0: full tick). */
+    .view_display_raster    = 1,
+    .view_display_needs_tick = nhl94_view_display_needs_tick,   /* held, fading pictures */
+    .view_interp_edit       = nhl94_view_interp_edit,
+    .view_interp_overlay    = nhl94_view_interp_overlay,
     .view_ready             = nhl94_view_ready,
     .view_default_count     = nhl94_view_default_count,
 

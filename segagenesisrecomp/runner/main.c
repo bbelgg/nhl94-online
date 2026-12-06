@@ -1,3 +1,5 @@
+#include "mod_transaction.h"
+#include "android_host.h"
 #include "video/genesis_frame_pixels.h"
 #include "video/genesis_hd_gpu.h"
 #include "video/genesis_raster_jobs.h"
@@ -45,8 +47,11 @@
 #include "runtime_evidence.h"
 #include "local_states.h"
 #include "load_hold.h"
+#include "perf_hud.h"
 #include "gamepad.h"
 #include "diagnostic_replay.h"
+#include "console_capture.h"
+#include "online_diagnostics.h"
 
 static GenesisLoadHold s_load_hold;
 static SDL_Keycode s_load_key;
@@ -192,6 +197,16 @@ static void init_exe_dir(const char *argv0)
 }
 
 /* Build a full path: exe_dir + filename */
+#if defined(__EMSCRIPTEN__)
+extern int  host_frame_yield(void);   /* web_host.js (async import): 1 = a picture-only wake */
+extern void host_interp_enable(int on); /* web_host.js: picture-only wakes on/off (lever F) */
+extern double host_present_phase(void); /* web_host.js: the woken rAF's phase, ticks */
+extern void host_pace(int ticks);     /* web_host.js: extra catch-up ticks (auth time sync) */
+extern void host_rate(int ppm);       /* web_host.js: one tick's share of the rate nudge */
+extern int  host_tick_is_bonus(void); /* web_host.js: this tick is a catch-up extra */
+extern int  host_tick_pending(void);  /* web_host.js: another tick is due in this same rAF */
+#endif
+
 const char *exe_relative(const char *filename)
 {
     static char buf[512];
@@ -360,7 +375,7 @@ int runner_load_state_file(const char *path);
 static const char *const s_presentation_rates[]={"Off (original rate)","120 Hz","144 Hz","Display refresh rate"};
 static const RecompRuntimeUiItem s_presentation_item={"video.presentation_rate","Mods","High refresh rate","Smooth camera and actors between original ticks; one tick of visual latency. Game and audio speed stay unchanged.",RECOMP_RUNTIME_UI_CHOICE,0,3,1,s_presentation_rates,4};
 static const RecompRuntimeUiItem s_audio_filter_item={"audio.bypass_filter","Audio","Unfiltered audio","Bypass native hardware low-pass filters. A separate enhanced FM path retains its own sound.",RECOMP_RUNTIME_UI_BOOL,0,1,1};
-static const char *const s_mod_aspects[]={"Adaptive","16:9","21:9","32:9 (experimental)"};
+static const char *const s_mod_aspects[]={"Adaptive","16:9","21:9","32:9"};
 static const int s_hd_scales[]={1,2,4,8,16,32,64};
 static const char *const s_hd_labels[]={"Native","2x","4x","8x","16x","32x","64x"};
 static const RecompRuntimeUiItem s_hd_items[]={
@@ -418,7 +433,7 @@ static int runtime_ui_set(void *p, const RecompRuntimeUiItem *i, int v) {
         app_config_apply_video(g_game_spec.video);s_ws_user_on=0;
     } else if (!strcmp(i->key, RECOMP_RUNTIME_UI_KEY_FULLSCREEN)) {
         g_app_config.fullscreen = v;
-        SDL_SetWindowFullscreen(c->window, v == 2 ? SDL_WINDOW_FULLSCREEN : v == 1 ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        SDL_SetWindowFullscreen(c->window, genesis_android_fullscreen_flags(v == 2 ? SDL_WINDOW_FULLSCREEN : v == 1 ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
     } else if (!strcmp(i->key, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE)) {
         g_app_config.window_scale = v;
         if (!(SDL_GetWindowFlags(c->window) & SDL_WINDOW_FULLSCREEN)) SDL_SetWindowSize(c->window, 320*v, 224*v);
@@ -460,7 +475,52 @@ static int runtime_ui_action(void *p, const RecompRuntimeUiItem *i) {
 static int runtime_ui_key(SDL_Keycode k) {
     switch (k) { case SDLK_UP:return RECOMP_RUNTIME_UI_INPUT_UP; case SDLK_DOWN:return RECOMP_RUNTIME_UI_INPUT_DOWN;
     case SDLK_LEFT:return RECOMP_RUNTIME_UI_INPUT_LEFT; case SDLK_RIGHT:return RECOMP_RUNTIME_UI_INPUT_RIGHT;
-    case SDLK_RETURN:case SDLK_SPACE:return RECOMP_RUNTIME_UI_INPUT_ACCEPT; case SDLK_ESCAPE:return RECOMP_RUNTIME_UI_INPUT_BACK; default:return -1; }
+    case SDLK_RETURN:case SDLK_SPACE:return RECOMP_RUNTIME_UI_INPUT_ACCEPT; case SDLK_ESCAPE:case SDLK_AC_BACK:return RECOMP_RUNTIME_UI_INPUT_BACK; default:return -1; }
+}
+#endif
+
+#if defined(RECOMP_RUNTIME_UI_HAS_POINTER)
+static int runtime_ui_pointer_event(SDL_Renderer *renderer,const SDL_Event *ev,int width,int height) {
+    static int owner; /* 1: primary finger, 2: physical left mouse button. */
+    static SDL_TouchID touch;
+    static SDL_FingerID finger;
+    RecompRuntimeUi *ui=s_runtime_ui.ui;
+    if(!recomp_runtime_ui_is_open(ui) ||
+       (ev->type==SDL_WINDOWEVENT && (ev->window.event==SDL_WINDOWEVENT_FOCUS_LOST ||
+        ev->window.event==SDL_WINDOWEVENT_SIZE_CHANGED)) || ev->type==SDL_APP_WILLENTERBACKGROUND) {
+        owner=0;recomp_runtime_ui_handle_pointer(ui,width,height,0,0,-1);
+        return 0;
+    }
+    /* SDL2's renderer event watch already removes the letterbox: finger x/y
+     * are normalized to the rendered viewport; mouse x/y are logical units.
+     * Convert those once into the ARGB frame used by the software menu. */
+    if(ev->type==SDL_FINGERDOWN || ev->type==SDL_FINGERUP || ev->type==SDL_FINGERMOTION) {
+        if(ev->tfinger.touchId==SDL_MOUSE_TOUCHID)return 1;
+        if(ev->type==SDL_FINGERDOWN) {
+            if(owner)return 1;
+            owner=1;touch=ev->tfinger.touchId;finger=ev->tfinger.fingerId;
+        } else if(owner!=1 || touch!=ev->tfinger.touchId || finger!=ev->tfinger.fingerId)return 1;
+        if(ev->type!=SDL_FINGERMOTION) {
+            if(ev->type==SDL_FINGERUP)owner=0;
+            recomp_runtime_ui_handle_pointer(ui,width,height,(int)(ev->tfinger.x*width),
+                (int)(ev->tfinger.y*height),ev->type==SDL_FINGERDOWN);
+        }
+        return 1;
+    }
+    if(ev->type==SDL_MOUSEBUTTONDOWN || ev->type==SDL_MOUSEBUTTONUP || ev->type==SDL_MOUSEMOTION) {
+        /* One Android tap can generate both streams. Only its finger owns it. */
+        Uint32 which=ev->type==SDL_MOUSEMOTION?ev->motion.which:ev->button.which;
+        if(which==SDL_TOUCH_MOUSEID || ev->type==SDL_MOUSEMOTION || ev->button.button!=SDL_BUTTON_LEFT)return 1;
+        if(ev->type==SDL_MOUSEBUTTONDOWN) {if(owner)return 1;owner=2;}
+        else {if(owner!=2)return 1;owner=0;}
+        int logical_w=0,logical_h=0;SDL_RenderGetLogicalSize(renderer,&logical_w,&logical_h);
+        if(logical_w<=0)logical_w=width;if(logical_h<=0)logical_h=height;
+        recomp_runtime_ui_handle_pointer(ui,width,height,
+            (int)((double)ev->button.x*width/logical_w),(int)((double)ev->button.y*height/logical_h),
+            ev->type==SDL_MOUSEBUTTONDOWN);
+        return 1;
+    }
+    return 0;
 }
 #endif
 
@@ -574,6 +634,8 @@ static void set_interlace_display_mode(const char *value)
 
 static int display_logical_height(void)
 {
+    if (s_video_frame.height)
+        return s_screen_height;
     if (netplay_peer_view_active())
         return s_screen_height / 2;
     if (s_screen_height > 240 && s_interlace_display_mode == INTERLACE_DISPLAY_TV)
@@ -703,6 +765,10 @@ static void scanline_rendered_cb(void *user_data,
 }
 
 #include "genesis_machine.h"
+#include "m68k_interp.h"
+#ifdef GENESIS_Z80_RECOMP
+#include "z80_recomp.h"
+#endif
 /* [Z80-SYNC] 68K<->Z80 handshake health (always on; printed on every normal
  * exit path, including an input-script EXIT). The three fallback counters
  * must stay 0: each counts a Z80 RAM read answered $00 without the Z80
@@ -757,6 +823,7 @@ static GenesisIndexedSink s_direct_pixels={NULL,own_scanline_sink,own_indexed_si
 static int own_custom_row_enabled(void *user)
 {
     (void)user;
+    if(s_video_frame.height)return 1;
     const GameVideo *owner=s_video_frame.owner;
     const GameVideo *adapter=s_video_frame.adapter;
     /* A speculative view tick (multiview.h) never feeds presentation history. */
@@ -773,6 +840,11 @@ static void own_custom_row(void *user, const GVDP *vdp, int line, int native_w,
 {
     (void)user;
     if (line < 0 || line >= MAX_SCREEN_HEIGHT) return;
+    if(s_video_frame.height) {
+        s_video_frame.owner->canvas_scanline(vdp,line,native_w,s_framebuf,s_frame_stride,
+            s_video_frame.width,s_video_frame.height,native_row,native_ctx);
+        return;
+    }
     /* The machine supplies actual H32/H40/margin/canvas row geometry. */
     uint32_t *row = s_framebuf + line * MAX_SCREEN_WIDTH;
     s_screen_width = game_video_draw_presented_row(&s_video_frame, vdp, line, native_w,
@@ -820,7 +892,9 @@ static void custom_video_prepare(void)
             return;
         }
     }
-    if (width < 320) { game_video_native_fallback(&s_video_frame); return; }
+    if (width < 320 || s_video_frame.height > MAX_SCREEN_HEIGHT) {
+        game_video_native_fallback(&s_video_frame); return;
+    }
     if (width > s_frame_stride) {
         size_t count = (size_t)width * MAX_SCREEN_HEIGHT;
         uint32_t *frame = (uint32_t *)calloc(count, sizeof(uint32_t));
@@ -1376,6 +1450,7 @@ static const char *resolve_runner_path(const char *path, char *buf, size_t buf_l
 /* GROWNS4 includes YM2612 timer A in the raw machine image. */
 static const char OWN_SAVE_MAGIC[8] = "GROWNS4\0";
 #include "host_state.h"
+#include "genesis_stage.h"
 
 int runner_save_state_file(const char *path)
 {
@@ -1667,18 +1742,27 @@ static void runner_sram_init_and_load(const char *rom_path)
          * keeps its power-on contents). Game-agnostic: only the size is checked
          * here â€” per-save semantic validity (slot checksums, etc.) is the game's
          * own responsibility, so a correctly-sized but game-"bad" save still
-         * loads (the game must handle that). */
+         * loads (the game must handle that). A title may explicitly declare
+         * a known shorter image using the same low-address layout. */
         fseek(f, 0, SEEK_END);
         long fsz = ftell(f);
         fseek(f, 0, SEEK_SET);
-        if (fsz != (long)n) {
+        size_t legacy=g_game_spec.sram_legacy_size;
+        int legacy_ok=legacy>0 && legacy<n && fsz==(long)legacy;
+        if (fsz != (long)n && !legacy_ok) {
             fprintf(stderr, "[SRAM] IGNORING %s - file %ld B != cart SRAM %zu B "
                     "(truncated/oversized/foreign); starting fresh\n",
                     s_sram_path, fsz, n);
         } else {
-            size_t got = fread(sram_buf(), 1, n, f);
-            loaded=got==n;
-            fprintf(stderr, "[SRAM] loaded %zu/%zu bytes from %s\n", got, n, s_sram_path);
+            size_t bytes=legacy_ok?legacy:n;
+            uint8_t *image=calloc(n,1);
+            size_t got=image?fread(image,1,bytes,f):0;
+            loaded=image && got==bytes && fgetc(f)==EOF && !ferror(f);
+            if(loaded)memcpy(sram_buf(),image,n);
+            free(image);
+            fprintf(stderr, "[SRAM] %s %zu/%zu bytes from %s%s\n",
+                    loaded?"loaded":"could not load",got,n,s_sram_path,
+                    legacy_ok?" (legacy image)":"");
         }
         fclose(f);
     } else {
@@ -2023,6 +2107,29 @@ static int mv_host_run_tick(void *ctx, const GenesisSimInput *in)
                           NULL, NULL, &s_custom_producer };
     return genesis_sim_step(in, NULL, &h);
 }
+/* Display-raster views: a tick whose picture is never grabbed. Like a
+ * replayed tick it draws nothing (sprite status is still evaluated, so the
+ * guest sees the same flags), but keeps the view's pre-raster parameters. */
+static int mv_host_run_tick_nodraw(void *ctx, const GenesisSimInput *in)
+{
+    (void)ctx;
+    GenesisSimHooks h = { widescreen_pre_raster, NULL, NULL, NULL, NULL, NULL };
+    return genesis_sim_step(in, NULL, &h);
+}
+/* ... and the displaying sub-tick: the VDP drawn as it stands, no CPU. */
+static void mv_host_raster(void *ctx)
+{
+    widescreen_pre_raster(ctx);
+    machine_raster_frame(genesis_indexed_sink_adapter, &s_direct_pixels, &s_custom_producer);
+}
+/* High-refresh view pictures: multiview.c has put a view's saved VDP and its
+ * presentation parameters in place; draw it, nothing else (no pre-raster:
+ * widescreen_update_for_frame would write guest RAM). */
+static void mv_host_raster_saved(void *ctx)
+{
+    (void)ctx;
+    machine_raster_frame(genesis_indexed_sink_adapter, &s_direct_pixels, &s_custom_producer);
+}
 static void mv_host_grab(void *ctx, GenesisViewImage *dst)
 {
     (void)ctx;
@@ -2051,7 +2158,8 @@ static void mv_host_end(void *ctx)
     gvdp_set_ws_extra(s_mv_ws_extra); gvdp_set_ws_canvas(s_mv_ws_canvas); gvdp_set_virtual_rows(s_mv_vrows);
 }
 static const GenesisMultiviewHost s_mv_host = {
-    mv_host_begin, mv_host_run_tick, mv_host_grab, mv_host_end, NULL
+    mv_host_begin, mv_host_run_tick, mv_host_grab, mv_host_end, NULL,
+    mv_host_run_tick_nodraw, mv_host_raster, mv_host_raster_saved
 };
 
 #include "mv_font5x7.h"
@@ -2122,7 +2230,7 @@ static int mv_present_grid(SDL_Renderer *renderer, SDL_Texture *main_tex, const 
     if (g_game_spec.view_geometry) {
         int nw = gvdp_screen_width(&g_machine.vdp);
         for (int k = 0; k < n && nw > 0; k++) {
-            const GenesisViewImage *img = genesis_multiview_image(k);
+            const GenesisViewImage *img = genesis_multiview_present_image(k);
             if (!img || !img->valid) continue;
             int w = (img->width * 320 + nw / 2) / nw;
             if (img->width == nw) w = 320;
@@ -2183,7 +2291,7 @@ static int mv_present_grid(SDL_Renderer *renderer, SDL_Texture *main_tex, const 
         t++;
     }
     for (int k = 0; k < n; k++, t++) {
-        const GenesisViewImage *img = genesis_multiview_image(k);
+        const GenesisViewImage *img = genesis_multiview_present_image(k);
         if (!img || !img->valid) continue;
         if (!tex[k] || tex_w[k] < img->width || tex_h[k] < img->height) {
             SDL_DestroyTexture(tex[k]);
@@ -2215,6 +2323,31 @@ static int mv_present_grid(SDL_Renderer *renderer, SDL_Texture *main_tex, const 
     return 1;
 }
 
+#if defined(__EMSCRIPTEN__)
+/* High-refresh view pictures in the browser (multiview.h, lever F): `t` for
+ * the rAF the game was woken for. "interp" shows the previous picture at the
+ * newest tick's boundary (one tick late), "predict" the latest. */
+static int web_interp_t(double *t)
+{
+    double d = host_present_phase();   /* < 0: the rAF clock is not a fast display's */
+    if (d < 0) return 0;
+    *t = genesis_multiview_interp_mode() == GENESIS_VIEW_INTERP_INTERP ? d - 1.0 : d;
+    return 1;
+}
+/* A rAF with no tick due: draw the views at its phase and present; with
+ * nothing new to show the canvas keeps its picture. */
+static void web_present_between(SDL_Renderer *renderer, SDL_Texture *main_tex)
+{
+    if (!genesis_multiview_enabled() || genesis_multiview_interp_mode() == GENESIS_VIEW_INTERP_OFF) return;
+    double t;
+    if (!web_interp_t(&t) || !genesis_multiview_interp_render(t, &s_mv_host)) return;
+    SDL_RenderClear(renderer);
+    if (!mv_present_grid(renderer, main_tex, NULL)) return;
+    perf_hud_draw(renderer);
+    SDL_RenderPresent(renderer);
+}
+#endif
+
 #if GENESIS_HAS_RECOMP_NET
 /* A replayed tick for the rollback driver (INLINE replay): the same
  * genesis_sim_step as live, with the resim hooks (no sink, no observation)
@@ -2234,6 +2367,69 @@ static int s_offline_after_netplay = 0;
 
 static int s_digest_every = -1;
 static const char *s_custom_video_cli;   /* --widescreen, if given */
+
+/* ---- exit path audit + stage split (genesis_stage.h) ----------------------- */
+static void report_processor_instructions(const char *processor,
+                                         uint64_t native, uint64_t interpreted)
+{
+    fprintf(stderr, "[NATIVE-SHARE] processor=%s unit=guest_instructions "
+                    "native=%llu interpreted=%llu native_percent=",
+            processor, (unsigned long long)native,
+            (unsigned long long)interpreted);
+    double total = (double)native + (double)interpreted;
+    if (total) fprintf(stderr, "%.6f\n", 100.0 * (double)native / total);
+    else fputs("n/a\n", stderr);
+}
+static void report_native_instruction_share(void)
+{
+    /* Native hooks replace guest work; neither a hook nor a dispatch is an
+     * invented guest instruction. Count only instructions actually executed.
+     * The historical total includes the cycle-accounted interpreter work. */
+    report_processor_instructions("M68000",
+        g_native_insn_count - g_m68ki_retired_accounted_insns,
+        g_m68ki_retired_accounted_insns + g_m68ki_retired_capsule_returns);
+#ifdef GENESIS_Z80_RECOMP
+    report_processor_instructions("Z80", z80_recomp_native_steps(),
+                                  z80_recomp_fallback_steps());
+#else
+    report_processor_instructions("Z80", 0,
+                                  machine_z80_interpreted_instructions());
+#endif
+}
+static int  s_stage_netplay_seen;
+static char s_stage_renderer[48];
+static void print_stage_report(uint32_t frames)
+{
+    GenesisPathAudit *p = &g_gpath;
+    p->vdp_plane_impl = gvdp_plane_implementation();
+#ifdef GENESIS_Z80_RECOMP
+    p->z80_impl = "recompiled";
+#else
+    p->z80_impl = "interpreter";
+#endif
+    p->digest_impl = genesis_rb_digest_implementation();
+#if GEN_ENABLE_TRACE
+    p->trace_server = 1;
+#endif
+#ifdef GEN_DEV_TRACE
+    p->dev_trace = 1;
+#endif
+#if GENESIS_HAS_RECOMP_NET
+    p->netplay_built = 1;
+#endif
+    p->netplay_active = s_stage_netplay_seen;
+    p->replay_recording = genesis_replay_recording();
+    p->rewind_enabled = g_app_config.rewind_enabled;
+    p->rewind_interval = g_app_config.rewind_interval;
+    p->video_mode = s_custom_video_cli ? s_custom_video_cli
+                  : g_game_spec.video ? (g_app_config.custom_widescreen
+                                         ? app_config_aspect_mode(g_app_config.custom_aspect) : "off")
+                  : (g_app_config.widescreen ? "widescreen" : "native");
+    p->renderer = s_stage_renderer[0] ? s_stage_renderer : NULL;
+    p->hd_scale = (int)s_hd_scale;
+    g_gunit[0][GUNIT_REWIND_CAPTURES] = genesis_local_states_captures();
+    genesis_stage_report(stderr, frames);
+}
 
 /* What reopening the launcher for a soft return needs (set on first use). */
 static struct {
@@ -2611,6 +2807,9 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
         capture_local_session_config(&ls, NULL);
         genesis_netplay_set_local_session_config(local_session_config());
     #endif
+#if defined(__ANDROID__)
+        genesis_android_register_document_picker();
+#endif
         lr = recomp_launcher_run_window(ltitle, &ls, &gi, assets_dir,
                                         initial_rom, picked, picked_cap);
 #ifdef RECOMP_LAUNCHER_HAS_ROM_REVISIONS
@@ -2817,6 +3016,153 @@ typedef struct PacerCatchup {
 } PacerCatchup;
 static PacerCatchup s_pacer_cu;
 
+/* Slow-device fallback (browser; HOST_AUTHORITY_PLAN.md 3a). A seat whose
+ * host frame (tick + per-seat view + presentation) keeps costing close to the
+ * 16.7 ms budget sheds its OWN picture work, never game speed: level 1
+ * presents (and renders the per-seat view's speculative ticks) every other
+ * tick, level 2 every third. The sim and the sound stay at 60 Hz, so peers
+ * see nothing and the time sync has nothing to correct.
+ *
+ * Browser: steps up only when the seat keeps failing to hold 60 Hz, i.e.
+ * more than LOD_UP_LATE of the ticks (slow average) found the next tick
+ * already due and dropped their picture. A heavy tick alone costs nothing
+ * visible: web_host.js runs the owed tick in the same rAF and the late one's
+ * picture (and view) is dropped, so a seat whose picture ticks cost 13-16 ms
+ * keeps 60 fps with an occasional repeat instead of a locked 30. Native
+ * (opt-in): steps up when the average cost per tick stays above LOD_UP_MS.
+ * Both need LOD_UP_TICKS in a row and nothing in the first LOD_WARMUP_TICKS
+ * (the browser is still compiling the game).
+ *
+ * Steps down after the cost the next lower level would have stays below
+ * LOD_DOWN_MS for LOD_DOWN_TICKS. That estimate keeps picture ticks (tick +
+ * view + present) and picture-less ticks apart, (full + level * cheap) /
+ * (level + 1), on slow averages (about 2 s). (One average of both kinds,
+ * compared with 8 ms, let the cheap ticks hide the full ones: a level once
+ * reached never stepped down.)
+ * GENESIS_LOD=0 turns it off; GENESIS_LOD_MS=up:down sets the thresholds. */
+#define LOD_UP_MS 15.0
+#define LOD_UP_LATE 0.25
+#define LOD_DOWN_MS 15.5
+#define LOD_UP_TICKS 120u
+#define LOD_DOWN_TICKS 300u
+#define LOD_WARMUP_TICKS 600u
+static struct { int configured, enabled, level; double up_ms, down_ms, ema_all, ema_full, ema_cheap, ema_late;
+                uint32_t up, down, changes; } s_lod;
+
+/* The HUD was toggled with F3: remember it (settings.ini natively; the
+ * browser page keeps its own setting through Module.onHudToggle). */
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+EM_JS(void, perf_hud_toggled_js, (int on), {
+    try { if (Module['onHudToggle']) Module['onHudToggle'](!!on); } catch (e) {}
+});
+#endif
+const char *exe_relative(const char *filename);
+static void perf_hud_toggled(int on)
+{
+    g_app_config.perf_hud = on;
+#if defined(__EMSCRIPTEN__)
+    perf_hud_toggled_js(on);
+#else
+    if (!app_config_save(exe_relative("settings.ini")))
+        fprintf(stderr, "[NOTE] Could not save settings.ini\n");
+#endif
+}
+
+static int lod_skip_tick(uint32_t frame)
+{
+    if (!s_lod.configured) {
+        const char *e = getenv("GENESIS_LOD");
+        s_lod.configured = 1;
+#if defined(__EMSCRIPTEN__)
+        s_lod.enabled = !(e && e[0] == '0');
+#else
+        s_lod.enabled = e && e[0] && e[0] != '0';   /* native: opt-in */
+#endif
+        const char *t = getenv("GENESIS_LOD_MS");
+        s_lod.up_ms = LOD_UP_MS;
+        s_lod.down_ms = LOD_DOWN_MS;
+        if (t && *t) {
+            double u = atof(t);
+            const char *c = strchr(t, ':');
+            if (u > 0.0) s_lod.up_ms = u;
+            if (c && atof(c + 1) > 0.0) s_lod.down_ms = atof(c + 1);
+        }
+    }
+    return s_lod.enabled && s_lod.level > 0 && (frame % (uint32_t)(s_lod.level + 1)) != 0;
+}
+
+static double lod_level_cost(int level)
+{
+    return (s_lod.ema_full + (double)level * s_lod.ema_cheap) / (double)(level + 1);
+}
+
+/* One host frame's cost; `full`: it rendered the view and presented;
+ * `late`: it dropped its picture because the next tick was already due. */
+static void lod_note_cost(double ms, int full, int late, uint32_t frame)
+{
+    if (!s_lod.enabled) return;
+    if (ms > 100.0) ms = 100.0;                 /* one stall must not decide */
+    double *ema = full ? &s_lod.ema_full : &s_lod.ema_cheap;
+    *ema += (ms - *ema) / 128.0;
+    s_lod.ema_all += (ms - s_lod.ema_all) / 16.0;
+    s_lod.ema_late += ((late ? 1.0 : 0.0) - s_lod.ema_late) / 64.0;
+#if defined(__EMSCRIPTEN__)
+    const int behind = s_lod.ema_late > LOD_UP_LATE;
+#else
+    const int behind = s_lod.ema_all > s_lod.up_ms;
+#endif
+    const double cur = s_lod.ema_all;
+    const double lower = s_lod.level > 0 ? lod_level_cost(s_lod.level - 1) : 0.0;
+    if (frame < LOD_WARMUP_TICKS) { s_lod.up = s_lod.down = 0; return; }
+    if (behind) { s_lod.up++; s_lod.down = 0; }
+    else if (s_lod.level > 0 && lower < s_lod.down_ms) { s_lod.down++; s_lod.up = 0; }
+    else { s_lod.up = s_lod.down = 0; }
+    if (s_lod.up >= LOD_UP_TICKS && s_lod.level < 2) {
+        s_lod.level++; s_lod.changes++; s_lod.up = 0;
+        fprintf(stderr, "[lod] host frame %.1f ms (picture %.1f, tick %.1f, late %.0f%%): presenting every %d ticks (tick %u); game speed unchanged\n",
+                cur, s_lod.ema_full, s_lod.ema_cheap, s_lod.ema_late * 100.0, s_lod.level + 1, (unsigned)frame);
+    } else if (s_lod.down >= LOD_DOWN_TICKS && s_lod.level > 0) {
+        s_lod.level--; s_lod.changes++; s_lod.down = 0;
+        fprintf(stderr, "[lod] host frame %.1f ms at the lower level (picture %.1f, tick %.1f): presenting every %d tick(s) (tick %u)\n",
+                lower, s_lod.ema_full, s_lod.ema_cheap, s_lod.level + 1, (unsigned)frame);
+    }
+}
+
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+EMSCRIPTEN_KEEPALIVE const char *genesis_web_lod_report(void)
+{
+    static char buf[128];
+    snprintf(buf, sizeof buf, "{\"enabled\":%d,\"level\":%d,\"ema_ms\":%.2f,\"full_ms\":%.2f,\"tick_ms\":%.2f,\"late\":%.3f,\"changes\":%u}",
+             s_lod.enabled, s_lod.level, s_lod.ema_all,
+             s_lod.ema_full, s_lod.ema_cheap, s_lod.ema_late, (unsigned)s_lod.changes);
+    return buf;
+}
+#endif
+
+#if defined(__EMSCRIPTEN__)
+/* Average host-frame phase cost (us) since the last call, for the browser
+ * console: Module.ccall('genesis_web_phase_report','string'). Phases: 0 input
+ * and net, 1 tick, 7 post-tick, 3 debug, 4 audio, 5 sram, 8 present, 6 rewind. */
+static uint64_t s_web_phase_sum[9], s_web_phase_n;
+EMSCRIPTEN_KEEPALIVE const char *genesis_web_phase_report(void)
+{
+    static char buf[256];
+    uint64_t n = s_web_phase_n ? s_web_phase_n : 1;
+    snprintf(buf, sizeof buf, "{\"n\":%llu,\"p\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]}",
+             (unsigned long long)s_web_phase_n,
+             (unsigned long long)(s_web_phase_sum[0] / n), (unsigned long long)(s_web_phase_sum[1] / n),
+             (unsigned long long)(s_web_phase_sum[2] / n), (unsigned long long)(s_web_phase_sum[3] / n),
+             (unsigned long long)(s_web_phase_sum[4] / n), (unsigned long long)(s_web_phase_sum[5] / n),
+             (unsigned long long)(s_web_phase_sum[6] / n), (unsigned long long)(s_web_phase_sum[7] / n),
+             (unsigned long long)(s_web_phase_sum[8] / n));
+    memset(s_web_phase_sum, 0, sizeof s_web_phase_sum);
+    s_web_phase_n = 0;
+    return buf;
+}
+#endif
+
 static int pacer_catchup_mode(void)
 {
     if (!s_pacer_cu.configured) {
@@ -2935,12 +3281,18 @@ static void pacer_catchup_report(uint64_t frequency, uint32_t frames)
             (double)s_pacer_cu.forgiven * 1000.0 / (double)frequency, (unsigned)frames);
 }
 
+#if defined(__ANDROID__)
+DECLSPEC int SDLCALL SDL_main(int argc, char *argv[])
+#else
 int main(int argc, char *argv[])
+#endif
 {
     /* The log goes to stderr. Redirected to a file on Windows it was fully
      * buffered, so the end of a session (netplay refusals, summaries) was
      * lost when the process exited without flushing. Keep it unbuffered. */
     setvbuf(stderr, NULL, _IONBF, 0);
+    /* First: capture console output from launch (console_capture.h). */
+    (void)console_capture_install();
     cmd_server_owner_review_init(getenv("GENESIS_OWNER_REVIEW"));
     init_exe_dir(argv[0]);
     const char *user_dir=getenv("GENESIS_USER_DIR");
@@ -2949,6 +3301,13 @@ int main(int argc, char *argv[])
             fprintf(stderr,"GENESIS_USER_DIR must be an absolute directory path\n");return 1;
         }
         snprintf(s_data_dir,sizeof s_data_dir,"%s/",user_dir);
+#if defined(__ANDROID__)
+        if (chdir(user_dir) != 0) { fprintf(stderr,"Cannot use application storage\n"); return 1; }
+        if (freopen("android-runtime.log","w",stderr)) {
+            setvbuf(stderr,NULL,_IONBF,0); dup2(fileno(stderr),fileno(stdout));
+            setvbuf(stdout,NULL,_IONBF,0);
+        }
+#endif
     }
 #if defined(__APPLE__) && defined(GENESIS_MACOS_BUNDLE)
     else {
@@ -2968,6 +3327,10 @@ int main(int argc, char *argv[])
         snprintf(s_data_dir, sizeof s_data_dir, "%s", pref);
         SDL_free(pref);
     }
+#endif
+#if defined(__ANDROID__)
+    genesis_android_set_gameplay(0);
+    SDL_SetHint(SDL_HINT_ORIENTATIONS,"LandscapeLeft LandscapeRight");
 #endif
     input_map_init_defaults();   /* today's mapping; app_config_load may override */
 #if GENESIS_HAS_RECOMP_NET
@@ -3016,8 +3379,18 @@ int main(int argc, char *argv[])
     const char *mem_write_log_spec = NULL;
     const char *wav_path = NULL;
 
+    /* Headless capture contract (E:\Videos\YearInReview2026\HEADLESS_CAPTURE_SPEC.md):
+     * --capture-out DIR --capture-size WxH [--capture-from N --capture-to M
+     * --capture-every K] [--capture-wav FILE] [--exit-at-frame N]
+     * [--load-state FILE]. Hidden window, no audio device, unpaced. */
+    const char *capture_out = NULL, *capture_wav = NULL, *capture_state = NULL;
+    int capture_w = 1920, capture_h = 1080;
+    uint32_t capture_from = 0, capture_to = 0xFFFFFFFFu, capture_every = 1;
+    uint32_t capture_written = 0, capture_exit_at = 0;
+    int capture_mode = 0, capture_wav_started = 0, capture_failed = 0;
+
     /* --exec-coverage-out PATH â€” at exit, dump the clean-room interpreter's
-     * always-on executed-PC set as text. With GENESIS_FORCE_INTERP=1 this is
+     * always-on executed-PC set as text. In the named GENESIS_EXECUTION_PROFILE=lle build this is
      * whole-program coverage; otherwise it contains only any Tier-3 floor
      * capsules that ran during native execution. */
     const char *exec_cov_out = NULL;
@@ -3055,7 +3428,29 @@ int main(int argc, char *argv[])
     }
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--views") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--capture-out") == 0 && i + 1 < argc) {
+            capture_out = argv[++i]; capture_mode = 1;
+        } else if (strcmp(argv[i], "--capture-size") == 0 && i + 1 < argc) {
+            if (sscanf(argv[++i], "%dx%d", &capture_w, &capture_h) != 2 ||
+                capture_w < 64 || capture_h < 64 || capture_w > 16384 || capture_h > 16384) {
+                fprintf(stderr, "--capture-size requires WxH\n");
+                return 2;
+            }
+            capture_mode = 1;
+        } else if (strcmp(argv[i], "--capture-from") == 0 && i + 1 < argc) {
+            capture_from = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--capture-to") == 0 && i + 1 < argc) {
+            capture_to = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--capture-every") == 0 && i + 1 < argc) {
+            capture_every = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (!capture_every) capture_every = 1;
+        } else if (strcmp(argv[i], "--capture-wav") == 0 && i + 1 < argc) {
+            capture_wav = argv[++i]; capture_mode = 1;
+        } else if (strcmp(argv[i], "--exit-at-frame") == 0 && i + 1 < argc) {
+            capture_exit_at = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--load-state") == 0 && i + 1 < argc) {
+            capture_state = argv[++i];
+        } else if (strcmp(argv[i], "--views") == 0 && i + 1 < argc) {
             if (!genesis_multiview_configure(argv[++i])) {
                 fprintf(stderr, "--views expects <n>[:noop|vscroll] or [<n>]@<game-arg>\n");
                 return 2;
@@ -3180,10 +3575,34 @@ int main(int argc, char *argv[])
         start_turbo = 1;
         no_launcher = 1;
     }
+    if (capture_mode) {
+        if (benchmark_frames || runtime_measure_frames) {
+            fprintf(stderr, "--capture-* cannot combine with --benchmark/--measure-runtime\n");
+            return 2;
+        }
+        /* Unpaced deterministic stepping, no launcher, no audio device. */
+        start_turbo = 1;
+        no_launcher = 1;
+        if (capture_exit_at) max_frames = capture_exit_at;
+        else if (!max_frames && capture_to != 0xFFFFFFFFu) max_frames = capture_to + 1;
+        else if (!max_frames) {
+            fprintf(stderr, "capture mode needs --exit-at-frame, --capture-to or --max-frames\n");
+            return 2;
+        }
+        if (capture_out) {
+            char mk[700];
+#ifdef _WIN32
+            snprintf(mk, sizeof mk, "mkdir \"%s\" 2>nul", capture_out);
+#else
+            snprintf(mk, sizeof mk, "mkdir -p \"%s\" 2>/dev/null", capture_out);
+#endif
+            (void)system(mk);
+        }
+    }
 
     if(replay_path) {
         s_replay_boot_path=replay_path;
-        if(!*s_data_dir) {fprintf(stderr,"Replay requires an isolated GENESIS_USER_DIR; use tools/replay_diagnostic.py\n");return 1;}
+        if(!*s_data_dir) {fprintf(stderr,"Replay needs a separate application storage folder.\n");return 1;}
 #if GENESIS_HAS_RECOMP_NET
         if(netplay_config.enabled) {fprintf(stderr,"Diagnostic playback is offline only\n");return 1;}
 #endif
@@ -3210,6 +3629,11 @@ int main(int argc, char *argv[])
     app_config_defaults();
     app_config_load(settings_ini);   /* also seeds g_input_map controller bindings */
     if (g_game_spec.load_settings) g_game_spec.load_settings(settings_ini);
+#if GENESIS_HAS_RECOMP_NET
+    /* Offers Mods > Diagnostics > Online diagnostics and, when it is on,
+     * starts the file now (before the launcher and lobby run). */
+    online_diagnostics_init();
+#endif
 #if GENESIS_HAS_RECOMP_NET && RECOMP_LAUNCHER
     {
         /* Content identity for the lobby: the ROM's SHA-256, when a ROM is
@@ -3255,18 +3679,36 @@ int main(int argc, char *argv[])
     }
 #endif
 
+    /* Scripted launches must never request desktop input. Resolve the saved
+     * path before either launcher or native chooser, then fail closed if the
+     * test did not supply a readable image. Explicit --launcher still allows
+     * launcher tests, with this same known image prefilled. */
+    int automation = (max_frames || hash_frames || hash_on_mode || input_script_path ||
+                      snd_dump_frame || snd_dump_vint || target_fps_cli != 0.0 ||
+                      mem_write_log_spec || wav_path || s_script_start_frame ||
+                      s_script_right_frame || debug_port_cli || start_turbo ||
+                      no_launcher || getenv("GENESIS_NO_LAUNCHER") != NULL ||
+                      getenv("GENESIS_NONINTERACTIVE") != NULL ||
+                      getenv("LNG_SCRIPT") != NULL ||
+                      getenv("LNG_TEST_HIDDEN") != NULL);
+    if (automation) {
+        static char automation_rom[600];
+        if (!rom_path && rom_cfg_read(rom_cfg_path, automation_rom, sizeof automation_rom))
+            rom_path = automation_rom;
+        FILE *probe = rom_path && rom_path[0] ? fopen(rom_path, "rb") : NULL;
+        if (!probe) {
+            fprintf(stderr, "[rom] Noninteractive launch requires a readable ROM path; "
+                    "pass the original image on the command line or prefill rom.cfg.\n");
+            return 1;
+        }
+        fclose(probe);
+    }
     {
-        /* The GUI launcher only runs for a plain double-click: no positional
-         * ROM and no automation/headless flag (preserves every scripted dev /
-         * CI invocation in CLAUDE.md). */
+        /* A positional image normally boots directly. --launcher explicitly
+         * opens the launcher and uses that image as its initial selection. */
         int positional_rom = (rom_path != NULL);
-        int automation = (max_frames || hash_frames || hash_on_mode || input_script_path ||
-                          snd_dump_frame || snd_dump_vint || target_fps_cli != 0.0 ||
-                          mem_write_log_spec || wav_path || s_script_start_frame ||
-                          s_script_right_frame || debug_port_cli || start_turbo ||
-                          no_launcher || getenv("GENESIS_NO_LAUNCHER") != NULL);
 #if RECOMP_LAUNCHER
-        if (!positional_rom && !automation) {
+        if (force_launcher || (!positional_rom && !automation)) {
             static char cached_rom[600];
             int booted_cached = 0;
             if (g_app_config.skip_launcher && !force_launcher &&
@@ -3276,7 +3718,8 @@ int main(int argc, char *argv[])
             }
             if (!booted_cached) {
                 char initial_rom[600] = "";
-                rom_cfg_read(rom_cfg_path, initial_rom, sizeof initial_rom);
+                if (rom_path) snprintf(initial_rom, sizeof initial_rom, "%s", rom_path);
+                else rom_cfg_read(rom_cfg_path, initial_rom, sizeof initial_rom);
                 char ltitle[200];
                 snprintf(ltitle, sizeof ltitle, "%s",
                          g_game_spec.display_name ? g_game_spec.display_name : "Genesis");
@@ -3312,6 +3755,10 @@ int main(int argc, char *argv[])
     }
 
     if (!rom_path) {
+        if (automation) {
+            fprintf(stderr, "[rom] Noninteractive launch has no ROM; file picker suppressed.\n");
+            return 1;
+        }
 #ifdef _WIN32
         static char picked_path[512] = {0};
         {
@@ -3500,8 +3947,20 @@ int main(int argc, char *argv[])
     /* --- SDL init ---
      * GAMECONTROLLER enables XInput (Xbox pads) and HID gamepads via SDL's
      * controller database. Init is non-fatal if no controller is attached. */
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS
-                 | SDL_INIT_GAMECONTROLLER) != 0) {
+#if defined(__EMSCRIPTEN__)
+    /* W0a spike: Node has no canvas. GENESIS_WASM_HEADLESS=1 runs the
+     * simulation with no window/renderer/texture (SDL calls on NULL handles
+     * fail harmlessly) so the probe and benchmark run under Node. */
+    const int wasm_headless = getenv("GENESIS_WASM_HEADLESS") && atoi(getenv("GENESIS_WASM_HEADLESS"));
+    /* Browser: SDL must not turn SDL_Delay / GL swaps into emscripten_sleep
+     * unwinds. The only host suspension point is host_frame_yield (loop top). */
+    SDL_SetHint(SDL_HINT_EMSCRIPTEN_ASYNCIFY, "0");
+#else
+    const int wasm_headless = 0;
+#endif
+    if (SDL_Init(wasm_headless ? SDL_INIT_EVENTS
+                 : (SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS
+                 | SDL_INIT_GAMECONTROLLER)) != 0) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
@@ -3551,20 +4010,22 @@ int main(int argc, char *argv[])
     }
     /* Scripted launcher tests must stay hidden after the handoff to gameplay. */
     int test_hidden = getenv("LNG_SCRIPT") && getenv("LNG_TEST_HIDDEN");
-    Uint32 win_flags = ((benchmark_frames || test_hidden) ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN)
+    if (capture_mode) { win_w = capture_w; win_h = capture_h; }
+    Uint32 win_flags = ((benchmark_frames || test_hidden || capture_mode) ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN)
                      | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
     /* Launcher tri-state: 1 = borderless (desktop resolution, letterboxed by
      * SDL_RenderSetLogicalSize), 2 = exclusive (real mode change). */
-    if (!benchmark_frames) {
+    if (!benchmark_frames && !capture_mode) {
         if (g_app_config.fullscreen == 2)      win_flags |= SDL_WINDOW_FULLSCREEN;
         else if (g_app_config.fullscreen == 1) win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
     }
-    SDL_Window *window = SDL_CreateWindow(
+    win_flags |= genesis_android_fullscreen_flags(0);
+    SDL_Window *window = wasm_headless ? NULL : SDL_CreateWindow(
         window_title,
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         win_w, win_h,
         win_flags);
-    if (!window) {
+    if (!window && !wasm_headless) {
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
     }
@@ -3592,13 +4053,13 @@ int main(int argc, char *argv[])
      * two simply settle on whichever is slower. Fall back to no-vsync if the
      * driver can't provide it. */
     Uint32 renderer_flags = SDL_RENDERER_ACCELERATED;
-    if (!benchmark_frames && !runtime_uncapped)
+    if (!benchmark_frames && !runtime_uncapped && !capture_mode)
         renderer_flags |= SDL_RENDERER_PRESENTVSYNC;
     SDL_Renderer *renderer = genesis_hd_create_renderer(window,renderer_flags,s_hd_scale);
     if (!renderer) {
         renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     }
-    if (!renderer) {
+    if (!renderer && !wasm_headless) {
         fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
         return 1;
     }
@@ -3610,6 +4071,7 @@ int main(int argc, char *argv[])
         SDL_RendererInfo ri;
         memset(&ri, 0, sizeof(ri));
         SDL_GetRendererInfo(renderer, &ri);
+        snprintf(s_stage_renderer, sizeof s_stage_renderer, "%s", ri.name ? ri.name : "");
         fprintf(stderr, "%s name=%s vsync=%d\n",
                 benchmark_frames ? "GENESISRECOMP_BENCHMARK_RENDERER" : "[VIDEO] renderer",
                 ri.name ? ri.name : "(unknown)",
@@ -3622,7 +4084,7 @@ int main(int argc, char *argv[])
         SDL_PIXELFORMAT_ARGB8888,
         SDL_TEXTUREACCESS_STREAMING,
         MAX_SCREEN_WIDTH, MAX_SCREEN_HEIGHT);
-    if (!texture) {
+    if (!texture && !wasm_headless) {
         fprintf(stderr, "SDL_CreateTexture: %s\n", SDL_GetError());
         return 1;
     }
@@ -3645,7 +4107,7 @@ int main(int argc, char *argv[])
 
     /* Output at PSG rate (~223721 Hz NTSC) â€” matches the reference mixer.
      * PSG never needs resampling; FM is upsampled to this rate. */
-    if (!benchmark_frames) {
+    if (!benchmark_frames && !capture_mode) {
         audio_set_output_rate(g_app_config.audio_freq);
         int audio_status = audio_init(GENESIS_PSG_SAMPLE_RATE_NTSC);
         if (runtime_measure_frames && audio_status != 0) {
@@ -3667,6 +4129,9 @@ int main(int argc, char *argv[])
         cfg.menu.callbacks.set_value = runtime_ui_set; cfg.menu.callbacks.run_action = runtime_ui_action;
         cfg.menu.callbacks.save = runtime_ui_save;
         cfg.menu.callbacks.visibility_changed = input_gameplay_capture_changed;
+#if defined(__ANDROID__) && defined(RECOMP_RUNTIME_UI_HAS_POINTER)
+        cfg.menu.presentation_flags |= RECOMP_RUNTIME_UI_PRESENTATION_TOUCH_FRIENDLY;
+#endif
         cfg.features = RECOMP_RUNTIME_UI_STANDARD_FULLSCREEN | RECOMP_RUNTIME_UI_STANDARD_WINDOW_SCALE |
             RECOMP_RUNTIME_UI_STANDARD_VIEW_MODE | RECOMP_RUNTIME_UI_STANDARD_LINEAR_FILTER |
             RECOMP_RUNTIME_UI_STANDARD_VOLUME | RECOMP_RUNTIME_UI_STANDARD_RESUME;
@@ -3710,6 +4175,9 @@ int main(int argc, char *argv[])
      * The own backend has no clownmdemu instance â€” glue keeps s_emu NULL and
      * routes everything through g_machine. */
     glue_init(rom_raw, rom_raw_len);
+    /* Include ordinary window closes and script exits, even when the detailed
+     * frame timing report is not requested. Telemetry outlives SDL teardown. */
+    atexit(report_native_instruction_share);
     gvdp_hd_enable(s_hd_requested);
 
     /* Audio arch overhaul: initialise our cycle-stamped YM2612 + PSG
@@ -3747,6 +4215,9 @@ int main(int argc, char *argv[])
 #if GENESIS_HAS_RECOMP_NET
     genesis_identity_sha256(rom_raw, rom_raw_len, s_rom_sha256);
 #endif
+    if(!genesis_mod_initialize(g_game_spec.short_name,rom_raw,rom_raw_len)) {
+        fputs("Cannot bind guarded mods to the verified original ROM\n",stderr);return 1;
+    }
     free(rom_raw);   /* glue_init copied what it needs */
 
     /* TCP debug server â€” only if debug.ini exists next to the exe.
@@ -3805,6 +4276,13 @@ int main(int argc, char *argv[])
                         (target_fps_from_ini > 0.0) ? target_fps_from_ini :
                                                        (60000.0 / 1001.0);  /* NTSC */
     fprintf(stderr, "[pacer] target frame rate: %.4f fps\n", target_fps);
+    {
+        /* Performance HUD (F3): settings.ini [video] perf_hud, GENESIS_HUD=0/1 wins. */
+        const char *e = getenv("GENESIS_HUD");
+        perf_hud_init(e && *e ? e[0] != '0' : g_app_config.perf_hud);
+        perf_hud_set_tick_hz(target_fps);
+        perf_hud_set_toggle_listener(perf_hud_toggled);
+    }
     int debug_port = debug_port_cli ? debug_port_cli :
                      (debug_port_from_ini ? debug_port_from_ini :
                       DEFAULT_DEBUG_PORT);
@@ -3873,6 +4351,10 @@ int main(int argc, char *argv[])
             fprintf(stderr, "[MEM-WRITE-LOG] failed to arm (spec=%s)\n", mem_write_log_spec);
     }
 
+    if (capture_state && !runner_load_state_file(capture_state)) {
+        fprintf(stderr, "[capture] --load-state failed: %s\n", capture_state);
+        return 2;
+    }
     if (wav_path) {
         extern int audio_wav_start(const char *);
         if (audio_wav_start(wav_path) != 0)
@@ -3967,7 +4449,7 @@ session_begin:;
         {
             /* Simulation-affecting developer knobs, sealed verbatim. */
             static const char *const knob_env[] = {
-                "GENESIS_FORCE_INTERP", "GENESIS_INTERLEAVE_IRQ", "GENESIS_FLOOR",
+                "GENESIS_INTERLEAVE_IRQ",
                 "GENESIS_MIXER_NO_SPREAD", "GENESIS_MIXER_NO_PAIRGUARD",
                 "GENESIS_MIXER_NO_LEFTOVER", "GENESIS_MIXER_NO_CLAMP",
                 "GENESIS_COSIM_WAITVBL_PC" };
@@ -4044,14 +4526,42 @@ session_begin:;
         (benchmark_frames || runtime_measure_frames) ? benchmark_process_cpu_seconds() : 0.0;
     uint64_t benchmark_cycles_start =
         (benchmark_frames || runtime_measure_frames) ? benchmark_process_cpu_cycles() : 0;
+    genesis_stage_begin();
 
+#if defined(__EMSCRIPTEN__)
+    /* Browser: one host frame per due tick. host_frame_yield (web_host.js) is
+     * an async import: main unwinds to JS and the requestAnimationFrame pacer
+     * rewinds it when the next 59.92 Hz tick is due. At the loop top so every
+     * `continue` path yields too. Benchmark runs and plain headless runs (the
+     * determinism gate) keep the free-running loop. GENESIS_WASM_PACED=1 paces a
+     * headless run too: the server-side match authority under Node (no window,
+     * no sound) must hold 60 Hz on the wall clock and give the event loop its
+     * turn, or its WebSocket never gets a message. */
+    const int wasm_paced_env = getenv("GENESIS_WASM_PACED") && atoi(getenv("GENESIS_WASM_PACED"));
+    const int web_paced = !benchmark_frames && (!wasm_headless || wasm_paced_env);
+#endif
     while (running) {
+#if defined(__EMSCRIPTEN__)
+        if (web_paced) {
+            host_interp_enable(genesis_multiview_enabled() && !s_hd_requested &&
+                               genesis_multiview_interp_mode() != GENESIS_VIEW_INTERP_OFF);
+            if (host_frame_yield()) { web_present_between(renderer, texture); continue; }
+        }
+#endif
         if (max_frames && frame_num >= max_frames) break;
 #if GENESIS_HAS_RECOMP_NET
         if (s_offline_after_netplay && frame_num >= s_netplay_match_frames) break;
 #endif
         Uint64 phase_start=SDL_GetPerformanceCounter();
         Uint64 frame_start=phase_start;
+        const int lod_skip = lod_skip_tick(frame_num);   /* slow-device fallback: no picture this tick */
+        /* No view render either when this tick's picture will not be seen:
+         * the LOD skips it, or (browser) another tick is already due in this
+         * rAF and only the last picture of the burst reaches the screen. */
+        int view_skip = lod_skip;
+#if defined(__EMSCRIPTEN__)
+        if (web_paced && host_tick_pending()) view_skip = 1;
+#endif
         uint32_t phase_us[9]={0};
 #define FRAME_PHASE(n) do { Uint64 now=SDL_GetPerformanceCounter(); phase_us[n]=(uint32_t)((now-phase_start)*1000000ull/host_perf_freq); phase_start=now; } while (0)
 
@@ -4089,7 +4599,9 @@ session_begin:;
                 if (pev.type == SDL_QUIT) { running = 0; window_close_requested = 1; break; }
             }
             if (!running) break;
-            SDL_Delay(5);
+#if !defined(__EMSCRIPTEN__)
+            SDL_Delay(5);   /* browser: the loop-top host_frame_yield paces */
+#endif
             continue;   /* re-check at loop top */
         }
 
@@ -4101,10 +4613,13 @@ session_begin:;
                 SDL_DestroyTexture(s_load_hold_texture);s_load_hold_texture=NULL;
             }
             load_hold_event(&ev, window);
+#if RECOMP_LAUNCHER && defined(RECOMP_RUNTIME_UI_HAS_POINTER)
+            if (runtime_ui_pointer_event(renderer,&ev,s_screen_width==256?320:s_screen_width,s_screen_height)) continue;
+#endif
 #if RECOMP_LAUNCHER
             if (recomp_runtime_ui_is_open(s_runtime_ui.ui))
                 (void)gamepad_consume_quickload();
-            if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE && !recomp_runtime_ui_is_open(s_runtime_ui.ui)) {
+            if (ev.type == SDL_KEYDOWN && (ev.key.keysym.sym == SDLK_ESCAPE || ev.key.keysym.sym == SDLK_AC_BACK) && !recomp_runtime_ui_is_open(s_runtime_ui.ui)) {
                 cancel_load_hold();
                 recomp_runtime_ui_open(s_runtime_ui.ui); continue;
             }
@@ -4115,6 +4630,9 @@ session_begin:;
 #endif
             if (ev.type == SDL_QUIT) { running = 0; window_close_requested = 1; break; }
             if (ev.type == SDL_KEYDOWN) {
+                if (!ev.key.repeat && ev.key.keysym.sym == SDLK_F3) {
+                    perf_hud_toggle(); continue;
+                }
                 if (!ev.key.repeat && !(ev.key.keysym.mod & (KMOD_SHIFT | KMOD_CTRL)) &&
                     ev.key.keysym.sym == SDLK_F7) {
                     overlay_request = 2; continue;
@@ -4123,7 +4641,10 @@ session_begin:;
                     ev.key.keysym.sym == SDLK_F8) {
                     overlay_request = 1; continue;
                 }
-#if !RECOMP_LAUNCHER
+#if !RECOMP_LAUNCHER && !defined(__EMSCRIPTEN__)
+                /* Browser: no Escape-to-quit. Ending the host loop there leaves
+                 * a frozen canvas (the page owns leaving), and Escape is also
+                 * the browser's own exit-fullscreen key. */
                 if (ev.key.keysym.sym == SDLK_ESCAPE) { running = 0; window_close_requested = 1; break; }
 #endif
 
@@ -4147,7 +4668,7 @@ session_begin:;
                         Uint32 want = (g_app_config.fullscreen == 2)
                                           ? SDL_WINDOW_FULLSCREEN
                                           : SDL_WINDOW_FULLSCREEN_DESKTOP;
-                        SDL_SetWindowFullscreen(window, is_fs ? 0 : want);
+                        SDL_SetWindowFullscreen(window, genesis_android_fullscreen_flags(is_fs ? 0 : want));
                         update_render_logical_size(renderer);
                         continue;   /* don't also treat Enter/F-key as a save slot */
                     }
@@ -4199,11 +4720,24 @@ session_begin:;
             uint32_t pad = gamepad_overlay_mask();
             uint32_t menu = GP_OVERLAY_BACK | GP_OVERLAY_RB;
             uint32_t rewind = GP_OVERLAY_BACK | GP_OVERLAY_R3;
-            if ((pad & rewind) == rewind && (prev_overlay_pad & rewind) != rewind)
+            int shortcuts=g_input_map.shortcuts.enabled&&(g_input_map.p[0].device&INPUT_DEV_GAMEPAD);
+            if (shortcuts && g_input_map.shortcuts.rewind_button==INPUT_SHORTCUT_ORIGINAL &&
+                (pad & rewind) == rewind && (prev_overlay_pad & rewind) != rewind)
                 overlay_request = 1;
-            else if ((pad & menu) == menu && (prev_overlay_pad & menu) != menu)
+            else if (shortcuts && g_input_map.shortcuts.load_button==INPUT_SHORTCUT_ORIGINAL &&
+                     (pad & menu) == menu && (prev_overlay_pad & menu) != menu)
                 overlay_request = 2;
             prev_overlay_pad = pad;
+            int rewind_press=gamepad_consume_rewind(),state_press=0;
+            if(g_input_map.shortcuts.selector) {
+                int save=gamepad_consume_quicksave(),load=gamepad_consume_quickload();
+                state_press=save||load;
+            }
+            if(!overlay_request && !input_gameplay_blocked() && s_load_hold_focused &&
+               (SDL_GetWindowFlags(window)&SDL_WINDOW_INPUT_FOCUS)) {
+                if(rewind_press)overlay_request=1;
+                else if(state_press)overlay_request=2;
+            }
         }
         if (overlay_request) {
 #if GENESIS_HAS_RECOMP_NET
@@ -4224,6 +4758,7 @@ session_begin:;
 
 #if RECOMP_LAUNCHER
         input_set_gameplay_blocked(recomp_runtime_ui_is_open(s_runtime_ui.ui));
+        genesis_android_set_gameplay(!recomp_runtime_ui_is_open(s_runtime_ui.ui) && !genesis_local_states_is_open());
 #endif
 
         /* LB saves immediately. RB starts a continuous hold to load slot 1;
@@ -4282,6 +4817,8 @@ session_begin:;
 
 #if GENESIS_HAS_RECOMP_NET
         if (genesis_netplay_active()) {
+            s_stage_netplay_seen = 1;
+            const GenesisStage net_stage = gstage_enter(GSTAGE_NETPLAY);
             uint32_t desync_tick = 0, local_hash = 0, remote_hash = 0;
             if (genesis_netplay_needs_local_sample())
                 genesis_netplay_stage_local(
@@ -4298,6 +4835,7 @@ session_begin:;
                 fprintf(stderr, "genesis_netplay: coordinated stop complete â€” leaving the match\n");
                 s_netplay_match_over = 1;
                 running = 0;
+                gstage_leave(net_stage);
                 continue;
             }
             /* Headless rounds end by draining at a fixed tick count. */
@@ -4323,6 +4861,7 @@ session_begin:;
                         why ? why : "peer left or local request");
                 s_netplay_match_over = 1;
                 running = 0;
+                gstage_leave(net_stage);
                 continue;
             }
             /* Join in progress: a spectator that joined a match already under
@@ -4425,14 +4964,55 @@ session_begin:;
             int admitted_now = genesis_netplay_poll_admit();
             pacer_note_admission(admitted_now, admit_poll_start,
                                  !genesis_netplay_is_spectator());
+            if (admitted_now) {
+                /* Auth mode, the audio-safe clock (HOST_AUTHORITY_PLAN.md 3a):
+                 * the driver holds this seat's offset to the authority with a
+                 * tick-rate nudge of at most 0.4 %, which the audio bridge
+                 * follows; only a gap of more than a few ticks comes as extra
+                 * ticks to run back to back, and their sound is discarded so
+                 * the audio stream stays at wall-clock rate. */
+                int pace = genesis_netplay_pace_take();
+                int rate_ppm = genesis_netplay_rate_ppm();
+                if (pace > 0) audio_discard_ticks(pace);
+#if defined(__EMSCRIPTEN__)
+                /* Browser: the host loop is paced by web_host.js, not
+                 * frame_pacer -- without this a guest that fell behind the
+                 * authority could never run ahead to catch up, and every
+                 * row it sent arrived past the seal (substituted). */
+                if (pace > 0) host_pace(pace);
+                if (rate_ppm != 0) host_rate(rate_ppm);
+#else
+                if (pace > 0 && frame_pacer.active) {
+                    uint64_t back = (uint64_t)pace * frame_pacer.period;
+                    frame_pacer.next = frame_pacer.next > back ? frame_pacer.next - back : 0;
+                }
+                if (rate_ppm != 0 && frame_pacer.active) {
+                    /* One tick's share of the nudge: next -= period * ppm / 1e6,
+                     * the remainder carried so no rounding is lost. */
+                    static int64_t rate_acc;
+                    int64_t shift;
+                    rate_acc += (int64_t)frame_pacer.period * rate_ppm;
+                    shift = rate_acc / 1000000;
+                    rate_acc -= shift * 1000000;
+                    if (shift > 0)
+                        frame_pacer.next = frame_pacer.next > (uint64_t)shift ? frame_pacer.next - (uint64_t)shift : 0;
+                    else if (shift < 0)
+                        frame_pacer.next += (uint64_t)(-shift);
+                }
+#endif
+            }
             if (!admitted_now) {
+                genesis_netplay_link_status(0, g_app_config.online_diagnostics);
                 /* Wake as soon as peer UDP arrives. SDL_Delay(1) can stretch
                  * several milliseconds under two-process render/audio load,
                  * putting every input-confirm round trip outside the frame
                  * budget and visibly slowing the game. */
                 genesis_netplay_wait_recv(1);
+                gstage_leave(net_stage);
                 continue;
             }
+            genesis_netplay_link_status(1, g_app_config.online_diagnostics);
+            gstage_leave(net_stage);
         }
 #endif
 
@@ -4482,8 +5062,11 @@ session_begin:;
               if (!genesis_multiview_enabled()) { /* disabled above */ }
               else if (genesis_replay_playing())
                   genesis_multiview_disable("feedback replay playback substitutes the tick input");
-              else
+              else if (!view_skip) {
+                  Uint64 mv_t0 = SDL_GetPerformanceCounter();
                   (void)genesis_multiview_render(&sim_in, &s_mv_host);
+                  phase_us[2] = (uint32_t)((SDL_GetPerformanceCounter() - mv_t0) * 1000000ull / host_perf_freq);
+              }
           }
           if (probing) rb_probe_pre_tick();
 #if GENESIS_HAS_RECOMP_NET
@@ -4504,7 +5087,7 @@ session_begin:;
           /* Output height doubles in interlace mode 2 (S2 2P split-screen);
            * the existing interlace display modes (tv squash / raw) take over
            * from here, same as the clownmdemu path. */
-          s_screen_height = gvdp_output_height(&g_machine.vdp);
+          s_screen_height = s_video_frame.height ? s_video_frame.height : gvdp_output_height(&g_machine.vdp);
           /* GameSpec.present_overlay: the game draws onto the frame about to
            * be presented (host-side, after the tick; nothing in the machine). */
           if (completed && g_game_spec.present_overlay)
@@ -4563,6 +5146,7 @@ session_begin:;
             }
         }
         if (genesis_netplay_active() && !genesis_netplay_rollback_active()) {
+            const GenesisStage net_stage = gstage_enter(GSTAGE_NETPLAY);
             /* Delay-sync: kick off the next tick immediately. Audio mixing,
              * texture upload, and the blocking vsync present below then
              * overlap the peer's INPUT/CONFIRM work instead of serialising it
@@ -4572,6 +5156,7 @@ session_begin:;
                 genesis_netplay_stage_local(
                     collect_pad_mask(genesis_netplay_input_player()));
             (void)genesis_netplay_poll_admit();
+            gstage_leave(net_stage);
         }
 #endif
 
@@ -4659,15 +5244,40 @@ session_begin:;
         }
 
         FRAME_PHASE(3);
+        if (capture_wav && !capture_wav_started && frame_num >= capture_from) {
+            extern int audio_wav_start(const char *);
+            if (audio_wav_start(capture_wav) != 0) {
+                fprintf(stderr, "[capture] failed to open %s\n", capture_wav);
+                capture_failed = 1;
+                break;
+            }
+            capture_wav_started = 1;
+        }
+        if (capture_wav && capture_wav_started && frame_num > capture_to) {
+            extern int audio_wav_active(void); extern void audio_wav_stop(void);
+            if (audio_wav_active()) audio_wav_stop();
+        }
         /* audio_flush is normally gated off in turbo (no SDL playback), but
          * WAV capture lives inside audio_flush â€” keep flushing while a WAV
          * is being recorded so --wav works with --turbo for headless
          * paired captures. */
         { extern int audio_wav_active(void);
-          if (!turbo || audio_wav_active())
+          if (!turbo || audio_wav_active()) {
+            const GenesisStage audio_stage = gstage_enter(GSTAGE_AUDIO_OUT);
+            /* A catch-up tick beyond wall clock: its sound may be discarded
+             * (audio_discard_ticks, owed only by the netplay time sync). */
+#if defined(__EMSCRIPTEN__)
+            audio_mark_surplus_tick(web_paced && host_tick_is_bonus());
+#else
+            audio_mark_surplus_tick(s_pacer_cu.catching);
+#endif
             audio_flush(frame_num, !turbo,
                         (const int16_t *)s_fm_accum, s_fm_count,
-                        (const int16_t *)s_psg_accum, s_psg_count); }
+                        (const int16_t *)s_psg_accum, s_psg_count);
+            gstage_leave(audio_stage);
+            gunit_add(GUNIT_AUDIO_FLUSHES, 1);
+            gunit_add(GUNIT_MIX_FRAMES, s_psg_count);
+          } }
 
         FRAME_PHASE(4);
         /* Audio queue drift monitor â€” log every 300 frames (~5 seconds) */
@@ -4681,6 +5291,7 @@ session_begin:;
         }
 
         frame_num++;
+        perf_hud_note_tick();
 
         if (g_game_spec.state_size) host_state_tick();
 
@@ -4731,6 +5342,7 @@ session_begin:;
                 (void)genesis_persist_destroy(s_sram_writer);s_sram_writer=NULL;
                 audio_wav_stop();
                 if(!genesis_host_stream_flush_all())fprintf(stderr,"[capture] final write failed\n");
+                print_stage_report(frame_num);
                 genesis_replay_shutdown();
                 genesis_multiview_summary();
                 report_z80_sync();
@@ -4786,6 +5398,7 @@ session_begin:;
          * is enabled, transform a COPY into s_present_buf and upload that â€”
          * s_framebuf (the verified/hashed raw VDP output) is never modified. */
         if (!benchmark_frames) {
+        const GenesisStage present_stage = gstage_enter(GSTAGE_PRESENT);
         const uint32_t *present_src = s_framebuf;
 #if RECOMP_LAUNCHER
         if (!g_game_spec.video && s_runtime_ui.view_mode == RECOMP_RUNTIME_UI_VIEW_ADAPTIVE
@@ -4840,7 +5453,6 @@ session_begin:;
                 ui_width, s_screen_height, MAX_SCREEN_WIDTH * 4);
 #endif
         update_render_logical_size(renderer);
-        SDL_RenderClear(renderer);
 
         /* Nearest-filtered presentation uploads only the active area the VDP
          * reported. Linear filtering keeps the full upload so edge sampling
@@ -4853,6 +5465,7 @@ session_begin:;
         const SDL_Rect *base_upload_rect =
             s_frame_texture_filtered ? NULL : &upload_rect;
         SDL_Texture *frame_texture = texture;
+        int base_upload_pending=0;
         if(s_hd_requested&&!ui_open&&!netplay_peer_view_active()&&!s_video_frame.owner) {
             if(!hd_checked){hd_gpu=genesis_hd_gpu_create(renderer,texture);hd_checked=1;
                 if(!hd_gpu)fprintf(stderr,"[HD_GPU] unavailable; native presentation retained\n");}
@@ -4863,6 +5476,47 @@ session_begin:;
                     frame_texture=enhanced;SDL_QueryTexture(enhanced,NULL,NULL,&src.w,&src.h);src.x=src.y=0;}
             }gvdp_hd_release(job);}
         }
+        /* Guest deadlines stay at the original tick rate. The independent
+         * display clock may issue two OR three fractional pictures in one
+         * tick (144/59.94), without another sim/audio/input call. */
+        double display_rate=g_app_config.presentation_rate;
+        /* Views draw their own in-between pictures (multiview.h, lever F);
+         * with no rate configured they follow the display's. */
+        const int mv_interp=genesis_multiview_enabled() &&
+            genesis_multiview_interp_mode()!=GENESIS_VIEW_INTERP_OFF && !s_hd_requested;
+        if(mv_interp && display_rate==0)display_rate=-1;
+        int high_refresh=display_rate!=0 && !turbo && !runtime_uncapped &&
+            target_fps>40 && target_fps<70 &&
+            (mv_interp || (s_screen_height==224 && !s_video_frame.height &&
+             g_game_spec.video && g_game_spec.video->interpolate && frame_texture==texture &&
+             !genesis_multiview_enabled()));
+#if defined(__EMSCRIPTEN__)
+        /* The browser's rAF clock draws between ticks itself (web_present_between). */
+        if(web_paced)high_refresh=0;
+#endif
+#if RECOMP_LAUNCHER
+        if(recomp_runtime_ui_is_open(s_runtime_ui.ui))high_refresh=0;
+#endif
+#if GENESIS_HAS_RECOMP_NET
+        if(netplay_peer_view_active())high_refresh=0;
+#endif
+        if(high_refresh && display_rate<0) {
+            SDL_DisplayMode dm;int display=SDL_GetWindowDisplayIndex(window);
+            display_rate=display>=0 && SDL_GetCurrentDisplayMode(display,&dm)==0 && dm.refresh_rate>0?dm.refresh_rate:target_fps;
+        }
+        /* At about the tick rate extra pictures cannot fit between ticks; view
+         * "interp" would only show every picture late. */
+        if(high_refresh && mv_interp && display_rate<75)high_refresh=0;
+        if(high_refresh) {
+            size_t need=(size_t)s_frame_stride*MAX_SCREEN_HEIGHT;
+            if(need>interpolation_capacity) {
+                uint32_t *next=(uint32_t*)realloc(interpolation_image,need*sizeof *next);
+                if(next){interpolation_image=next;interpolation_capacity=need;}else high_refresh=0;
+            }
+        }
+        /* Nothing is drawn yet: a fractional slot below draws and uploads its
+         * own picture, and the base frame is drawn only when no slot was
+         * submitted (ordinary playback or a missed high-refresh deadline). */
         if(frame_texture==texture) {
             static int peer_view_was_active = 0;
             int peer_view_is_active = netplay_peer_view_active();
@@ -4901,39 +5555,22 @@ session_begin:;
                     fprintf(stderr, "[NETVIEW] slot=%d crop=%d,%d %dx%d\n",
                             slot, src.x, peer_source_y, src.w, src.h);
 #endif
-            } else {
+            } else if(high_refresh && s_frame_texture_filtered) {
+                /* Linear sampling still needs the full initialized texture
+                 * before a fractional slot replaces only its active area. */
                 SDL_UpdateTexture(texture, base_upload_rect, present_src,
                                   MAX_SCREEN_WIDTH * (int)sizeof(uint32_t));
+            } else {
+                base_upload_pending=1;
             }
             peer_view_was_active = peer_view_is_active;
         }
-        int mv_grid = genesis_multiview_enabled() &&
-                      mv_present_grid(renderer, frame_texture, &src);
-        if (!mv_grid)
-            SDL_RenderCopy(renderer, frame_texture, &src, NULL);
 #if GENESIS_HAS_RECOMP_NET
         /* Process the peer INPUT and emit our CONFIRM before the blocking
          * present, so confirmation delivery overlaps vsync as well. */
         if (genesis_netplay_active() && !genesis_netplay_rollback_active())
             (void)genesis_netplay_poll_admit();
 #endif
-        /* Guest deadlines stay at the original tick rate. The independent
-         * display clock may issue two OR three fractional pictures in one
-         * tick (144/59.94), without another sim/audio/input call. */
-        double display_rate=g_app_config.presentation_rate;
-        int high_refresh=display_rate!=0 && !turbo && !runtime_uncapped &&
-            target_fps>40 && target_fps<70 && s_screen_height==224 &&
-            g_game_spec.video && g_game_spec.video->interpolate && frame_texture==texture && !mv_grid;
-#if RECOMP_LAUNCHER
-        if(recomp_runtime_ui_is_open(s_runtime_ui.ui))high_refresh=0;
-#endif
-#if GENESIS_HAS_RECOMP_NET
-        if(netplay_peer_view_active())high_refresh=0;
-#endif
-        if(high_refresh && display_rate<0) {
-            SDL_DisplayMode dm;int display=SDL_GetWindowDisplayIndex(window);
-            display_rate=display>=0 && SDL_GetCurrentDisplayMode(display,&dm)==0 && dm.refresh_rate>0?dm.refresh_rate:target_fps;
-        }
         int want_vsync=high_refresh?0:original_vsync;
         if(want_vsync!=presentation_vsync) {
             if(SDL_RenderSetVSync(renderer,want_vsync)==0)presentation_vsync=want_vsync;
@@ -4958,18 +5595,25 @@ session_begin:;
             guest_deadline=pacer_catchup_deadline(&frame_pacer,guest_deadline,max_backlog,
                                                   max_skip,frame_num,&skip_present);
         }
-        if(high_refresh) {
-            size_t need=(size_t)s_frame_stride*MAX_SCREEN_HEIGHT;
-            if(need>interpolation_capacity) {
-                uint32_t *next=(uint32_t*)realloc(interpolation_image,need*sizeof *next);
-                if(next){interpolation_image=next;interpolation_capacity=need;}else high_refresh=0;
-            }
-        }
-        if(skip_present) {
+#if defined(__EMSCRIPTEN__)
+        /* Browser: web_host.js owns the clock and the catch-up (it runs every
+         * due tick back to back inside one rAF). The native pacer above keeps
+         * its own absolute cadence, which the rAF clock never outruns: after
+         * one hitch it stays a period behind for good and skipped 4 presents
+         * in 5 (12 fps at a full 60 Hz tick rate). Here a present is skipped
+         * only when another tick is already due in this rAF: the browser
+         * would show only the last picture of the burst anyway. */
+        if(web_paced)skip_present=view_skip;   /* lod_skip, or another tick due now */
+#endif
+        int submitted=0;
+        if(skip_present || lod_skip) {
             /* Catching up: the following tick is already due. Its present
              * replaces this one; presenting now would block on vsync. */
+            submitted=1;
+            perf_hud_note_skip();
         } else if(high_refresh) {
             Uint64 now=SDL_GetPerformanceCounter();
+            Uint64 guest_work=now-frame_start;
             presentation_clock_begin(&presentation_clock,perf_frequency,display_rate,guest_deadline);
             Uint64 at;double phase;
             while(presentation_clock_next(&presentation_clock,guest_deadline,
@@ -4977,8 +5621,26 @@ session_begin:;
                 /* A late draw drops an output deadline rather than queuing
                  * overdue pictures or changing the guest clock. */
                 if(now>at && now-at>(Uint64)((double)perf_frequency/display_rate))continue;
-                int interpolated=g_game_spec.video->interpolate(phase,interpolation_image,s_frame_stride,s_screen_height);
-                const uint32_t *pixels=interpolated?interpolation_image:s_framebuf;
+                /* An extra picture can be on time for the display and still
+                 * leave too little time for the next guest frame. */
+                Uint64 ready=now>at?now:at;
+                if(submitted && (ready>=frame_pacer.next || frame_pacer.next-ready<=guest_work))break;
+                int interpolated;
+                const uint32_t *pixels;
+                int pic_w=s_screen_width,pic_h=s_screen_height,pic_stride=s_frame_stride;
+                if(mv_interp) {
+                    /* phase 0 = this tick's deadline: "interp" shows the
+                     * previous picture there (t = -1), "predict" the latest. */
+                    double t=genesis_multiview_interp_mode()==GENESIS_VIEW_INTERP_INTERP?phase-1.0:phase;
+                    interpolated=genesis_multiview_interp_render(t,&s_mv_host);
+                    SDL_RenderClear(renderer);
+                    if(!mv_present_grid(renderer,frame_texture,&src))SDL_RenderCopy(renderer,frame_texture,&src,NULL);
+                    const GenesisViewImage *vi=genesis_multiview_present_image(0);
+                    pixels=present_src;
+                    if(vi&&vi->valid){pixels=vi->pixels;pic_w=vi->width;pic_h=vi->height;pic_stride=vi->stride;}
+                } else {
+                interpolated=g_game_spec.video->interpolate(phase,interpolation_image,s_frame_stride,s_screen_height);
+                pixels=interpolated?interpolation_image:s_framebuf;
                 if(s_color_lut_on) {
                     color_lut_map_frame(&s_color_lut,pixels,s_present_buf,s_screen_width,s_screen_height,s_frame_stride);
                     pixels=s_present_buf;
@@ -4986,42 +5648,114 @@ session_begin:;
                 SDL_Rect active={0,0,s_screen_width,s_screen_height};
                 SDL_UpdateTexture(texture,&active,pixels,s_frame_stride*(int)sizeof(uint32_t));
                 SDL_RenderClear(renderer);SDL_RenderCopy(renderer,texture,&src,NULL);
+                }
                 now=SDL_GetPerformanceCounter();
-                if(now<at)genesis_host_wait_until(at,perf_frequency);
+                if(now<at){const GenesisStage s=gstage_enter(GSTAGE_PACER);genesis_host_wait_until(at,perf_frequency);gstage_leave(s);}
                 draw_load_hold(renderer);
+                perf_hud_note_picture(pixels,pic_stride,pic_w,pic_h);
+                perf_hud_draw(renderer);
                 SDL_RenderPresent(renderer);
+                perf_hud_note_present(SDL_GetPerformanceCounter(),perf_frequency);
+                gunit_add(GUNIT_PRESENTS, 1);
+                submitted=1;
                 ++presentation_count;interpolation_count+=interpolated!=0;
                 if(presentation_trace) {
                     uint64_t hash=14695981039346656037ull;
-                    for(int y=0;y<s_screen_height;++y)for(int x=0;x<s_screen_width;++x)
-                        {hash^=pixels[(size_t)y*s_frame_stride+x];hash*=1099511628211ull;}
+                    for(int y=0;y<pic_h;++y)for(int x=0;x<pic_w;++x)
+                        {hash^=pixels[(size_t)y*pic_stride+x];hash*=1099511628211ull;}
                     fprintf(presentation_trace,"%u,%llu,%.9f,%d,%llu,%016llx\n",frame_num,
                         (unsigned long long)presentation_count,phase,interpolated,
                         (unsigned long long)SDL_GetPerformanceCounter(),(unsigned long long)hash);
                 }
                 if(presentation_snap && presentation_count==presentation_snap_frame)
-                    png_write_argb(presentation_snap,pixels,s_screen_width,s_screen_height,s_frame_stride);
+                    png_write_argb(presentation_snap,pixels,pic_w,pic_h,pic_stride);
                 now=SDL_GetPerformanceCounter();
             }
-        } else {
-            presentation_clock_reset(&presentation_clock);
+        }
+        if(!submitted) {
+            if(!high_refresh)presentation_clock_reset(&presentation_clock);
+            /* A fractional submission owns its complete upload. The base
+             * frame is needed only for ordinary playback or a missed deadline. */
+            SDL_RenderClear(renderer);
+            if(base_upload_pending)
+                SDL_UpdateTexture(texture,base_upload_rect,present_src,s_frame_stride*(int)sizeof(uint32_t));
+#if defined(__EMSCRIPTEN__)
+            if(web_paced && genesis_multiview_enabled() && !s_hd_requested &&
+               genesis_multiview_interp_mode()!=GENESIS_VIEW_INTERP_OFF)
+            {   double t;
+                if(web_interp_t(&t))(void)genesis_multiview_interp_render(t,&s_mv_host); }
+#endif
+            if(!(genesis_multiview_enabled() && mv_present_grid(renderer,frame_texture,&src)))
+                SDL_RenderCopy(renderer,frame_texture,&src,NULL);
             Uint64 now=SDL_GetPerformanceCounter();
-            if(!turbo && !runtime_uncapped && now<guest_deadline)
+            perf_hud_note_work(now-frame_start,perf_frequency);
+            perf_hud_set_lod(s_lod.enabled?s_lod.level:0);
+            if(!turbo && !runtime_uncapped && now<guest_deadline) {
+                const GenesisStage s = gstage_enter(GSTAGE_PACER);
                 genesis_host_wait_until(guest_deadline,perf_frequency);
+                gstage_leave(s);
+            }
             draw_load_hold(renderer);
-            SDL_RenderPresent(renderer);++presentation_count;
+            perf_hud_note_picture(present_src,s_frame_stride,s_screen_width,s_screen_height);
+            perf_hud_draw(renderer);
+        if (capture_out) {
+            uint32_t idx = frame_num - 1;   /* 0-based game frame just rendered */
+            if (idx >= capture_from && idx <= capture_to &&
+                ((idx - capture_from) % capture_every) == 0) {
+                int ow = 0, oh = 0;
+                SDL_RenderSetLogicalSize(renderer, 0, 0);   /* read physical output */
+                SDL_GetRendererOutputSize(renderer, &ow, &oh);
+                uint32_t *px = ow > 0 && oh > 0
+                    ? (uint32_t *)malloc((size_t)ow * oh * 4) : NULL;
+                char fp[900];
+                int len = snprintf(fp, sizeof fp, "%s/frame_%06u.png", capture_out,
+                                   (unsigned)capture_written);
+                int wrote = px && len >= 0 && (size_t)len < sizeof fp &&
+                    SDL_RenderReadPixels(renderer, NULL, SDL_PIXELFORMAT_ARGB8888,
+                                         px, ow * 4) == 0 &&
+                    png_write_argb(fp, px, ow, oh, ow) == 0;
+                free(px);
+                update_render_logical_size(renderer);
+                if (!wrote) {
+                    fprintf(stderr, "[capture] failed to write frame %u in %s\n",
+                            (unsigned)idx, capture_out);
+                    capture_failed = 1;
+                    break;
+                }
+                capture_written++;
+            }
+        }
+        SDL_RenderPresent(renderer);++presentation_count;
+        perf_hud_note_present(SDL_GetPerformanceCounter(),perf_frequency);
+        gunit_add(GUNIT_PRESENTS, 1);
         }
         FRAME_PHASE(8);
+#if defined(__EMSCRIPTEN__)
+        /* The browser's host frame: nothing on this path waits (the loop-top
+         * host_frame_yield does), so this is the work the frame cost. */
+        if (web_paced)
+            lod_note_cost((double)(SDL_GetPerformanceCounter() - frame_start) * 1000.0 / (double)host_perf_freq,
+                          !view_skip, view_skip && !lod_skip,
+                          frame_num);
+#endif
 #if GENESIS_HAS_RECOMP_NET
         if (!genesis_netplay_active())
 #endif
 #if RECOMP_LAUNCHER
         if (!recomp_runtime_ui_is_open(s_runtime_ui.ui))
 #endif
+        {
+            (void)gstage_enter(GSTAGE_REWIND);
             genesis_local_states_note_frame(present_src, s_frame_stride,
                                             s_screen_width, s_screen_height);
         }
+        gstage_leave(present_stage);
+        }
         FRAME_PHASE(6);
+#if defined(__EMSCRIPTEN__)
+        for(int pi=0;pi<9;pi++)s_web_phase_sum[pi]+=phase_us[pi];
+        s_web_phase_n++;
+#endif
 #if GEN_ENABLE_TRACE
         if (s_debug_enabled) cmd_server_record_timing(frame_num-1,phase_us);
 #endif
@@ -5053,6 +5787,13 @@ session_begin:;
     pacer_catchup_report(perf_frequency,frame_num);
     free(interpolation_image);
     runner_sram_complete(1); /* settle last-frame ACK before final state/report */
+    if (capture_mode) {
+        extern int audio_wav_active(void); extern void audio_wav_stop(void);
+        if (audio_wav_active()) audio_wav_stop();
+        fprintf(stderr, "[capture] frames_written=%u present=%dx%d wav=%s last_frame=%u\n",
+                (unsigned)capture_written, capture_w, capture_h,
+                capture_wav ? capture_wav : "none", (unsigned)frame_num);
+    }
     host_timing_dump(&host_timing, stderr);
     if (!window_close_requested || host_timing_dump_requested())
         fprintf(stderr, "[session] loop ended: running=%d frame=%u\n", running, (unsigned)frame_num);
@@ -5091,16 +5832,6 @@ session_begin:;
     }
     rb_probe_summary();
     genesis_multiview_summary();
-#ifdef GENESIS_Z80_RECOMP
-    if(benchmark_frames||runtime_measure_frames){
-        extern uint64_t z80_recomp_cycles(void);
-        extern uint64_t z80_recomp_fallback_steps(void);
-        extern uint32_t z80_recomp_fallback_unique_pcs(void);
-        fprintf(stderr,"[Z80-AOT] cycles=%llu fallback_steps=%llu fallback_unique_pcs=%u\n",
-            (unsigned long long)z80_recomp_cycles(),
-            (unsigned long long)z80_recomp_fallback_steps(),z80_recomp_fallback_unique_pcs());
-    }
-#endif
 #if GENESIS_HAS_RECOMP_NET
     if (s_netplay_match_over) {
         s_netplay_match_over = 0;
@@ -5184,6 +5915,7 @@ session_begin:;
     }
 
     if (!window_close_requested || host_timing_dump_requested()) {
+    print_stage_report(frame_num);
     { extern int glue_interp_total_calls(void);
       extern int glue_interp_seen_count(void);
       extern uint64_t glue_miss_count_any(void);
@@ -5205,7 +5937,7 @@ session_begin:;
      * Sourced from the clean-room Tier-3 interpreter's always-on coverage
      * bitmap. This used to require the clown68000 oracle build, which was
      * deleted with the emulator core; m68k_interp now provides it with no
-     * third-party code. Run with GENESIS_FORCE_INTERP=1 for a COMPLETE
+     * third-party code. Build GENESIS_EXECUTION_PROFILE=lle for a COMPLETE
      * executed-PC set (the interpreter drives the whole program); without it
      * the dump covers only what the Tier-3 floor executed. */
     if (exec_cov_out) {
@@ -5218,14 +5950,14 @@ session_begin:;
         } else {
             fprintf(cf, "# executed-PC coverage from the Tier-3 interpreter "
                         "(m68k_interp). One word-aligned address per line.\n");
-            fprintf(cf, "# force_interp=%d â€” with GENESIS_FORCE_INTERP=1 this is the\n"
+            fprintf(cf, "# lle_build=%d â€” in the named LLE build this is the\n"
                         "# complete set for the run; otherwise it is floor capsules only.\n",
                     _cov_forced);
             long n = m68k_interp_cov_dump(cf);
             fclose(cf);
             if (n < 0)
                 fprintf(stderr, "[EXECCOV] nothing was interpreted this run; "
-                                "'%s' has no addresses. Set GENESIS_FORCE_INTERP=1 "
+                                "'%s' has no addresses. Select GENESIS_EXECUTION_PROFILE=lle "
                                 "to interpret the whole program.\n", exec_cov_out);
             else
                 fprintf(stderr, "[EXECCOV] wrote %ld executed PCs to %s\n",
@@ -5272,6 +6004,7 @@ session_begin:;
     genesis_replay_shutdown();
     SDL_Quit();
     free(rom_buf);
+    if (capture_failed) return 2;
     if(replay_path && (genesis_replay_failed() || !genesis_replay_finished()))return 2;
     return runtime_measure_frames && frame_num != runtime_measure_frames ? 2 : 0;
 }

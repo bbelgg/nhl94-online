@@ -59,6 +59,8 @@ typedef enum {
      * skipped entirely when this client is already signed in or when the
      * server offers no logins -- see draw_netplay_mode_page. */
     LNG_VIEW_NETPLAY_SIGNIN,
+    /* Only offered when this game supplies its custom-content provider. */
+    LNG_VIEW_CUSTOM_CONTENT,
     /* Keep last. launcher_model_set_view validates against this rather than
      * against the last real view, which is what silently swallowed the two
      * views above when they were first added. */
@@ -226,6 +228,10 @@ typedef struct {
     bool        widescreen_supported;
     bool        msu1_supported;      // sram-like: show the MSU-1 module when true
     const char* msu1_note;           // borrowed; which patch, shown in the card
+    const RecompLauncherCMsuPack* msu1_packs;
+    int num_msu1_packs;
+    bool msu1_managed;              // host discovers music, no manual picker
+    const RecompLauncherCMusicProvider* managed_music;
     // ---- MSU-1 IPS auto-patching (dashboard "Patch ROM"/"Skip" flow) ----
     // Borrowed IPS file path; NULL => this game has no auto-patch (msu1_note-only
     // games still show the Settings->Audio MSU-1 toggle, just no dashboard prompt).
@@ -240,6 +246,8 @@ typedef struct {
     const char* sram_path;           // borrowed; NULL when the game has no SRAM
     const char* (*native_save_path_cb)(void* ctx, const char* rom_path);
     void* native_save_path_ctx;
+    size_t native_save_bytes;        // 0 = any nonempty raw save may be imported
+    char sram_status[256];           // result of the last import, shown on the save row
 
     // ---- NES-style capabilities (borrowed from RecompLauncherCGameInfo) ----
     bool        has_solar_sensor;    // Solar sensor panel in Settings
@@ -288,6 +296,36 @@ typedef struct {
     int (*disc_verify_cb)(const char* disc_path, RecompLauncherCDiscVerify* out);
     int (*import_sbi_cb)(const char*, const char*, char*, size_t, char*, size_t);
     const RecompCardManager* card_manager;
+    const RecompLauncherCCardPaths* card_paths;
+    char        card_path_error[2][256];
+    /* Last host inspection of each host-card slot (card_paths->inspect);
+     * host_card_inspected false = nothing reported (no inspector, no path,
+     * or the host declined). */
+    RecompLauncherCCardInfo host_card_info[2];
+    bool        host_card_inspected[2];
+    int (*import_dlc_cb)(void* ctx, const char* path, char* error, size_t error_cap);
+    void* dlc_ctx;
+    const char* const* dlc_patterns;
+    int num_dlc_patterns;
+    const char* dlc_filter_desc;
+    char dlc_path[512];
+    char dlc_status[256];
+    const char* system_media_title;
+    const char* system_media_status;
+    const char* system_media_note;
+    void (*system_media_imported)(const char* boot_path);
+    bool system_media_folders;
+    char* system_media_keys_path;
+    size_t system_media_keys_capacity;
+    bool channel_grid_art;
+    const char* peripherals_title;
+    RecompLauncherCPeripheral* peripherals;
+    int num_peripherals;
+    int (*peripheral_apply_cb)(void*, int,
+                              const RecompLauncherCPeripheralConfig*, char*, size_t);
+    void* peripheral_ctx;
+    bool dlc_importing;
+    bool dlc_failed;
     int (*memcard_inspect_cb)(const char* card_path, RecompLauncherCMemcard* out);
     int (*bios_verify_cb)(const char* bios_path, RecompLauncherCBiosVerify* out);
     /* GameInfo.bios_verify_for_rom: preferred over bios_verify_cb, and also
@@ -383,11 +421,17 @@ typedef struct {
     // brain — see recomp_launcher.h) on init and on every ROM/save change.
     // A NULL callback leaves tpak_inspected false and the card shows the
     // bare file name with the neutral cartridge tint.
+    const RecompLauncherCCartridgeLibrary *cartridge_library;
     int  tpak_slots;                 // borrowed; 0 => "tpak" panel never composes
     int (*tpak_inspect_cb)(const char* rom_path, const char* save_path,
                            RecompLauncherCTpak* out);
     RecompLauncherCTpak tpak_info[RECOMP_LAUNCHER_MAX_TPAKS];
     bool tpak_inspected[RECOMP_LAUNCHER_MAX_TPAKS];
+    // The last cartridge or save the host refused for this slot (kept file unchanged); "" none.
+    char tpak_refusal[RECOMP_LAUNCHER_MAX_TPAKS][192];
+    bool require_tpak_files;
+    bool tpak_rom_readable[RECOMP_LAUNCHER_MAX_TPAKS];
+    bool tpak_save_readable[RECOMP_LAUNCHER_MAX_TPAKS];
 
     // ---- audio output device picker (GameInfo.audio_device_labels) --------
     const char* const* audio_device_labels;   // borrowed; NULL/0 => no device row
@@ -451,6 +495,20 @@ typedef struct {
     const RecompLauncherCNetplayCallbacks* netplay;
     const RecompLauncherCModProvider* mods;
     int (*verified_rom_changed_cb)(const char* path);
+    const RecompLauncherCCustomContentProvider* custom_content;
+    char      content_pending_type[RECOMP_LAUNCHER_CONTENT_ID_MAX];
+    char      content_pending_source[RECOMP_LAUNCHER_CONTENT_PATH_MAX];
+    char      content_pending_name[128];
+    bool      content_import_open;
+    char      content_error[256];
+    RecompLauncherCCustomContentStatus content_status;
+    bool      content_review_initialized;
+    int       content_review_count;
+    /* Heap storage of content_review_count entries, allocated only while a
+     * review is loaded and freed when it ends (launcher_model_release frees
+     * it at teardown). NULL for hosts that never review content. */
+    RecompLauncherCCustomContentField* content_review_fields;
+    RecompLauncherCCustomContentValue* content_review_values;
     int       mod_selected;
     int       mod_package_selected;
     bool      mod_show_packages;
@@ -478,9 +536,14 @@ typedef struct {
     const char* assist_tools_note;
     bool has_virtual_stylus;
     bool settings_bindings;
+    /* GameInfo.virtual_button_*: extra per-player gameplay rows after the
+     * profile's buttons (settings_bindings, mode-less profiles only). */
+    const char* const* virtual_button_labels;
+    int virtual_button_count;
     const char* const* assist_binding_labels;
     int assist_binding_count;
     bool assist_pad_only;
+    unsigned assist_key_disabled_mask;
     int assist_direct_pad_bind_action;
     const char* credits_text;
     int assist_fast_forward_min;
@@ -499,6 +562,8 @@ typedef struct {
     // Dashboard controller cards use launcher_model_visible_player_count()
     // (PSX multitap may hide seats 5+).
     int         player_count;
+    unsigned    controller_port_mask;
+    const RecompLauncherCFixedController* fixed_controller;
     // Memory-card slots the GAME uses (GameInfo.memcard_slots; 0 = profile
     // default). Read through launcher_model_memcard_slot_count().
     int         memcard_slots;
@@ -553,6 +618,7 @@ typedef struct {
     int         num_rom_patterns;
     const char* rom_filter_desc;
     bool     has_frame_interp;
+    int      interp_fps_count;
     bool     has_spu_hq;
     bool     has_rewind_depth;
     bool     has_vsync;
@@ -791,6 +857,8 @@ typedef struct {
      * chat panel has scrolled to (so a new line scrolls the list once). */
     char      netplay_chat_edit[256];
     uint32_t  netplay_chat_seen_seq;
+    uint32_t  netplay_chat_latest_seq; /* detects a cleared/restarted room log */
+    int       netplay_room_tab;       /* 0 cartridges, 1 chat; title opt-in */
     bool      netplay_chat_focus; /* refocus the input after Enter sends */
     /* Server chat (per-game, on the lobby browser page): same three. */
     char      netplay_schat_edit[256];
@@ -849,6 +917,12 @@ void launcher_model_init(LauncherModel* m,
                          const RecompLauncherCGameInfo* game,
                          const char* initial_rom);
 
+// Free heap storage the model owns (content review buffers). Call once when
+// the model is no longer used, and before launcher_model_init re-initialises a
+// model that has run; init itself assumes fresh storage and does not free.
+// Safe on a zeroed model and safe to call twice.
+void launcher_model_release(LauncherModel* m);
+
 // Copy settings back and remember a valid dashboard cartridge on every exit,
 // including QUIT. Setup/disc hosts retain their explicit confirmation flow.
 void launcher_model_commit(const LauncherModel* m, RecompLauncherCSettings* io);
@@ -856,6 +930,9 @@ void launcher_model_commit(const LauncherModel* m, RecompLauncherCSettings* io);
 // Adopt a newly-picked ROM path (from the native file dialog): updates the
 // displayed file name / verification state.
 void launcher_model_set_rom(LauncherModel* m, const char* path);
+// Optional pack import. Uses the host callback; never changes ROM/disc state.
+// Cancellation (NULL/empty path) is inert; a failed import keeps the last pack.
+void launcher_model_import_dlc(LauncherModel* m, const char* path);
 
 // ---- multi-image disc roster (GameInfo.discs) ----------------------------
 // Number of discs this build was made from. 0 or 1 => single-image title:
@@ -938,6 +1015,31 @@ int launcher_model_rom_report(const LauncherModel* m, char* out, size_t cap);
 
 // ---- navigation ----
 void launcher_model_set_view(LauncherModel* m, LngView v);
+/* Cached host queries only. Imports are queued by the host, never executed
+ * by the view-model or render backend. A BUSY job prevents launch. */
+bool launcher_model_custom_content_available(const LauncherModel* m);
+bool launcher_model_custom_content_busy(const LauncherModel* m);
+bool launcher_model_custom_content_review_available(const LauncherModel* m);
+bool launcher_model_custom_content_review_submit(LauncherModel* m);
+bool launcher_model_custom_content_review_cancel(LauncherModel* m);
+void launcher_model_custom_content_poll(LauncherModel* m);
+bool launcher_model_custom_content_import(LauncherModel* m, const char* type_id,
+                                         const char* source_path,
+                                         const char* display_name);
+bool launcher_model_custom_content_open_folder(LauncherModel* m,
+                                              const char* entry_id);
+/* Host rows are read only through these: each zeroes `out`, calls the host
+ * callback when present and forces a terminator into every text field, so a
+ * host that fills a fixed array completely cannot cause an over-read. */
+bool launcher_model_custom_content_type_get(const LauncherModel* m, int index,
+                                           RecompLauncherCCustomContentType* out);
+bool launcher_model_custom_content_entry_get(const LauncherModel* m, int index,
+                                            RecompLauncherCCustomContentEntry* out);
+bool launcher_model_custom_content_option_get(const LauncherModel* m,
+                                             const char* field_id, int index,
+                                             RecompLauncherCCustomContentOption* out);
+bool launcher_model_music_choice_get(const LauncherModel* m, int index,
+                                     RecompLauncherCMusicChoice* out);
 void launcher_model_open_config(LauncherModel* m, int player);  // -> Controller view
 void launcher_model_begin_camera_capture(LauncherModel* m, int action);
 void launcher_model_cancel_camera_capture(LauncherModel* m);
@@ -1035,8 +1137,12 @@ const char* launcher_model_ws_cells_label(const LauncherModel* m);   // "8 cells
 // shows for `player` right now: on a profile with a custom pad-mode list
 // (ControllerSpec.modes, e.g. Genesis 3-Button/6-Button) this follows the
 // player's CURRENT mode's button_count; otherwise it is the profile's full
-// button_count. Always <= LNG_MAX_BUTTONS.
+// button_count. Plus the host's virtual_button_count (mode-less profiles
+// only). Always <= LNG_MAX_BUTTONS.
 int launcher_model_active_button_count(const LauncherModel* m, int player);
+// Label of rebind row `button`: the profile's button name, then the host's
+// virtual button labels; "?" for anything out of range or unnamed.
+const char* launcher_model_button_label(const LauncherModel* m, int button);
 
 // ---- aspect ratio (PSX-style; only meaningful when aspect_mask != 0) ----
 // Cycle through the OFFERED aspects only (4:3 always offered; 16:9/21:9 per
@@ -1207,6 +1313,26 @@ void launcher_model_clear_sram(LauncherModel* m);
 
 // ---- PSX memory-card slots (SAVE_MEMCARD only; no-op guarded by slot range) ----
 void launcher_model_set_memcard_path(LauncherModel* m, int slot, const char* path);
+/* Host-managed path slots, distinct from PS1 inspection/formatting. A rejected
+ * edit leaves Settings unchanged and supplies card_path_error[slot]. */
+int launcher_model_host_card_slot_count(const LauncherModel* m);
+int launcher_model_select_card_path(LauncherModel* m, int slot, const char* path,
+                                    int create);
+int launcher_model_import_card_path(LauncherModel* m,int slot,const char* source);
+/* The optional members of RecompLauncherCCardPaths. Without enable_switch a
+ * slot has no switch and counts as enabled (the path alone decides, as
+ * before); with it, Settings.memcard_enabled[slot] decides, as on the
+ * PlayStation card screen. Toggling is refused while in session. */
+int launcher_model_host_card_has_switch(const LauncherModel* m);
+int launcher_model_host_card_enabled(const LauncherModel* m, int slot);
+void launcher_model_toggle_host_card(LauncherModel* m, int slot);
+/* The first enabled host-card slot with a path whose card the host's
+ * inspector reported invalid (it blocks PLAY), or -1. A disabled or empty
+ * slot, or a host without an inspector, never blocks. */
+int launcher_model_host_card_blocking_slot(const LauncherModel* m);
+/* Re-inspect every host-card slot (before a launch: the file may have changed
+ * since it was picked). No-op without an inspector or while in session. */
+void launcher_model_refresh_host_cards(LauncherModel* m);
 // Block bitmask (bit i = block i occupied) the Save panel paints for one slot:
 // real inspect result, else blank for a freshly formatted card or for any slot
 // on a host that inspects real cards, else the SaveProbeFn / placeholder path.
@@ -1235,6 +1361,10 @@ int  launcher_model_visible_player_count(const LauncherModel* m);
  * console. 0 means no strip and one card: a one-player title, or cards
  * hidden by lock_device. */
 int  launcher_model_player_tabs(const LauncherModel* m);
+/* Physical port for a dashboard tab, or -1 for an out-of-range tab. */
+int  launcher_model_controller_port(const LauncherModel* m, int tab);
+const RecompLauncherCFixedController* launcher_model_fixed_controller(
+    const LauncherModel* m, int port);
 /* The open tab, 0-based and always inside the strip: when Multitap is turned
  * off while a later player's tab is open, it reads as the last tab left. */
 int  launcher_model_player_tab(const LauncherModel* m);
@@ -1289,6 +1419,9 @@ void launcher_model_toggle_tpak(LauncherModel* m, int slot);
 // True when the slot is enabled (resolves the tri-state tpak_enabled field:
 // >0 on, <0 off, 0 unset => on iff a cartridge is inserted).
 bool launcher_model_tpak_enabled(const LauncherModel* m, int slot);
+unsigned launcher_model_n64_pak_options(void);
+int launcher_model_n64_pak_kind(const LauncherModel* m, int port);
+void launcher_model_set_n64_pak_kind(LauncherModel* m, int port, int kind);
 
 // ---- audio output device (num_audio_devices only) ----
 // Adopt a device by its host-enumerated display name; NULL/"" => system
@@ -1296,7 +1429,14 @@ bool launcher_model_tpak_enabled(const LauncherModel* m, int slot);
 void launcher_model_set_audio_device(LauncherModel* m, const char* name);
 const char* launcher_model_audio_device_label(const LauncherModel* m);
 
+// ---- Optional host-defined presets ----
+int launcher_model_preset_count(const LauncherModel* m);
+/* Terminated copy of preset `index` (see the custom-content row getters). */
+bool launcher_model_preset_get(const LauncherModel* m, int index,
+                               RecompLauncherCModPreset* out);
+int launcher_model_apply_preset(LauncherModel* m, const char* id);
 // ---- MSU-1 (only when msu1_supported) ----
+int launcher_model_set_msu1_pack(LauncherModel* m, const char* id);
 void launcher_model_toggle_msu1(LauncherModel* m);
 void launcher_model_set_msu1_dir(LauncherModel* m, const char* dir);
 
@@ -1374,6 +1514,9 @@ void launcher_model_set_deadzone(LauncherModel* m, int player, int pct);
 void launcher_model_set_source(LauncherModel* m, int player, int kind,
                                uint32_t pad_id, const char* pad_name,
                                const char* pad_guid);
+struct LauncherPad;
+void launcher_model_set_physical_source(LauncherModel*,int,const struct LauncherPad*);
+void launcher_model_sync_physical_sources(LauncherModel*,const struct LauncherPad*,int);
 
 // ---- mouse controls (has_mouse_controls games only; no-op otherwise) --------
 // Select the player-0 keyboard source with mouse-aim on (enabled != 0) or off
@@ -1416,6 +1559,10 @@ void launcher_model_setup_start_bios_regen(LauncherModel* m);
 bool launcher_model_can_finish_setup(const LauncherModel* m);
 // True when BIOS (if required) and ROM/disc are ready to launch (incl. fingerprint).
 bool launcher_model_can_launch(const LauncherModel* m);
+/* Zero-based first Transfer Pak blocking Play, or -1. */
+int launcher_model_tpak_blocking_port(const LauncherModel* m);
+void launcher_model_refresh_tpak_files(LauncherModel* m);
+bool launcher_model_tpak_file_readable(const char* path);
 // Dashboard Mods entry requires a fully verified disc and no regional handoff.
 bool launcher_model_can_open_mods(const LauncherModel* m);
 
@@ -1508,6 +1655,10 @@ bool launcher_model_bios_missing(const LauncherModel* m);
 // or a job is already running. On success adopts the resulting disc path.
 // When rebuild_after_prepare is set, automatically chains into rebuild.
 void launcher_model_start_prepare_disc(LauncherModel* m, const char* source_path);
+/* Validate/apply before changing a host-backed slot. Failure leaves its
+ * previous configuration intact and stores the host's actionable error. */
+bool launcher_model_set_peripheral(LauncherModel* m, int slot,
+                                  const RecompLauncherCPeripheralConfig* config);
 /* Run the host's bios_prepare_with_progress for the staged BIOS (progress
  * modal only; wizard resumes after). No-op without the callback. */
 void launcher_model_begin_bios_prepare(LauncherModel* m);

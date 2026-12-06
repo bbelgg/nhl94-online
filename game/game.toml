@@ -81,6 +81,12 @@ extra = [
   0x0076B2,   # VBlankInt (IRQ6)
   0x015E6C,   # ExpReturn (IRQ4 and unused vectors — bare RTE)
   0x015E4C, 0x015D9A, 0x017692, 0x01A148,   # V-blank routines (see above)
+  # Instructions right after the game's stack resets (`movea.w #$FFFE,sp`),
+  # entries for the fresh native chain of genesis_guest_stack_reset (see the
+  # game_hook sites below).
+  0x0076C0,   # after the reset at $0076BC (sub_76B8)
+  0x00787E,   # after the reset at $00787A (StartPer, every period start)
+  0x017306,   # after the reset at $017302 (sub_172FA)
 ]
 late_extra = []
 blacklist = []
@@ -105,6 +111,27 @@ length = "word"
 [[inline_args]]
 callee = 0x011DE2   # sub_11DE2: print inline string via sub_11DF4 (big glyphs)
 length = "word"
+
+# ---------------------------------------------------------------------------
+# Guest stack resets. The game restarts a loop with `movea.w #$FFFE,sp` and a
+# jump from deep inside a call chain (StartPer is jumped to from updateplayers
+# at every period start). The chain's native frames never return, so each
+# reset left them on the game fiber stack; on wasm every yield unwinds and
+# rewinds that stack, and ticks were 12x slower after ~10 hours. The hook at
+# the instruction after each reset calls genesis_guest_stack_reset(), which
+# resumes the fiber there from an empty native stack. Guest state unchanged.
+# ---------------------------------------------------------------------------
+[[widescreen_site]]
+addr = 0x0076C0
+kind = "game_hook"
+
+[[widescreen_site]]
+addr = 0x00787E
+kind = "game_hook"
+
+[[widescreen_site]]
+addr = 0x017306
+kind = "game_hook"
 
 # ---------------------------------------------------------------------------
 # Per-player views (game/nhl94_view.c, runner/multiview.h). One audited
@@ -186,6 +213,14 @@ kind = "game_hook"
 
 [[widescreen_site]]
 addr = 0x00D462
+kind = "game_hook"
+
+# Position lock: no line changes (nhl94_seats.c).
+#   $0F7ABA  ChangeOption .set `move.w d3,0(a2,d7.w)` (optsetup94.asm): with
+#            seats configured the Line Changes row (d7 = $10) is stored as 1
+#            (Off). PrintOptions passes every row through here before printing.
+[[widescreen_site]]
+addr = 0x0F7ABA
 kind = "game_hook"
 
 # Virtual pads for seats 5..12 (nhl94_seats.c): updateplayers' pad-3/4 block.

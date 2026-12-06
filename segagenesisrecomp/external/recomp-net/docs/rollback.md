@@ -326,6 +326,11 @@ bit the engine's pad layer hands the guest: n64lle masks `0x0040` as
 unmodeled, so there the default opened episodes whose mispredicted fields the
 guest never saw, and a replay that restored nothing would have passed them.
 
+`rnet_rb_driver_start_with_snapshot_interval` accepts a consumer default of
+1–16 ticks between snapshots. Passing zero or calling `rnet_rb_driver_start`
+selects a one-tick default. The existing `SNAP_INTERVAL` environment override
+takes precedence when valid, with the alias lookup order described above.
+
 The loop is the same in both shapes:
 
 ```c
@@ -593,6 +598,15 @@ agrees with seat 0's timeline; on 03ee1b1 the same cell fails (2 opened, 17
 refused, 21 chain stalls).
 
 ## Portable input contract
+
+Hosts packing digital inputs into the button field and two byte axes can set
+`RNetRbDriverConfig.strict_inputs` (or `RNetRbConfig.strict_inputs` when using
+the episode core directly). Every changed button or axis bit then requires a
+correction, without analog deadbands. Equal rows still use the existing host
+gates. The host must settle this choice in its session input identity before
+starting; the default analog policy and wire representation remain unchanged.
+The packed-row driver fixtures exercise both replay modes over real UDP peers,
+including a simulation digest that depends on the extra bytes.
 
 Pure decision core (no engine includes) for "published row vs late authoritative
 row → rewind or promote?". All game-specific behavior enters through

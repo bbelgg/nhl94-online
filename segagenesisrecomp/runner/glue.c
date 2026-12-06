@@ -48,6 +48,7 @@ static int s_native_pc_scope,s_native_instruction_open,s_native_vblank_completed
 #include "game_layout.h"
 #include "game_spec.h"
 #include "runtime_evidence.h"
+#include "genesis_stage.h"
 
 int genesis_game_instruction_hook(uint32_t pc)
 {
@@ -422,8 +423,11 @@ int recomp_dispatch_ram_stub(uint32_t addr)
     static uint32_t s_reported_addr;
     uint32_t exit_pc = 0;
     M68kiStatus st = m68k_interp_run_ram_handler(addr, &exit_pc);
+    gunit_add(GUNIT_RAM_CALLS, 1);
+    gunit_add(GUNIT_RAM_INSNS, g_m68ki_insn_count);
     if (st == M68KI_OK)
         return 1;
+    gunit_add(GUNIT_RAM_FAILURES, 1);
 
     if (s_reported_addr != addr) {
         s_reported_addr = addr;
@@ -477,6 +481,8 @@ GlueYieldSite glue_yield_site(void) { return s_yield_site; }
 
 
 static void run_pending_irq_after_yield(void);   /* defined with the IRQ delivery code below */
+static uintptr_t s_game_stack_top;               /* game_fiber_func's frame (stack probe) */
+int genesis_force_interp(void);                  /* defined below */
 
 static void yield_to_main(GlueYieldSite site)
 {
@@ -490,13 +496,55 @@ static void yield_to_main(GlueYieldSite site)
         run_pending_irq_after_yield();
 }
 
+/* Guest stack resets (genesis_runtime.h). A game that restarts its main loop
+ * with `movea.w #top,sp` + jmp from deep inside a call chain never returns
+ * through the native frames of that chain, so each reset left them on the
+ * game fiber stack. Natively that is only memory; on wasm every fiber yield
+ * unwinds and rewinds the whole stack (Asyncify), so every tick got slower
+ * with each reset (NHL94: one per period, 12x slower ticks after ~10 hours).
+ * s_rebase_pc is set only between the request and the fresh chain's arrival
+ * at the same hook, which happens with no guest instruction or scheduler
+ * step in between, so it never needs to be in a snapshot. */
+static uint32_t s_rebase_pc;
+static uint64_t s_rebase_count;
+static int      s_rebase_trace = -1;
+
+int genesis_guest_stack_reset(uint32_t resume_pc)
+{
+    resume_pc &= 0xFFFFFFu;
+    if (s_rebase_pc) {
+        if (s_rebase_pc == resume_pc) { s_rebase_pc = 0; return 0; }   /* the fresh chain */
+        s_rebase_pc = 0;
+    }
+    if (!s_game_fiber || !s_main_fiber || fiber_current() != s_game_fiber ||
+        genesis_force_interp() || s_native_pc_scope || s_in_vblank_service || g_rte_pending)
+        return 0;
+    if (s_rebase_trace < 0) {
+        const char *e = getenv("GENESIS_STACK_RESET_TRACE");
+        s_rebase_trace = e && *e && *e != '0';
+    }
+    if (s_rebase_trace) {
+        char marker;
+        fprintf(stderr, "[rebase] $%06X frame=%" PRIu64 " native_stack=%zu count=%" PRIu64 "\n",
+                (unsigned)resume_pc, g_frame_count,
+                s_game_stack_top ? (size_t)(s_game_stack_top - (uintptr_t)&marker) : (size_t)0,
+                s_rebase_count + 1);
+    }
+    s_rebase_pc = resume_pc;
+    yield_to_main(GLUE_YIELD_REBASE);
+    /* Reached only if the scheduler could not reset the fiber: carry on in
+     * the old chain, exactly as without the request. */
+    s_rebase_pc = 0;
+    return 0;
+}
+
 /* Engine-owned game fiber stack: fully committed, guard page below, never
  * moved or reallocated for the life of the process (fiber_compat.h). */
 #define GAME_FIBER_STACK_SIZE    (32u * 1024u * 1024u)
 #define GAME_FIBER_STACK_WARN_STEP (1024u * 1024u)
 #define GAME_FIBER_STACK_ABORT     (28u * 1024u * 1024u)
 
-static uintptr_t s_game_stack_top = 0;
+static uintptr_t s_game_stack_top;
 static size_t    s_game_stack_last_report = 0;
 
 static void game_stack_note(const char *reason, const void *stack_marker)
@@ -533,17 +581,14 @@ static void check_cycle_budget(void);   /* fwd: defined below, drains the chunk 
 static int  s_own_vint_latched;         /* fwd: V-int latched while IRQs were masked */
 static int  latched_vint_unmasked(void); /* fwd: that V-int may now be taken */
 
-/* GENESIS_FORCE_INTERP (env): make the game fiber interpret the WHOLE program
- * via m68k_interp. In a co-sim build this is pairing #1 B-side; in a normal
- * native build it provides clean-room whole-program execution and coverage. */
+/* Whole-program interpretation is one deliberate build, never a player
+ * setting or environment override. The interpreter remains linked for misses
+ * in the default native build. */
+#ifndef GENESIS_LLE_BUILD
+#define GENESIS_LLE_BUILD 0
+#endif
 int genesis_force_interp(void) {
-    static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("GENESIS_FORCE_INTERP");
-        v = (e && *e && *e != '0') ? 1 : 0;
-        if (v) fprintf(stderr, "[FORCE_INTERP] enabled — m68k_interp drives the game\n");
-    }
-    return v;
+    return GENESIS_LLE_BUILD;
 }
 
 /* WaitForVBla entry PC (env GENESIS_COSIM_WAITVBL_PC, hex). The recompiler
@@ -723,20 +768,49 @@ static int create_game_fiber(uint32_t resume_pc)
     return 1;
 }
 
+/* Resume the game fiber from the scheduler. A GLUE_YIELD_REBASE request is
+ * served here: reset the fiber in place (same stack mapping) and resume it at
+ * the requested PC with an empty native chain, before anything else runs. */
+static void game_fiber_resume(void)
+{
+    fiber_switch(s_game_fiber);
+    while (s_yield_site == GLUE_YIELD_REBASE) {
+        s_yield_site = GLUE_YIELD_NONE;
+        if (fiber_reset(s_game_fiber, game_fiber_func, NULL) == 0) {
+            s_game_fiber_resume_pc = s_rebase_pc;
+            g_split_sp_popped = 0;
+            s_game_stack_last_report = 0;
+            /* The old dispatch frames lived on the stack just reset. */
+            recomp_tail_frame_set(NULL);
+            s_rebase_count++;
+        }
+        /* On failure the old chain resumes and drops the request itself. */
+        fiber_switch(s_game_fiber);
+    }
+}
+
 /* Scanline interleave state */
 #include "main_cpu_clock.h"
 static MainCpuClock s_main_cpu_clock;
 static uint32_t s_main_cpu_stalls;
 static int s_irq_in_progress = 0; /* also excludes interleaved IRQs from acceleration */
+/* A7 at the start of the interrupt handler body being delivered (floor use). */
+static uint32_t s_irq_entry_sp = 0xFFFFFFFFu;
+static void run_pending_irq_after_yield(void);   /* defined with the IRQ delivery code below */
 static int     s_game_yielded_vblank = 0;
 static int s_state_requested,s_state_parked;
+static int state_boundary_frame_end(void)
+{
+    return g_game_spec.state_boundary_needs_frame_end ?
+        g_game_spec.state_boundary_needs_frame_end() : g_game_spec.state_boundary_at_frame_end;
+}
 void glue_state_boundary_request(int requested)
 { s_state_requested=requested; if (!requested) s_state_parked=0; }
 int glue_state_boundary_ready(void)
 {
     /* Interrupts can change the resumable phase after the last CPU yield.
      * Validate the adapter's boundary against the completed wall frame. */
-    return s_state_parked && (!g_game_spec.state_boundary_at_frame_end ||
+    return s_state_parked && (!state_boundary_frame_end() ||
         !g_game_spec.state_at_boundary || g_game_spec.state_at_boundary());
 }
 /* 68K cycles spent inside an interrupt handler (V-int/H-int), still owed to
@@ -772,7 +846,7 @@ void glue_run_game_chunk(uint32_t cycles)
 {
     /* Existing adapters qualify their first CPU yield while held. An adapter
      * with a completed-raster contract must instead keep doing native work. */
-    if (s_state_parked && !g_game_spec.state_boundary_at_frame_end) return;
+    if (s_state_parked && !state_boundary_frame_end()) return;
     if (!s_game_running || !s_game_fiber)
         return;
     if (s_game_yielded_vblank)
@@ -817,7 +891,7 @@ void glue_run_game_chunk(uint32_t cycles)
     /* A quicksave samples a naturally parked frame. Do not suppress guest
      * work after an earlier yield while V-int advances animation timers. */
     s_state_parked=0;
-    fiber_switch(s_game_fiber);
+    game_fiber_resume();
     instruction_watchdog_reset();
     s_interleave_active = 0;
 }
@@ -1051,6 +1125,7 @@ static void own_deliver_vint(GVDP *vdp)
     uint8_t vbla_routine_at_entry =
         glue_peek8(g_game_layout.vint_routine_addr & 0xFFFFFF);
 #endif
+    s_irq_entry_sp = g_cpu.A[7] & 0xFFFFFFu;  /* floor: a missed handler body runs to its RTE */
     if (genesis_force_interp()) {
         /* Interpret the V-int handler body from the level-6 autovector; delivery
          * (A7/stack save-restore, stamp rebase, cycle charging) is identical. */
@@ -1133,6 +1208,7 @@ static void own_run_handler_interleaved(int level, GVDP *vdp)
     s_irq_in_progress = 1;
     uint8_t saved_vb = vdp->in_vblank; vdp->in_vblank = 1;
     g_rte_pending = 0; g_rte_pending_ptr = &s_rte_dummy; g_rte_pending = 0;
+    s_irq_entry_sp = g_cpu.A[7] & 0xFFFFFFu;  /* floor: a missed handler body runs to its RTE */
     if (genesis_force_interp()) {
         m68k_interp_run_handler(m68k_read32(level == 6 ? 0x78 : 0x70) & 0xFFFFFFu);
     } else
@@ -1239,6 +1315,7 @@ void glue_own_interrupt(int level, GVDP *vdp)
         g_rte_pending = 0; g_rte_pending_ptr = &s_rte_dummy; g_rte_pending = 0;
         /* H-int handler cycles owe raster time too (same rule as V-int). */
         uint32_t cyc_before = g_audio_cycle_counter;
+        s_irq_entry_sp = g_cpu.A[7] & 0xFFFFFFu;  /* floor: a missed handler body runs to its RTE */
         if (genesis_force_interp()) {
             /* Interpret the H-int handler body from the level-4 autovector. */
             m68k_interp_run_handler(m68k_read32(0x70) & 0xFFFFFFu);
@@ -1548,7 +1625,7 @@ int glue_game_yielded_for_break(void)
 void glue_resume_from_break(void)
 {
     if (!s_game_running || !s_game_fiber) return;
-    fiber_switch(s_game_fiber);
+    game_fiber_resume();
     /* Returns here when the game fiber yields again (any reason). */
 }
 #endif
@@ -2438,38 +2515,19 @@ static void floor_unsafe_record(uint32_t miss_addr, uint32_t run_at,
     if (runtime_evidence_add(RT_EVIDENCE_FLOOR_UNSAFE, miss_addr, g_frame_count, note))
         runtime_evidence_sync(RT_EVIDENCE_FLOOR_UNSAFE);
 }
-/* Floor enable switch (GENESIS_FLOOR=1/on/yes). DEFAULT OFF: opt-in.
- *
- * The interpreter is validated 0-divergence vs clown68000 and works in-game on
- * Sonic 1 (it correctly executes interior-label "Duff's-device" misses that the
- * static dispatch can only no-op). But it does NOT yet model the per-instruction
- * cycle accounting + glue_check_vblank() that the generated native code emits,
- * so a floor run that should span a VBlank skips it — harmless for short
- * mid-game handlers, but it desyncs timing-sensitive code (Sonic 3&K froze at
- * frame ~2014 from a frame-5 boot miss; A/B-confirmed it's the floor's
- * EXECUTION, not pre-existing). Until that interaction is root-caused, the floor
- * ships OFF by default so no game regresses; enable per-game where validated. */
-static int floor_enabled(void) {
-    static int e = -1;
-    if (e < 0) {
-        const char *v = getenv("GENESIS_FLOOR");
-        if (v) {
-            /* Env var overrides in EITHER direction (1/on/yes vs 0/off/no). */
-            e = (v[0] == '1' || v[0] == 'o' || v[0] == 'O' || v[0] == 'y' || v[0] == 'Y') ? 1 : 0;
-            fprintf(stderr, "[FLOOR] %s via GENESIS_FLOOR=%s\n",
-                    e ? "ENABLED" : "DISABLED", v);
-        } else {
-            /* Per-game default: games without full disasm coverage (RKA) run
-             * the miss-fallback + floor_coverage.toml feedback loop always-on;
-             * disasm-complete games keep misses loud-and-fatal-ish. */
-            e = g_game_spec.tier3_floor_default ? 1 : 0;
-            if (e) fprintf(stderr, "[FLOOR] ENABLED by game spec default\n");
-        }
-    }
-    return e;
-}
+/* The Tier-3 floor is always on; there is no switch. A computed-dispatch miss
+ * is guest code the static recompiler did not emit. It runs on the clean-room
+ * interpreter, which charges per-instruction cycles and reaches
+ * glue_check_vblank() like the generated tail (m68k_interp.c
+ * interp_account_cycles). Every run is counted in the exit path audit
+ * (floor_runs / floor_insns) and recorded in floor_coverage.toml as a lead to
+ * compile. A miss is still not executed when the floor declines it (unsafe
+ * exit or unrunnable target, then blacklisted), when its address is already
+ * blacklisted, or when the target cannot be run (out of ROM/RAM, odd
+ * address); those are counted as misses skipped. */
 
-void genesis_log_dispatch_miss(uint32_t addr)
+/* 1 when the missed code was executed (by the floor); 0 when it was skipped. */
+static int log_dispatch_miss_body(uint32_t addr)
 {
     g_miss_count_any++;
     g_miss_last_addr  = addr;
@@ -2494,8 +2552,31 @@ void genesis_log_dispatch_miss(uint32_t addr)
      * recorded loudly and declined, never silently resumed (oracle-parity
      * charter: interpreter fallback is fine, silent corruption is defeat).
      *
-     * Default OFF (GENESIS_FLOOR); enabled per game where validated. */
-    if (floor_enabled() && !s_in_floor && !floor_blacklisted(addr)) {
+     * Always on; runs are counted in the exit path audit. */
+    /* A missed interrupt handler body, dispatched by the delivery itself: no
+     * return address was pushed, so run it handler-style to its depth-0 RTE
+     * (the same path the named LLE build uses for every handler). */
+    if (!s_in_floor && !floor_blacklisted(addr) &&
+        (s_in_vblank_service || s_irq_in_progress) &&
+        (g_cpu.A[7] & 0xFFFFFFu) == s_irq_entry_sp) {
+        M68KState floor_cpu_checkpoint = g_cpu;
+        s_in_floor = 1;
+        M68kiStatus st = m68k_interp_run_handler(addr);
+        s_in_floor = 0;
+        gunit_add(GUNIT_FLOOR_RUNS, 1);
+        gunit_add(GUNIT_FLOOR_INSNS, g_m68ki_insn_count);
+        if (st == M68KI_OK) {
+            floor_record_coverage(addr, addr);
+            runtime_evidence_sync(RT_EVIDENCE_FLOOR_COVERAGE);
+            return 1;
+        }
+        g_cpu = floor_cpu_checkpoint;
+        floor_blacklist_add(addr);
+        fprintf(stderr, "[FLOOR] declined interrupt-handler miss $%06X (status %d, opcode $%04X at $%06X); blacklisted\n",
+                addr, (int)st, g_m68ki_bad_op, g_m68ki_bad_pc);
+        return 0;
+    }
+    if (!s_in_floor && !floor_blacklisted(addr)) {
         uint32_t rl = g_game_spec.expected_rom_size
                           ? g_game_spec.expected_rom_size : (uint32_t)sizeof(g_rom);
         /* The native loose-A7 return the caller (JSR site / enclosing JSR) is
@@ -2525,6 +2606,8 @@ void genesis_log_dispatch_miss(uint32_t addr)
             s_in_floor = 1;
             M68kiStatus st = m68k_interp_run_framed(run_at, &exit_pc);
             s_in_floor = 0;
+            gunit_add(GUNIT_FLOOR_RUNS, 1);   /* a declined run is rolled back below */
+            gunit_add(GUNIT_FLOOR_INSNS, g_m68ki_insn_count);
 
             if (st == M68KI_OK) {
                 int plausible = exit_pc && !(exit_pc & 1u) &&
@@ -2536,7 +2619,7 @@ void genesis_log_dispatch_miss(uint32_t addr)
                     for (int i = 0; i < g_m68ki_discover_count; i++)
                         floor_record_coverage(g_m68ki_discover[i], addr);
                     runtime_evidence_sync(RT_EVIDENCE_FLOOR_COVERAGE);
-                    return;  /* handled; native caller performs the single A7 pop */
+                    return 1;  /* handled; native caller performs the single A7 pop */
                 }
                 floor_unsafe_record(addr, run_at, exit_pc, expected_ret,
                                     "capsule exit_pc != native loose-A7 return");
@@ -2573,7 +2656,7 @@ void genesis_log_dispatch_miss(uint32_t addr)
          * double the bookkeeping). */
         for (int i = 0; i < g_miss_unique_count; i++)
             if (g_miss_unique_addrs[i] == addr)
-                return;
+                return 0;
         if (g_miss_unique_count < MAX_MISS_UNIQUE)
             g_miss_unique_addrs[g_miss_unique_count++] = addr;
 
@@ -2593,7 +2676,7 @@ void genesis_log_dispatch_miss(uint32_t addr)
                                      g_frame_count, note))
                 runtime_evidence_sync(RT_EVIDENCE_INTERIOR_LABEL);
         }
-        return;
+        return 0;
     }
 
     /* Skip out-of-ROM addresses. Gate on the per-game ROM size (Principle 21)
@@ -2605,13 +2688,13 @@ void genesis_log_dispatch_miss(uint32_t addr)
         uint32_t rom_limit = g_game_spec.expected_rom_size
                                  ? g_game_spec.expected_rom_size
                                  : (uint32_t)sizeof(g_rom);
-        if (addr >= rom_limit) return;
+        if (addr >= rom_limit) return 0;
     }
 
     /* Only process each unique address once */
     for (int i = 0; i < g_miss_unique_count; i++)
         if (g_miss_unique_addrs[i] == addr)
-            return;  /* already reported */
+            return 0;  /* already reported */
 
     fprintf(stderr, "dispatch miss: $%06X (frame %" PRIu64 ")\n",
             addr, g_frame_count);
@@ -2621,6 +2704,13 @@ void genesis_log_dispatch_miss(uint32_t addr)
 
     /* Record a true-miss lead separately from the shared interior-label pool. */
     log_true_miss(addr);
+    return 0;
+}
+
+void genesis_log_dispatch_miss(uint32_t addr)
+{
+    gunit_add(GUNIT_MISSES, 1);
+    if (!log_dispatch_miss_body(addr)) gunit_add(GUNIT_MISSES_SKIPPED, 1);
 }
 
 /* NOTE: call_by_address() is implemented by sonic_dispatch.c (generated).

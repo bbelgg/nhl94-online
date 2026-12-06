@@ -84,7 +84,7 @@ M68kiStatus m68k_interp_run_handler(uint32_t entry_pc);
 /* --- Executed-PC coverage -------------------------------------------------
  * Always-on: every instruction the interpreter retires is recorded, from
  * process start. Replaces the coverage the deleted clown68000 oracle gave.
- * With GENESIS_FORCE_INTERP=1 the interpreter drives the whole program, so the
+ * In the named LLE build the interpreter drives the whole program, so the
  * dump is a complete executed-PC set for the run; otherwise it covers the
  * Tier-3 floor capsules. Probes QUERY this — there is nothing to arm. */
 #include <stdio.h>
@@ -95,6 +95,13 @@ long m68k_interp_cov_dump(FILE *f);     /* ascending hex addrs, one per line; -1
 extern uint32_t g_m68ki_bad_pc;      /* PC of the offending instruction (UNIMPL) */
 extern uint16_t g_m68ki_bad_op;      /* opcode word of the offending instruction */
 extern uint64_t g_m68ki_insn_count;  /* instructions retired by the last run     */
+
+/* Process-lifetime host telemetry, never reset per capsule or serialized.
+ * Accounted instructions also increment the historical g_native_insn_count.
+ * Decoded capsule returns hand their ABI work to the native caller without
+ * charging cycles, so they are separate from that historical total. */
+extern uint64_t g_m68ki_retired_accounted_insns;
+extern uint64_t g_m68ki_retired_capsule_returns;
 
 /* Coverage discovery: the distinct JSR/BSR/JMP targets traversed during the
  * last m68k_interp_run() — i.e. the missed function's call/jump subtree. The

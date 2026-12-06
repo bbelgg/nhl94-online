@@ -15,6 +15,7 @@ pub mod routes;
 pub mod signal;
 pub mod turn_credentials;
 pub mod ws_lobby;
+pub mod ws_relay;
 
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -36,6 +37,8 @@ pub struct AppState {
     pub signals: Arc<Mutex<signal::SignalStore>>,
     /// WebSocket lobby hub (MotK / psxrecomp JSON protocol).
     pub ws_lobby: ws_lobby::WsLobbyHub,
+    /// Match relay for rooms with `relay_via: "server"` (ws_relay.rs).
+    pub ws_relay: ws_relay::RelayHub,
     /// Discord logins in flight, keyed by the pairing code the launcher polls.
     pub discord_logins: discord_auth::LoginStore,
     /// One-shot nonces for device challenge-response.

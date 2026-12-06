@@ -64,6 +64,9 @@
  *                        the dead zone) the camera moves per frame (0.20;
  *                        0.35 without framing; 1 = locked).
  *   NHL94_VIEW_FRAMING=0  the old centred camera (target + LOOKAHEAD).
+ *   NHL94_VIEW_CORRECT=0  no smoothing of rollback corrections (CORRECTION);
+ *                        _DECAY=<f> (0.6), _STEP=<px/tick> (2), _MAX=<px> (64),
+ *                        _TRACE=1|2, _TEST=<tick>:<obj>:<dx>:<dy> (offline check).
  *   NHL94_VIEW_ANCHOR=<f>  own player f x view height below the centre
  *                        (0.20); goalies 0.33.
  *   NHL94_VIEW_PUCKBIAS=<f> lean toward the puck (0.45; goalies 0.30, only
@@ -120,6 +123,9 @@
 #include "nhl94_tags.h"
 #include "video/genesis_dac.h"
 #include "video/genesis_machine.h"
+#if GENESIS_HAS_RECOMP_NET
+#include "netplay/genesis_netplay.h"
+#endif
 
 /* ---- ROM / RAM facts used here (see nhl94_ram.h / VIEW_RESEARCH.md) ---- */
 #define HOOK_SETVIDEO_JMP   0x007998u   /* DoGameFrame: jmp setvideo */
@@ -164,6 +170,16 @@ typedef struct {
     int    fallback;        /* last frame used the puck fallback */
     unsigned fallback_logs;
     int    shown;           /* the previous round presented the view's own picture (live or held) */
+    /* Correction smoothing (CORRECTION below): world-space draw offsets and
+     * the true positions this view's last built frame had. */
+    int      corr_valid;     /* last_* hold the previous round's frame */
+    uint32_t last_tick;      /* tick whose logic built that frame */
+    uint32_t last_corr;      /* genesis_netplay_corrections() then */
+    double   lastx[16], lasty[16];
+    double   offx[16], offy[16];
+    int      puck_att;       /* skater the puck's offset follows, -1 none */
+    double   dvx[16], dvy[16], tvx[16], tvy[16];   /* trace: last drawn / true motion */
+    int      dv_ok;
 } ViewState;
 
 /* The view's last complete picture (see HOLD below). */
@@ -188,6 +204,7 @@ static int       s_built_sub;    /* sub-tick whose setvideo completed the view's
 static int       s_upload_sub;   /* sub-tick whose vblank uploaded it (DumpSprites) */
 static int       s_round_good;   /* this round's grabbed frame is the view's own, complete */
 static int       s_hold;         /* this round presents the held picture (HOLD) */
+static uint32_t  s_round_tick;   /* tick the round's picture belongs to (multiview image tick) */
 /* What apply_view put in the clone, re-applied every time the game reaches
  * setvideo again inside the same view's speculative ticks (see hook). */
 static int       s_app_hpos, s_app_vpos, s_app_flip;
@@ -201,6 +218,12 @@ static int       s_framing = 1;   /* NHL94_VIEW_FRAMING=0: the old centred camer
 static double    s_anchor = 0.20; /* NHL94_VIEW_ANCHOR: own player this fraction of H below centre */
 static double    s_puckbias = 0.45; /* NHL94_VIEW_PUCKBIAS: lean toward the puck (0..1) */
 static double    s_deadzone = 8;  /* NHL94_VIEW_DEADZONE: px (x uses 3x) */
+static int       s_correct = 1;   /* NHL94_VIEW_CORRECT=0: no correction smoothing */
+static double    s_corr_decay = 0.6;  /* NHL94_VIEW_CORRECT_DECAY: offset kept per tick */
+static double    s_corr_max = 64;     /* NHL94_VIEW_CORRECT_MAX: px; a bigger jump is shown as one */
+static double    s_corr_step = 2.0;   /* NHL94_VIEW_CORRECT_STEP: px per tick the gap closes at most */
+static int       s_corr_trace;        /* NHL94_VIEW_CORRECT_TRACE=1: summary; 2: every correction */
+static int       s_corr_ungated;      /* NHL94_VIEW_CORRECT_UNGATED=1: measure every round (self-check) */
 static int       s_extra_cols;    /* zoom: extra columns per side (B1) */
 static int       s_zoom_cfg = -1; /* NHL94_VIEW_ZOOM in quarter steps (4 = 1x); -1 = default */
 static int       s_zoom_q = 4;    /* current zoom, quarter steps: 4, 5, 6, 8 */
@@ -288,6 +311,18 @@ static void load_config(void)
     const char *zm = getenv("NHL94_VIEW_ZOOM");
     s_zoom_env = zm && *zm;
     if (zm && *zm) { double z = atof(zm); s_zoom_cfg = z >= 1.0 && z <= 2.0 ? (int)lround(z * 4) : 4; }
+    const char *cr = getenv("NHL94_VIEW_CORRECT");
+    if (cr && *cr) s_correct = atoi(cr) != 0;
+    const char *cd = getenv("NHL94_VIEW_CORRECT_DECAY");
+    if (cd && *cd) { s_corr_decay = atof(cd); if (s_corr_decay < 0 || s_corr_decay >= 1) s_corr_decay = 0.6; }
+    const char *cm = getenv("NHL94_VIEW_CORRECT_MAX");
+    if (cm && *cm) s_corr_max = atof(cm);
+    const char *cs = getenv("NHL94_VIEW_CORRECT_STEP");
+    if (cs && *cs) { s_corr_step = atof(cs); if (s_corr_step <= 0) s_corr_step = 1e9; }
+    const char *ct = getenv("NHL94_VIEW_CORRECT_TRACE");
+    s_corr_trace = ct && *ct ? atoi(ct) : 0;
+    const char *cu = getenv("NHL94_VIEW_CORRECT_UNGATED");
+    s_corr_ungated = cu && atoi(cu) > 0;
     const char *dz = getenv("NHL94_VIEW_DEADZONE");
     if (dz && *dz) s_deadzone = atof(dz);
     const char *list = genesis_multiview_game_arg();
@@ -353,6 +388,12 @@ static void load_config(void)
 
 /* Views are on only when asked for: GENESIS_VIEWS / --views <n> (default
  * list), or an explicit list (its length). */
+int nhl94_view_team(int view_index)
+{
+    if (s_seatview || view_index < 0 || view_index >= s_ncfg) return -1;
+    return s_cfg[view_index].team;
+}
+
 int nhl94_view_default_count(void)
 {
     load_config();
@@ -453,6 +494,7 @@ void nhl94_view_prepare(int view_index, void *user)
         }
     }
     s_cur = view_index;
+    s_round_tick = genesis_sim_tick_count();
     s_round_good = 0;
     s_hold = 0;
     nhl94_tags_view_begin(view_index);
@@ -753,9 +795,9 @@ static int faceoff_box_compute(void)
 
 /* The faceoff sprites checkfo just wrote: the first entries of Satt. Same
  * count as its loop (frame table of FaceOffSprites). */
-static void faceoff_sprites_shift(void)
+static unsigned faceoff_sprites_shift(void)
 {
-    if (!faceoff_box_compute()) return;
+    if (!faceoff_box_compute()) return 0;
     uint32_t tab = ROM_FACEOFFSPRITES + (((uint32_t)rom16(ROM_FACEOFFSPRITES + 4) << 16) |
                                          rom16(ROM_FACEOFFSPRITES + 6));
     unsigned n = 0;
@@ -771,6 +813,7 @@ static void faceoff_sprites_shift(void)
         wr16(e, (uint16_t)((rd16(e) + s_fobox_dy) & 0x3FF));
         wr16(e + 6, (uint16_t)((rd16(e + 6) + s_fobox_dx) & 0x3FF));
     }
+    return n;
 }
 
 /* ---- HOLD: the picture through a stoppage (presentation only) ----
@@ -817,6 +860,20 @@ static int hold_candidate(int k)
     for (int i = 0; i < 64; i++)
         if (g_machine.vdp.cram[i] & 0x0EEEu) return 0;
     return 1;
+}
+
+/* GameSpec.view_display_needs_tick, asked after the undrawn sub-ticks.
+ * The displaying sub-tick runs in full when its own work reaches the
+ * picture: the hook has not fired yet (a menu or a lag frame: it may still
+ * fire and turn the frame into the view's own, or the game draws a canonical
+ * frame from its logic), or a held picture is faded to the CRAM after that
+ * tick, whose vb2 steps the fade. */
+int nhl94_view_display_needs_tick(int view_index, void *user)
+{
+    (void)user;
+    if (!s_applied) return 1;
+    if (!hold_candidate(view_index)) return 0;
+    return vbint() == VBL_FADE || s_held[view_index].n > 0;
 }
 
 static void hold_store(HeldImage *hd, const uint32_t *px, int w, int h, int stride)
@@ -872,8 +929,10 @@ static void hold_paste(const HeldImage *hd, uint32_t *px, int stride)
 }
 
 /* GameSpec.present_overlay: the views' HOLD, then the name tags. */
+static void ip_finalize(int k);
 void nhl94_view_present_overlay(uint32_t *pixels, int w, int h, int stride, int view_index)
 {
+    if (view_index >= 0 && view_index == s_cur) ip_finalize(view_index);
     if (pixels && view_index >= 0 && view_index < GENESIS_MULTIVIEW_MAX && view_index == s_cur) {
         HeldImage *hd = &s_held[view_index];
         ViewState *st = &s_st[view_index];
@@ -1017,6 +1076,198 @@ static void frame_camera(ViewState *st, const ViewCfg *c, const ViewCfg *follow,
     *hpos_out = hpos; *vpos_out = vpos;
 }
 
+/* ---- CORRECTION: draw-side smoothing of rollback corrections ----
+ * Online, a remote input that arrives after its tick was predicted rolls the
+ * simulation back; the corrected timeline can put a skater a few pixels from
+ * where the last frame drew him, and the picture jumps. Each view round
+ * builds the frame of tick T (this hook, sub-tick 0). The previous round
+ * drew tick T-1's frame; the game keeps every object's position before
+ * this tick's move (OldXpos/OldYpos, set for all 16 objects at the top of the
+ * move loop, logic94.asm:52), which is tick T-1's position on the CURRENT
+ * timeline. So the correction of object i is exactly
+ *     E = drawn position at T-1 (old timeline) - OldPos at T (current one),
+ * zero for every object a rollback did not move. The view then draws the
+ * object at its true position + offset, offset = offset * decay + E per
+ * tick: the first corrected frame continues the old motion, and the gap
+ * closes over 4-6 frames (decay 0.6). Only the picture: the offset is
+ * written into the discarded clone after this frame's logic (setvideo,
+ * pad stars and name tags all follow it), the simulation never sees it.
+ * Not for the view's own player (own input is never mispredicted); the
+ * puck follows a smoothed skater only while it moves with him (carried),
+ * otherwise a corrected puck jumps (a sliding puck reads worse). A jump
+ * past CORRECT_MAX px (faceoff placement, line change) is shown as is. */
+static struct {
+    unsigned long long rounds, gated, corrected_obj, corr_rounds, snaps;
+    unsigned long long jerk_true, jerk_drawn, measured;
+    double sum_e, max_e;
+} s_cs;
+static void corr_summary(void)
+{
+    fprintf(stderr, "nhl94_view: correction summary rounds=%llu gated=%llu corr_rounds=%llu objects=%llu "
+            "snaps=%llu mean_px=%.2f max_px=%.1f | jerks>3px true=%llu drawn=%llu of %llu object-ticks\n",
+            s_cs.rounds, s_cs.gated, s_cs.corr_rounds, s_cs.corrected_obj, s_cs.snaps,
+            s_cs.corrected_obj ? s_cs.sum_e / (double)s_cs.corrected_obj : 0.0, s_cs.max_e,
+            s_cs.jerk_true, s_cs.jerk_drawn, s_cs.measured);
+}
+static double fix16(uint32_t a) { return (double)rds16(a) + (double)rd16(a + 2u) / 65536.0; }
+
+/* The current timeline: every object's position after each tick's logic, as
+ * the authoritative ticks reach setvideo -- live and rollback replays alike,
+ * so a replay overwrites what it corrected. Indexed by tick & 63. */
+#define TL_N 64
+static struct { uint32_t tick; int valid; double x[16], y[16]; } s_tl[TL_N];
+static void corr_record_timeline(void)
+{
+    uint32_t t = genesis_sim_tick_count();
+    unsigned j = t & (TL_N - 1);
+    s_tl[j].tick = t; s_tl[j].valid = 1;
+    for (int i = 0; i < 16; i++) {
+        uint32_t b = NHL94_SC_ADDR(i);
+        s_tl[j].x[i] = fix16(b + NHL94_OFF_XPOS);
+        s_tl[j].y[i] = fix16(b + NHL94_OFF_YPOS);
+    }
+}
+
+static void corr_reset(ViewState *st)
+{
+    st->corr_valid = 0;
+    st->dv_ok = 0;
+    st->puck_att = -1;
+    memset(st->offx, 0, sizeof st->offx);
+    memset(st->offy, 0, sizeof st->offy);
+}
+
+/* Called from apply_view (first hook hit of a round), after the camera, before
+ * the mirror: positions are the world's. own = the view's player, or -1. */
+static void corr_apply(ViewState *st, int own)
+{
+    enum { N = 12, PUCK = NHL94_SC_PUCK, SHADOW = NHL94_SC_PUCK_SHADOW };
+    if (!s_correct) return;
+    if (!st->corr_valid) st->puck_att = -1;
+    static int registered;
+    if (s_corr_trace && !registered++) atexit(corr_summary);
+    uint32_t tick = genesis_sim_tick_count();
+    uint32_t corr = 0;
+#if GENESIS_HAS_RECOMP_NET
+    corr = genesis_netplay_corrections();
+#endif
+    double tx[16], ty[16];
+    for (int i = 0; i < 16; i++) {
+        uint32_t b = NHL94_SC_ADDR(i);
+        tx[i] = fix16(b + NHL94_OFF_XPOS);
+        ty[i] = fix16(b + NHL94_OFF_YPOS);
+    }
+    s_cs.rounds++;
+    /* The frame drawn last (tick D = last_tick) vs tick D on the current
+     * timeline: exactly zero unless a replay since then moved the object. */
+    uint32_t D = st->last_tick;
+    unsigned jd = D & (TL_N - 1);
+    int have_d = st->corr_valid && tick > D && tick - D < TL_N / 2 && s_tl[jd].valid && s_tl[jd].tick == D;
+    int dt1 = have_d && tick == D + 1u;
+    int timeline = corr != st->last_corr || s_corr_ungated;
+    double decay = s_corr_decay;
+    if (st->corr_valid && tick > st->last_tick)
+        for (uint32_t d = 1; d < tick - st->last_tick && d < 8; d++) decay *= s_corr_decay;
+    double ex[16] = { 0 }, ey[16] = { 0 }, pox_[16], poy_[16];
+    for (int i = 0; i < 16; i++) { pox_[i] = st->offx[i]; poy_[i] = st->offy[i]; }
+    int any = 0;
+    if (have_d && timeline) {
+        s_cs.gated++;
+        for (int i = 0; i < 16; i++) {
+            if (i == 12 || i == 13 || i == SHADOW) continue;
+            ex[i] = st->lastx[i] - s_tl[jd].x[i];
+            ey[i] = st->lasty[i] - s_tl[jd].y[i];
+            double e = sqrt(ex[i] * ex[i] + ey[i] * ey[i]);
+            if (e < 0.5) { ex[i] = ey[i] = 0; continue; }
+            any = 1;
+            if (s_corr_trace > 1)
+                fprintf(stderr, "nhl94_view: correction t=%u obj=%d e=(%.1f,%.1f)%s\n", tick, i, ex[i], ey[i],
+                        i == own ? " own" : i == PUCK ? " puck" : "");
+        }
+        if (any) s_cs.corr_rounds++;
+    }
+    /* NHL94_VIEW_CORRECT_TEST=<tick>:<obj>:<dx>:<dy>: a made-up correction
+     * (offline check of the drawing path: sprite, pad star and tag move as one) */
+    {
+        static int parsed; static unsigned tt; static int to, tdx, tdy;
+        if (!parsed++) { const char *v = getenv("NHL94_VIEW_CORRECT_TEST");
+            if (!v || sscanf(v, "%u:%d:%d:%d", &tt, &to, &tdx, &tdy) != 4) tt = 0; }
+        if (tt && tick == tt && to >= 0 && to < 16) { ex[to] += tdx; ey[to] += tdy; s_cs.corr_rounds++; }
+    }
+    /* skaters and goalies */
+    double steps = st->corr_valid && tick > st->last_tick ? (double)(tick - st->last_tick) : 1.0;
+    for (int i = 0; i < N; i++) {
+        /* close the gap: keep `decay` of it per tick, but move the drawn
+         * skater by at most CORRECT_STEP px per tick doing so (a big
+         * correction closing fast would be a jerk of its own) */
+        double m = hypot(st->offx[i], st->offy[i]);
+        if (m > 0) {
+            double keep = m * decay, cut = m - keep, capc = s_corr_step * steps;
+            if (cut > capc) keep = m - capc;
+            if (keep < 0) keep = 0;
+            st->offx[i] *= keep / m; st->offy[i] *= keep / m;
+        }
+        if (i == own) { st->offx[i] = st->offy[i] = 0; continue; }
+        if (ex[i] != 0 || ey[i] != 0) {
+            double e = sqrt(ex[i] * ex[i] + ey[i] * ey[i]);
+            s_cs.corrected_obj++; s_cs.sum_e += e; if (e > s_cs.max_e) s_cs.max_e = e;
+            if (e > s_corr_max) { st->offx[i] = st->offy[i] = 0; s_cs.snaps++; continue; }
+            st->offx[i] += ex[i]; st->offy[i] += ey[i];
+        }
+        if (fabs(st->offx[i]) < 0.5 && fabs(st->offy[i]) < 0.5) st->offx[i] = st->offy[i] = 0;
+    }
+    /* the puck: with its carrier, or not at all */
+    if (ex[PUCK] != 0 || ey[PUCK] != 0) {
+        st->puck_att = -1;
+        for (int i = 0; i < N; i++) {
+            if (i == own) continue;
+            double dx = tx[i] - tx[PUCK], dy = ty[i] - ty[PUCK];
+            if (fabs(ex[i] - ex[PUCK]) < 2 && fabs(ey[i] - ey[PUCK]) < 2 && dx * dx + dy * dy < 24 * 24)
+                st->puck_att = i;
+        }
+    }
+    if (st->puck_att >= 0) {
+        int a = st->puck_att;
+        double dx = tx[a] - tx[PUCK], dy = ty[a] - ty[PUCK];
+        if ((st->offx[a] == 0 && st->offy[a] == 0) || dx * dx + dy * dy >= 24 * 24) st->puck_att = -1;
+    }
+    double pox = st->puck_att >= 0 ? st->offx[st->puck_att] : 0, poy = st->puck_att >= 0 ? st->offy[st->puck_att] : 0;
+    st->offx[PUCK] = st->offx[SHADOW] = pox;
+    st->offy[PUCK] = st->offy[SHADOW] = poy;
+
+    /* trace: a "jerk" is a change of an object's on-screen motion by more
+     * than 3 px from one tick to the next, of the true (unsmoothed) and of
+     * the drawn positions. Skaters and goalies other than the own player. */
+    if (s_corr_trace) {
+        int ok = dt1;
+        for (int i = 0; i < N; i++) {
+            double tvx = tx[i] - st->lastx[i], tvy = ty[i] - st->lasty[i];
+            double dvx = tvx + lround(st->offx[i]) - lround(pox_[i]), dvy = tvy + lround(st->offy[i]) - lround(poy_[i]);
+            if (ok && st->dv_ok && i != own && rds16(NHL94_SC_ADDR(i) + NHL94_OFF_ZPOS) >= 0) {
+                s_cs.measured++;
+                if (hypot(tvx - st->tvx[i], tvy - st->tvy[i]) > 3) s_cs.jerk_true++;
+                if (hypot(dvx - st->dvx[i], dvy - st->dvy[i]) > 3) s_cs.jerk_drawn++;
+            }
+            st->tvx[i] = tvx; st->tvy[i] = tvy; st->dvx[i] = dvx; st->dvy[i] = dvy;
+        }
+        st->dv_ok = ok;
+    }
+    /* remember the true frame, then draw it offset */
+    for (int i = 0; i < 16; i++) { st->lastx[i] = tx[i]; st->lasty[i] = ty[i]; }
+    st->last_tick = tick; st->last_corr = corr; st->corr_valid = 1;
+    int moved = 0;
+    for (int i = 0; i < 16; i++) {
+        int ox = (int)lround(st->offx[i]), oy = (int)lround(st->offy[i]);
+        if (!ox && !oy) continue;
+        uint32_t b = NHL94_SC_ADDR(i);
+        if (rds16(b + NHL94_OFF_ZPOS) < 0) continue;   /* hidden */
+        wr16(b + NHL94_OFF_XPOS, (uint16_t)(rds16(b + NHL94_OFF_XPOS) + ox));
+        wr16(b + NHL94_OFF_YPOS, (uint16_t)(rds16(b + NHL94_OFF_YPOS) + oy));
+        moved = 1;
+    }
+    if (moved) spr_sort();
+}
+
 static int apply_view(int k)
 {
     ViewState *st = &s_st[k];
@@ -1024,7 +1275,7 @@ static int apply_view(int k)
     uint16_t gmode = rd16(NHL94_GMODE), sflags = rd16(NHL94_SFLAGS), sflags2 = rd16(NHL94_SFLAGS2);
     /* Own-seat view in a Classic session (the launcher mode or the host's
      * changed after the view count was fixed): the canonical image. */
-    if (s_seatview && nhl94_seats_count() == 0) { st->have = 0; s_extra_cols = s_extra_rows = 0; return 0; }
+    if (s_seatview && nhl94_seats_count() == 0) { st->have = 0; corr_reset(st); s_extra_cols = s_extra_rows = 0; return 0; }
     /* Highlights of other games, the horizontal scoreboard rink, replay and
      * pause: show the canonical image. */
     if ((gmode & NHL94_GMODE_HL_W) || (sflags & (SFLAGS_HOR_W | SFLAGS_PAUSE_W)) ||
@@ -1032,6 +1283,7 @@ static int apply_view(int k)
         if (s_trace) fprintf(stderr, "nhl94_view: v%d canonical (gmode=%04X sflags=%04X sflags2=%04X)\n",
                              k, gmode, sflags, sflags2);
         st->have = 0;
+        corr_reset(st);
         s_extra_cols = s_extra_rows = 0;
         return 0;
     }
@@ -1053,6 +1305,14 @@ static int apply_view(int k)
     s_extra_rows = zoom_rows(view_zoom());
     if (s_extra_rows && !set_tall_planes()) s_extra_rows = 0;
     frame_camera(st, c, &follow, sc, flip, sgn, &hpos, &vpos);
+    {
+        int own_fb = 0, own = -1;
+        if (c->role != ROLE_PUCK) {
+            own = s_follow_puck ? find_target(c, &own_fb) : sc;
+            if (s_follow_puck ? own_fb : fell_back) own = -1;
+        }
+        corr_apply(st, own);
+    }
     if (flip && !load_reverse_rink_tiles()) {
         static int warned;
         if (!warned++) fprintf(stderr, "nhl94_view: rink tile sets not as expected -- no mirror\n");
@@ -1119,6 +1379,196 @@ static void marker_to_front(void)
     }
 }
 
+/* ---- HIGH-REFRESH PICTURES (SMOOTH_PLAY_PLAN.md lever F) ----
+ * On a 120/144 Hz display the engine draws extra view pictures between two
+ * rounds from a saved copy of the view's VDP (multiview.h): no game code
+ * runs. Here, each round records what its picture was built from (at the
+ * list's bset #dfok): every object's position, the camera, the scroll
+ * words and the VRAM tile base (VRchar) of the 16 sort objects and the 7
+ * pads. For a picture `t` ticks from the latest one, the copy's sprites are
+ * moved by f = t (between the previous and the latest picture) or t / gap
+ * (ahead of it) of each object's last move, and plane B's scroll by the
+ * camera's. A sprite belongs to the object whose VRchar range holds its
+ * tile; a pad's sprites follow the skater it marks; anything else is fixed
+ * on the ice (moves with the camera), except the faceoff close-up, fixed on
+ * the screen. Refused (the latest picture is shown): a held or canonical
+ * round, a turn, a zoom change, a camera jump, scroll words not as
+ * recorded. Name tags move with their skater (nhl94_tags_present_overlay_
+ * shifted). Presentation only: host records, the copy, nothing else. */
+#define IP_OBJ    (NHL94_SC_COUNT + 7)
+#define IP_FO_MAX 24
+#define IP_JUMP   24      /* px per tick: a bigger move is a jump, not motion */
+#define IP_AHEAD  8       /* px: most a prediction moves anything */
+#define IP_CAM    8       /* px: most the camera moves (the rink rows the view loaded reach 8 px past it) */
+typedef struct {
+    uint32_t tick;
+    int      have, good;
+    int      hpos, vpos, flip, cols, rows;
+    int16_t  hscroll, vscroll;
+    int16_t  x[IP_OBJ], y[IP_OBJ];   /* x = X, y = -(Y + Z + Z/2): find3d's screen directions */
+    uint16_t vrc[IP_OBJ];
+    int8_t   follow[IP_OBJ];          /* a pad: the sort object it marks, else -1 */
+    int      nfo;
+    uint16_t fo_tile[IP_FO_MAX];      /* the faceoff close-up's sprite tiles */
+} IpRec;
+static IpRec    s_ip[GENESIS_MULTIVIEW_MAX][2];   /* [0] the latest round, [1] the one before */
+static int      s_ip_sdx[IP_OBJ], s_ip_sdy[IP_OBJ];  /* the last edit's screen shifts */
+static int      s_ip_trace = -1;                     /* NHL94_VIEW_INTERP_TRACE=1 */
+static unsigned long long s_ip_why[8];
+
+static int iround(double v) { return (int)lround(v); }
+
+/* At the dfok of the list the view presents, after faceoff_sprites_shift and
+ * before marker_to_front (the faceoff sprites are still Satt's first). */
+static void ip_record(int k, unsigned nfo)
+{
+    if (k < 0 || k >= GENESIS_MULTIVIEW_MAX || genesis_multiview_interp_mode() == GENESIS_VIEW_INTERP_OFF) return;
+    if (s_ip[k][0].have && s_ip[k][0].tick != s_round_tick) s_ip[k][1] = s_ip[k][0];
+    IpRec *r = &s_ip[k][0];
+    memset(r, 0, sizeof *r);
+    r->tick = s_round_tick;
+    r->have = 1;
+    r->hpos = rds16(NHL94_HPOS); r->vpos = rds16(NHL94_VPOS);
+    r->flip = s_app_flip; r->cols = s_extra_cols; r->rows = s_extra_rows;
+    r->hscroll = rds16(NHL94_HSCROLL); r->vscroll = rds16(NHL94_VSCROLL);
+    for (int i = 0; i < NHL94_SC_COUNT; i++) {
+        uint32_t b = NHL94_SC_ADDR(i);
+        int16_t z = rds16(b + NHL94_OFF_ZPOS);
+        r->x[i] = rds16(b + NHL94_OFF_XPOS);
+        r->y[i] = (int16_t)-(rds16(b + NHL94_OFF_YPOS) + z + (z >> 1));
+        r->vrc[i] = rd16(b + NHL94_OFF_VRCHAR) & 0x7FFu;
+        r->follow[i] = -1;
+    }
+    for (int p = 0; p < 7; p++) {
+        int i = NHL94_SC_COUNT + p;
+        uint32_t b = PADS + (uint32_t)p * FFOSIZE;
+        int px = rds16(b + NHL94_OFF_XPOS), py = rds16(b + NHL94_OFF_YPOS);
+        r->vrc[i] = rd16(b + NHL94_OFF_VRCHAR) & 0x7FFu;
+        r->follow[i] = -1;
+        /* the pad sits on its skater (unmirrored: the turn leaves pads alone) */
+        int best = -1, bd = 3;
+        for (int o = 0; o < 12; o++) {
+            uint32_t ob = NHL94_SC_ADDR(o);
+            int ox = rds16(ob + NHL94_OFF_XPOS), oy = rds16(ob + NHL94_OFF_YPOS);
+            if (r->flip) { ox = -ox; oy = -oy; }
+            int d = abs(ox - px) + abs(oy - py);
+            if (d < bd) { bd = d; best = o; }
+        }
+        r->follow[i] = (int8_t)best;
+    }
+    unsigned total = rd16(NHL94_SATTSIZE) / 4u;
+    if (nfo > total) nfo = total;
+    if (nfo > IP_FO_MAX) nfo = IP_FO_MAX;
+    for (unsigned i = 0; i < nfo; i++) r->fo_tile[i] = rd16(NHL94_SATT + i * 8u + 4u) & 0x7FFu;
+    r->nfo = (int)nfo;
+}
+
+/* GameSpec.present_overlay, after the round's grab: was it the view's own,
+ * complete picture? */
+static void ip_finalize(int k)
+{
+    if (k < 0 || k >= GENESIS_MULTIVIEW_MAX) return;
+    IpRec *r = &s_ip[k][0];
+    if (r->have && r->tick == s_round_tick) r->good = s_round_good && !s_hold;
+}
+
+static int ip_owner(const IpRec *r, unsigned tile)
+{
+    int best = -1;
+    unsigned bv = 0;
+    for (int i = 0; i < IP_OBJ; i++) {
+        unsigned v = r->vrc[i];
+        if (v && v <= tile && (best < 0 || v > bv)) { best = i; bv = v; }
+    }
+    if (best < 0 || tile - bv >= 0x14u) return -1;   /* past any object's tiles */
+    return best;
+}
+
+static int ip_refuse(int why) { if (why >= 0 && why < 8) s_ip_why[why]++; return 0; }
+
+static void ip_summary(void)
+{
+    fprintf(stderr, "nhl94_view: interp refused: not_good=%llu same=%llu no_prev=%llu shape=%llu jump=%llu scroll=%llu\n",
+            s_ip_why[0], s_ip_why[1], s_ip_why[2], s_ip_why[3], s_ip_why[4], s_ip_why[5]);
+}
+
+int nhl94_view_interp_edit(int k, void *user, double t, uint32_t tick, struct GVDP *v)
+{
+    (void)user;
+    if (s_ip_trace < 0) {
+        const char *e = getenv("NHL94_VIEW_INTERP_TRACE");
+        s_ip_trace = e && atoi(e) > 0;
+        if (s_ip_trace) atexit(ip_summary);
+    }
+    if (k < 0 || k >= GENESIS_MULTIVIEW_MAX) return 0;
+    const IpRec *b = &s_ip[k][0], *a = &s_ip[k][1];
+    if (!b->have || !b->good || b->tick != tick) return ip_refuse(0);
+    if (fabs(t) < 1e-4) return ip_refuse(1);
+    if (!a->have || !a->good || a->tick >= b->tick || b->tick - a->tick > 2) return ip_refuse(2);
+    if (a->flip != b->flip || a->cols != b->cols || a->rows != b->rows) return ip_refuse(3);
+    if (abs(b->hpos - a->hpos) > IP_JUMP || abs(b->vpos - a->vpos) > IP_JUMP) return ip_refuse(4);
+    const double f = t < 0 ? (t < -1 ? -1 : t) : t / (double)(b->tick - a->tick);
+    /* plane B: full-screen scroll, the words setvideo set (VRAM $FC02, VSRAM 1) */
+    if ((v->reg[0x0B] & 0x07) != 0) return ip_refuse(5);
+    uint16_t hb = (uint16_t)((v->reg[0x0D] & 0x3F) << 10);
+    uint16_t hs = (uint16_t)((v->vram[(uint16_t)(hb + 2)] << 8) | v->vram[(uint16_t)(hb + 3)]);
+    if ((hs & 0x3FF) != ((uint16_t)b->hscroll & 0x3FF) || (v->vsram[1] & 0x3FF) != ((uint16_t)b->vscroll & 0x3FF))
+        return ip_refuse(5);
+    int cx = iround(f * (b->hpos - a->hpos)), cy = iround(f * (b->vpos - a->vpos));
+    if (cx > IP_CAM) cx = IP_CAM; else if (cx < -IP_CAM) cx = -IP_CAM;
+    if (cy > IP_CAM) cy = IP_CAM; else if (cy < -IP_CAM) cy = -IP_CAM;
+    hs = (uint16_t)((hs & ~0x3FFu) | ((hs - cx) & 0x3FFu));        /* Hscroll = -64 - Hpos */
+    v->vram[(uint16_t)(hb + 2)] = (uint8_t)(hs >> 8); v->vram[(uint16_t)(hb + 3)] = (uint8_t)hs;
+    v->vsram[1] = (uint16_t)((v->vsram[1] - cy) & 0x3FFu);         /* Vscroll = -Vpos */
+    /* objects: screen x = X - Hpos + c, screen y = y + Vpos + c */
+    for (int i = 0; i < IP_OBJ; i++) {
+        int dx = b->x[i] - a->x[i], dy = b->y[i] - a->y[i], wx = 0, wy = 0;
+        if (i < NHL94_SC_COUNT && abs(dx) <= IP_JUMP && abs(dy) <= IP_JUMP) {
+            wx = iround(f * dx); wy = iround(f * dy);
+            if (f > 0) {
+                if (wx > IP_AHEAD) wx = IP_AHEAD; else if (wx < -IP_AHEAD) wx = -IP_AHEAD;
+                if (wy > IP_AHEAD) wy = IP_AHEAD; else if (wy < -IP_AHEAD) wy = -IP_AHEAD;
+            }
+        }
+        s_ip_sdx[i] = wx - cx; s_ip_sdy[i] = wy + cy;
+    }
+    for (int i = NHL94_SC_COUNT; i < IP_OBJ; i++)
+        if (b->follow[i] >= 0) { s_ip_sdx[i] = s_ip_sdx[b->follow[i]]; s_ip_sdy[i] = s_ip_sdy[b->follow[i]]; }
+    /* the sprite table, in link order */
+    uint16_t sat = (uint16_t)((v->reg[0x05] & 0x7F) << 9);
+    int max = (v->reg[0x0C] & 0x01) ? 80 : 64, link = 0;
+    for (int n = 0; n < max; n++) {
+        uint16_t e = (uint16_t)(sat + link * 8);
+        uint16_t yw = (uint16_t)((v->vram[e] << 8) | v->vram[(uint16_t)(e + 1)]);
+        unsigned tile = (((unsigned)v->vram[(uint16_t)(e + 4)] << 8) | v->vram[(uint16_t)(e + 5)]) & 0x7FFu;
+        uint16_t xw = (uint16_t)((v->vram[(uint16_t)(e + 6)] << 8) | v->vram[(uint16_t)(e + 7)]);
+        int sdx = -cx, sdy = cy, fixed = 0;
+        for (int j = 0; j < b->nfo; j++) if (b->fo_tile[j] == tile) { fixed = 1; break; }
+        int o = fixed ? -1 : ip_owner(b, tile);
+        if (o >= 0) { sdx = s_ip_sdx[o]; sdy = s_ip_sdy[o]; }
+        if (fixed) sdx = sdy = 0;
+        if ((xw & 0x3FF) != 0 && (sdx || sdy)) {           /* x = 0 masks: leave it */
+            uint16_t nx = (uint16_t)((xw + sdx) & 0x3FF);
+            if (!nx) nx = 1;
+            xw = (uint16_t)((xw & ~0x3FFu) | nx);
+            yw = (uint16_t)((yw & ~0x3FFu) | ((yw + sdy) & 0x3FFu));
+            v->vram[e] = (uint8_t)(yw >> 8); v->vram[(uint16_t)(e + 1)] = (uint8_t)yw;
+            v->vram[(uint16_t)(e + 6)] = (uint8_t)(xw >> 8); v->vram[(uint16_t)(e + 7)] = (uint8_t)xw;
+        }
+        link = v->vram[(uint16_t)(e + 3)] & 0x7F;
+        if (!link) break;
+    }
+    if (s_ip_trace > 1)
+        fprintf(stderr, "nhl94_view: interp v%d tick=%u t=%.3f f=%.3f cam=(%d,%d)\n", k, tick, t, f, cx, cy);
+    return 1;
+}
+
+void nhl94_view_interp_overlay(uint32_t *pixels, int w, int h, int stride, int view_index, double t)
+{
+    (void)t;
+    nhl94_tags_present_overlay_shifted(pixels, w, h, stride, view_index, s_ip_sdx, s_ip_sdy, NHL94_SC_COUNT);
+}
+
 int nhl94_view_instruction_hook(uint32_t pc)
 {
     if (!genesis_multiview_speculating() || s_cur < 0) {
@@ -1127,6 +1577,7 @@ int nhl94_view_instruction_hook(uint32_t pc)
                 fprintf(stderr, "nhl94_view: hook tick=%u line=%u main\n",
                         genesis_sim_tick_count(), (unsigned)g_machine.vdp.scanline);
             nhl94_tags_main_hook();   /* presentation only: reads RAM into host statics */
+            if (s_correct) corr_record_timeline();   /* likewise (CORRECTION) */
         }
         return 0;
     }
@@ -1164,8 +1615,10 @@ int nhl94_view_instruction_hook(uint32_t pc)
         break;
     case HOOK_SETVIDEO_DFOK:
         if (s_changed) {
-            if (s_built_sub < 0) s_built_sub = sub;
-            faceoff_sprites_shift();           /* before the marker re-orders the list */
+            int first = s_built_sub < 0;
+            if (first) s_built_sub = sub;
+            unsigned nfo = faceoff_sprites_shift();   /* before the marker re-orders the list */
+            if (first) ip_record(s_cur, nfo);
             if (s_marker) marker_to_front();   /* every list this view completes */
         }
         break;

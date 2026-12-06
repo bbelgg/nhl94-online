@@ -262,7 +262,7 @@ static const char *rb_skip_section(void)
     return v;
 }
 
-static int rb_load_impl(const void *src, size_t len, int tracked)
+static int rb_load_impl(const void *src, size_t len, int tracked, int keep_exec)
 {
     size_t off[RB_NSEC], sl[RB_NSEC];
     const uint8_t *b = (const uint8_t *)src;
@@ -277,6 +277,7 @@ static int rb_load_impl(const void *src, size_t len, int tracked)
     for (size_t i = 0; i < RB_NSEC; i++) {
         if (sl[i] == 0 && k_sections[i].save(NULL, 0) == 0) continue;   /* empty game */
         if (skip && !strcmp(skip, k_sections[i].name)) continue;
+        if (keep_exec && k_sections[i].part == GENESIS_RB_PART_EXEC) continue;
         if (!k_sections[i].load(b + off[i], sl[i])) {
             fprintf(stderr, "[rb_state] load: section %s rejected (%zu bytes)\n",
                     k_sections[i].name, sl[i]);
@@ -293,12 +294,19 @@ static int rb_load_impl(const void *src, size_t len, int tracked)
     return 1;
 }
 
-int genesis_rb_load(const void *src, size_t len) { return rb_load_impl(src, len, 1); }
+int genesis_rb_load(const void *src, size_t len) { return rb_load_impl(src, len, 1, 0); }
+
+/* Netplay desync repair: every section but exec from ANOTHER process's blob
+ * of the same build (the pointer-free digest surface, see
+ * genesis_rb_replay_parts); exec stays this process's own. The caller must
+ * first have loaded its own snapshot of the same tick and checked that both
+ * fibers stand at the same place (the address-free exec digest). */
+int genesis_rb_load_portable(const void *src, size_t len) { return rb_load_impl(src, len, 1, 1); }
 
 /* Speculative views (multiview.c): restore a genesis_rb_save_untracked blob
  * with no feedback-replay checkpoint row and no presentation reset. The
  * presented timeline never sees that the machine left it. */
-int genesis_rb_load_untracked(const void *src, size_t len) { return rb_load_impl(src, len, 0); }
+int genesis_rb_load_untracked(const void *src, size_t len) { return rb_load_impl(src, len, 0, 0); }
 
 int genesis_rb_replay_parts(const void *blob,size_t len,const void *parts[4],size_t sizes[4])
 {

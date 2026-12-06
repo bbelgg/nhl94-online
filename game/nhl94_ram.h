@@ -157,6 +157,7 @@
 
 #define NHL94_DISFLAGS    0xFFBF78u  /* 0x0100 dfok: sprite list ready for vblank DMA [S] */
 #define NHL94_VBINT       0xFFB03Au  /* u32 vblank handler; 0x00015D9A in game [V] */
+#define NHL94_VBINT_GAME  0x00015D9Au /* VBlank (video94.asm:5): the on-ice handler [V] */
 #define NHL94_VCOUNT      0xFFB03Eu  /* u16 vblank counter [V] */
 #define NHL94_OLDVCOUNT   0xFFB040u  /* u16 Vcount at last game frame (d7 = Vcount-OldVcount) [V] */
 #define NHL94_RECBPR      0xFFB036u  /* u32 replay record pointer (replay buffer $FF0000..) [V] */
@@ -201,7 +202,9 @@
 #define NHL94_OPTPERLEN   0xFFD050u  /* 0 5min, 1 10min, 2 20min, 3 30s [S] */
 #define NHL94_OPTGOALIE   0xFFD052u
 #define NHL94_OPTPEN      0xFFD056u
-#define NHL94_OPTLINE     0xFFD058u  /* 0 = line changes on [V] */
+#define NHL94_OPTLINE     0xFFD058u  /* 0 = line changes on, 1 off, 2 auto (menu value) [V] */
+#define NHL94_ROM_OPT_STORE 0x0F7ABAu /* optsetup94.asm ChangeOption .set: move.w d3,0(a2,d7.w) (d7 = option*2) [V] */
+#define NHL94_OPT_LINE_OFS 0x10     /* d7 of the Line Changes row (OptLine - OptPlayMode) */
 #define NHL94_GOALIEMODE1 0xFFD05Au
 #define NHL94_GOALIEMODE2 0xFFD05Cu
 #define NHL94_DEMOFLAG    0xFFD064u

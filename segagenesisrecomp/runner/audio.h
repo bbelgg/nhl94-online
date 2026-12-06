@@ -52,6 +52,11 @@ void audio_set_extra_source(AudioExtraSource source);
  * FM is upsampled to PSG rate; PSG is expanded mono→stereo.
  * Volume divisors match the reference: PSG÷8, FM÷1.
  */
+/* Netplay catch-up: discard the sound of the next n ticks the host marks as
+ * surplus to wall clock (audio_mark_surplus_tick before each audio_flush). */
+void audio_discard_ticks(int n);
+void audio_mark_surplus_tick(int surplus);
+uint64_t audio_discarded_ticks(void);
 void audio_flush(uint32_t wall_frame, int realtime,
                  const int16_t *fm_buf,  size_t fm_frames,
                  const int16_t *psg_buf, size_t psg_frames);

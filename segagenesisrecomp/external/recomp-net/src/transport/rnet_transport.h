@@ -41,6 +41,8 @@ struct RNetTransport
      * before the process has finished reading its own configuration. */
     RNetNetSim *netsim;
     int netsim_probed;
+    /* RNET_TRANSPORT_WSRELAY: the link; hub_mode marks the host's end. */
+    struct RNetRelay *relay;
 };
 
 void rnet_transport_init(RNetTransport *t);
@@ -59,7 +61,13 @@ int rnet_transport_start_lan_hub(RNetTransport *t, const char *bind_hostport);
  * peer that connected after the hub started. */
 int rnet_transport_hub_rebind(RNetTransport *t, int from, int to);
 int rnet_transport_hub_add_ctx(RNetTransport *t, int slot, void *ctx);
+/* Relay link (recomp_net/relay.h). The relay fans out, so the host's end
+ * relays nothing itself; it still checks who a guest's datagram speaks for. */
+int rnet_transport_start_wsrelay(RNetTransport *t, const char *url, int is_host);
 int rnet_transport_send(RNetTransport *t, const rnet_u8 *buf, size_t len);
+/* Bytes accepted by send but still waiting for the wire (relay only; 0 for
+ * datagram modes, whose kernel/ICE queues are not ours to see). */
+size_t rnet_transport_tx_backlog(const RNetTransport *t);
 /* Returns bytes read, 0 if would-block/empty, -1 on hard error. */
 int rnet_transport_recv(RNetTransport *t, rnet_u8 *buf, size_t cap);
 /* Accept the source of the most recently received LAN datagram. */

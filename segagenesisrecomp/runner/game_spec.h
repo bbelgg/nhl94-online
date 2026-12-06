@@ -25,7 +25,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "game_video.h"
+#include "game_frame_data.h"
 struct RecompLauncherCModProvider;
+struct GVDP;
 
 /*
  * One per-game TCP debug command. The handler receives the request id
@@ -105,16 +107,6 @@ typedef struct GameSpec {
     const GameRomAlias *rom_aliases;
     size_t num_rom_aliases;
 
-    /* Tier-3 interpreter floor default for THIS game (0 = off). When on,
-     * every computed-dispatch miss executes CORRECTLY on the A7-neutral
-     * interpreter capsule instead of silently no-op'ing, and the executed
-     * subtree is written to floor_coverage.toml as [functions].extra leads for
-     * the next regen — the psxrecomp-style fallback + feedback loop. The
-     * GENESIS_FLOOR env var still overrides in either direction. Enable
-     * per game once validated (RKA: on; Sonics ship with full disasm
-     * coverage and keep it off so a miss stays a loud regression). */
-    int         tier3_floor_default;
-
     /* Run V-int/H-int handlers INTERLEAVED on the game fiber even when the
      * game is not parked at a recognized WaitForVBlank yield (0 = only when
      * parked; mid-run interrupts stay atomic). Required by games whose
@@ -153,6 +145,9 @@ typedef struct GameSpec {
      * cart). */
     uint32_t    sram_start;
     uint32_t    sram_end;
+    /* Optional existing shorter save image occupying the same low-address
+     * bytes; accepted only for titles with a verified legacy format. */
+    uint32_t    sram_legacy_size;
     /* Optional basename (no directory) for an incompatible local campaign.
      * Evaluated after launcher configuration; NULL preserves the ROM basename.
      * A game using this seam owns its SRAM import/export UI. */
@@ -289,6 +284,13 @@ typedef struct GameSpec {
      * stale captures. */
     uint16_t    frame_record_version;
 
+    /* Optional title-owned schema for decoded frame-history views. Names and
+     * scalar offsets describe fill_frame_record's native layout. Raw bytes
+     * remain available for titles without a schema. */
+    const char *frame_data_namespace;
+    const GameFrameField *frame_data_fields;
+    size_t num_frame_data_fields;
+
     /* ---- Debug-server commands ---- */
     /* Per-game TCP commands. The runner first checks built-in
      * commands (read_mem, frame_range, etc.); if no built-in matches
@@ -408,6 +410,33 @@ typedef struct GameSpec {
      * use this to swap interpreter execution for native execution
      * one function at a time during divergence hunting. NULL+0 is
      * legal and means "no overrides". */
+    /* Optional scene-specific override of state_boundary_at_frame_end.
+     * Appended so existing positional source initializers retain their fields. */
+    int (*state_boundary_needs_frame_end)(void);
+
+    /* Speculative views (multiview.h): the view's frame is complete in the
+     * VDP once a tick's vblank uploaded it, and the game's logic does not
+     * write the VDP before the next tick's raster. The engine then runs the
+     * view's ticks without drawing and replaces the displaying tick by a
+     * CPU-free draw of the VDP (machine_raster_frame): about one tick of
+     * work per view instead of view_ticks. view_ready is asked with the
+     * displaying sub-tick's index before the draw. GENESIS_VIEW_RASTER=0|1
+     * overrides. Appended; 0 = upstream. */
+    int view_display_raster;
+    /* Optional: asked (with that sub-tick's index) before a display raster.
+     * Nonzero runs the full displaying tick instead, for a frame whose
+     * presentation needs that tick's work, e.g. a held picture faded with
+     * the palette its vblank steps. NULL = rasters whenever possible. */
+    int (*view_display_needs_tick)(int view_index, void *user);
+    /* High-refresh view pictures (multiview.h, lever F). The view's picture
+     * of round `tick` is drawn again from a scratch copy of its VDP: move its
+     * sprites and scroll in `vdp` by `t` ticks of the last frame's motion
+     * (t < 0: back toward the previous picture; t > 0: ahead). Return 0 to
+     * show the picture as it is. Host records only: no guest memory. */
+    int  (*view_interp_edit)(int view_index, void *user, double t, uint32_t tick, struct GVDP *vdp);
+    /* The overlay for such a picture (present_overlay's job, at `t`).
+     * NULL = present_overlay. */
+    void (*view_interp_overlay)(uint32_t *pixels, int w, int h, int stride, int view_index, double t);
 } GameSpec;
 
 #define GAME_RESUME_PC_UNSUPPORTED UINT32_MAX

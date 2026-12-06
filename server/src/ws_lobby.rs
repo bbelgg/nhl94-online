@@ -30,7 +30,12 @@ use crate::AppState;
 /// Player seats per room. 12: NHL 94's position lock (6 a side); the client
 /// wire carries 16 (12 seats + MAX_SPECTATORS) since protocol v5.
 const MAX_SLOTS: usize = 12;
-const MAX_LOBBIES: usize = 64;
+/// Rooms open at once. 2: this server runs on a one-core VPS (about 1 GB
+/// free) that also runs each server-hosted room's headless match authority
+/// (one game sim per room, about 250 MB each), so the room count is the CPU
+/// and memory budget. A `create` past it is refused with
+/// `lobby_limit`; automatch requeues.
+const MAX_LOBBIES: usize = 2;
 
 /// Spectator seats a host may open, on top of the player seats.
 ///
@@ -278,6 +283,20 @@ struct HubInner {
     /// last signalled that room's host. A host may answer only a browser
     /// that probed it within `PROBE_GRANT_TTL`. See `handle_probe_signal`.
     probe_grants: HashMap<(String, String), Instant>,
+    /// The headless match authority this server spawned for a server-hosted
+    /// room, by lobby id. At most one per room (`spawn_host_child` stops the
+    /// old one first); `destroy_lobby` stops it. Kept outside `Lobby` because
+    /// `Lobby` is `Clone` and a child is not.
+    host_children: HashMap<String, HostChild>,
+}
+
+/// A running (or just exited) server-hosted room's child. The process itself
+/// is owned by `task`, which waits on it and logs its exit; `kill` asks that
+/// task to kill and reap it. One owner means kill-vs-exit cannot race on the
+/// `Child`.
+struct HostChild {
+    kill: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Clone, Default)]
@@ -289,6 +308,10 @@ pub struct WsLobbyHub {
     /// nothing but `hello` / `ping`, is sent no lobby or player data, and is
     /// dropped if it has not signed in within `LOGIN_GRACE`.
     require_login: bool,
+    /// Server-hosted rooms can run here (`Config::server_host_available`).
+    /// Held on the hub, like `require_login`, so `create` / `set_match_caps`
+    /// (which only see the hub) can gate on it and `welcome` can advertise it.
+    server_host: bool,
 }
 
 /// How long a fresh connection has to present a valid session when
@@ -356,6 +379,7 @@ impl Default for HubInner {
             next_chat_id: 1,
             next_session: 1,
             probe_grants: HashMap::new(),
+            host_children: HashMap::new(),
         }
     }
 }
@@ -366,6 +390,11 @@ impl WsLobbyHub {
     }
 
     /// Require every connection to be signed in to a Discord account.
+    pub fn with_server_host(mut self, available: bool) -> Self {
+        self.server_host = available;
+        self
+    }
+
     pub fn with_require_login(mut self, required: bool) -> Self {
         self.require_login = required;
         self.inner
@@ -806,8 +835,25 @@ fn sanitize_match_caps(caps: Option<Value>) -> Option<Value> {
      * from -- say so. Done before the size check: it only ever adds the two
      * short keys. */
     if let Some(o) = v.as_object_mut() {
+        /* "server": the room asked for this server's WebSocket relay
+         * (ws_relay.rs) -- browsers cannot speak ICE to a desktop host. Kept
+         * as asked; everything else is put on the host's ICE hub. */
+        let via_server = o.get("relay_via").and_then(|x| x.as_str()) == Some("server");
+        /* "host": who is the match authority. Only "server" (this server
+         * spawns a headless game process) and "player" (the creator's own
+         * client, today's behaviour) mean anything; every other value, or a
+         * non-string, is dropped so a stray key cannot reach the launch. */
+        let host = o.get("host").and_then(|x| x.as_str()).map(str::to_owned);
+        o.remove("host");
+        let server_hosted = host.as_deref() == Some("server");
+        if let Some(h) = host.filter(|h| h == "server" || h == "player") {
+            o.insert("host".into(), Value::from(h));
+        }
+        /* A server-hosted room has nobody a guest could dial or ICE-connect
+         * to: its authority is only reachable through this server's relay. */
+        let via_server = via_server || server_hosted;
         o.insert("relay".into(), Value::from("host"));
-        o.insert("relay_via".into(), Value::from("ice"));
+        o.insert("relay_via".into(), Value::from(if via_server { "server" } else { "ice" }));
     }
     let s = v.to_string();
     if s.len() > 4096 {
@@ -858,7 +904,58 @@ fn sanitize_mod_offer(offer: Option<Value>) -> Option<Value> {
     Some(v)
 }
 
+/// Whether match caps ask for a server-hosted room (`"host": "server"`).
+/// `sanitize_match_caps` has already reduced the key to "server" / "player".
+fn caps_server_host(caps: &Option<Value>) -> bool {
+    caps.as_ref().and_then(|c| c.get("host")).and_then(|v| v.as_str()) == Some("server")
+}
+
+/// Caps with a server-host ask turned back into a player-hosted room. Used
+/// where hosting is unavailable and the request is not refused outright.
+fn strip_server_host(caps: Option<Value>) -> Option<Value> {
+    let mut caps = caps;
+    if let Some(o) = caps.as_mut().and_then(|c| c.as_object_mut()) {
+        o.insert("host".into(), Value::from("player"));
+    }
+    caps
+}
+
+/// The one error shape for asking for server hosting that is not available.
+fn server_host_unavailable_json() -> String {
+    json!({ "op": "error", "code": "server_host_unavailable", "ok": false }).to_string()
+}
+
 impl Lobby {
+    /// This room's match authority is a headless process the server spawns
+    /// (wire slot 0, no human); every human is a guest at lobby seat + 1.
+    fn server_hosted(&self) -> bool {
+        caps_server_host(&self.match_caps)
+    }
+
+    /// The relay (wire slot, is_host) for a human of this room, or why not.
+    ///
+    /// Player-hosted: the wire slot is the lobby seat and only works when the
+    /// relay hub is seat 0. Server-hosted: slot 0 belongs to the spawned
+    /// process, so every human -- the creator too -- is a plain guest at
+    /// seat + 1 and none of them is the relay host.
+    fn relay_slot_for(&self, player_id: &str) -> Result<(u8, bool), &'static str> {
+        let seat = self.seat_of(player_id);
+        if self.server_hosted() {
+            return match seat {
+                Some(seat) if seat < self.slots.len() => Ok((seat as u8 + 1, false)),
+                Some(_) => Err("spectator"),
+                None => Err("bad_seat"),
+            };
+        }
+        match (seat, self.seat_of(self.relay_host())) {
+            (Some(seat), Some(0)) if seat < self.slots.len() => {
+                Ok((seat as u8, player_id == self.relay_host()))
+            }
+            (Some(_), Some(0)) => Err("spectator"),
+            _ => Err("bad_seat"),
+        }
+    }
+
     /// The player id whose process runs the relay hub: the host, unless an
     /// automatch room recorded a chosen relay seat.
     fn relay_host(&self) -> &str {
@@ -1395,6 +1492,11 @@ fn host_relay_decision(lobby: &Lobby, caps: &Option<Value>) -> Result<&'static s
     if !wants_host {
         return Err("no_host_relay_ask");
     }
+    /* This server's own relay (ws_relay.rs) carries the match: every seat
+     * dials the server, so there is no endpoint or path to prove. */
+    if caps.as_ref().and_then(|c| c.get("relay_via")).and_then(|v| v.as_str()) == Some("server") {
+        return Ok("server_relay");
+    }
     if lobby.host_endpoint.is_empty() && !caps_relay_via_ice(caps) {
         return Err("host_relay_no_endpoint");
     }
@@ -1671,7 +1773,131 @@ async fn emit_lobby_update(hub: &WsLobbyHub, lobby_id: &str) {
     }
 }
 
+/// Stop (and reap) the room's spawned match authority, if any. Safe to call
+/// when there is none, or when it already exited on its own.
+async fn stop_host_child(hub: &WsLobbyHub, lobby_id: &str) {
+    let child = hub.inner.lock().await.host_children.remove(lobby_id);
+    if let Some(c) = child {
+        /* The task owns the process: it kills and waits it, so awaiting the
+         * task is "reaped". A send error just means it had already exited. */
+        let _ = c.kill.send(());
+        let _ = c.task.await;
+    }
+}
+
+/// Spawn the headless match authority for a server-hosted room: it takes wire
+/// slot 0 through this server's own relay (a host ticket minted here, so the
+/// relay lets it send the host-only datagrams) and plays no human.
+///
+/// stdin is ONE JSON object then EOF -- the launch the players got, the
+/// loopback relay URL, the ROM, and the room identity -- so nothing secret
+/// rides in argv, where `ps` shows it to every local user. The environment is
+/// cleared (PATH and HOME only) so the server's own secrets (JWT keys, Discord
+/// client secret) never reach a process that runs game code.
+async fn spawn_host_child(
+    state: &AppState,
+    lobby_id: &str,
+    session_id: u32,
+    launch: &Value,
+) -> Result<(), String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let hub = &state.ws_lobby;
+    let cfg = &state.config;
+    let (Some(launcher), Some(rom)) = (cfg.host_launcher.as_deref(), cfg.host_rom.as_deref())
+    else {
+        return Err("NHL94_HOST_LAUNCHER / NHL94_HOST_ROM not configured".into());
+    };
+    /* A re-start replaces the previous match's authority, never adds one. */
+    stop_host_child(hub, lobby_id).await;
+
+    /* Always loopback: the child is on this machine, and going out through
+     * the public name would hairpin through the proxy for nothing. */
+    let port = cfg
+        .bind_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .ok_or_else(|| format!("cannot find a port in BIND_ADDR {:?}", cfg.bind_addr))?;
+    let ticket = state.ws_relay.mint(lobby_id, session_id, 0, true);
+    let input = json!({
+        "launch": launch,
+        "relay_url": format!("ws://127.0.0.1:{port}/relay?t={ticket}"),
+        "rom": rom,
+        "lobby_id": lobby_id,
+        "session_id": session_id,
+    })
+    .to_string();
+
+    let dir = std::path::PathBuf::from(&cfg.host_log_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("log dir {}: {e}", dir.display()))?;
+    let log_path = dir.join(format!("room-{lobby_id}-{session_id}.log"));
+    /* Fresh per spawn: File::create truncates a leftover of the same name. */
+    let log = std::fs::File::create(&log_path)
+        .map_err(|e| format!("log file {}: {e}", log_path.display()))?;
+    let log_err = log.try_clone().map_err(|e| e.to_string())?;
+
+    let node = if cfg.host_node.is_empty() { "node" } else { cfg.host_node.as_str() };
+    let mut cmd = tokio::process::Command::new(node);
+    cmd.arg("--no-warnings")
+        .arg(launcher)
+        .env_clear()
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        .kill_on_drop(true);
+    for k in ["PATH", "HOME"] {
+        if let Ok(v) = std::env::var(k) {
+            cmd.env(k, v);
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn {node}: {e}"))?;
+    let pid = child.id();
+    if let Some(mut stdin) = child.stdin.take() {
+        /* A child that died already makes this a broken pipe; its exit is
+         * logged by the watcher below, so it is not an error here. */
+        if let Err(e) = stdin.write_all(input.as_bytes()).await {
+            warn!(%lobby_id, error = %e, "server host: writing its stdin failed");
+        }
+        /* Dropping stdin is the EOF the child reads to. */
+    }
+    info!(%lobby_id, session_id, ?pid, log = %log_path.display(), "server host spawned");
+
+    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+    let lid = lobby_id.to_string();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            st = child.wait() => {
+                /* Exited by itself: keep the room, say how it ended. */
+                info!(lobby_id = %lid, status = ?st, "server host exited");
+            }
+            _ = kill_rx => {
+                /* Also fires if the sender is dropped, so losing the entry
+                 * can never leak a process. kill() also reaps. */
+                let st = child.kill().await;
+                info!(lobby_id = %lid, result = ?st, "server host killed");
+            }
+        }
+    });
+    let old = hub
+        .inner
+        .lock()
+        .await
+        .host_children
+        .insert(lobby_id.to_string(), HostChild { kill: kill_tx, task });
+    if let Some(old) = old {
+        /* A concurrent start raced us in: at most one child per room. */
+        let _ = old.kill.send(());
+        let _ = old.task.await;
+    }
+    Ok(())
+}
+
 async fn destroy_lobby(state: &AppState, lobby_id: &str) {
+    /* First, and even if the room is already gone from the map: the child
+     * must not outlive its room by any path. */
+    stop_host_child(&state.ws_lobby, lobby_id).await;
+    state.ws_relay.drop_lobby(lobby_id);
     let hub = &state.ws_lobby;
     let members = {
         let mut g = hub.inner.lock().await;
@@ -1711,7 +1937,22 @@ async fn client_leave(state: &AppState, player_id: &str) {
          * the host's. Left alone it would survive as a one-seat room forever;
          * it dies when it can no longer be a match. */
         let automatch_emptied = lobby.automatch && player_count(lobby) <= 2;
-        if lobby.host_player_id == player_id || automatch_emptied {
+        /* A server-hosted room's match runs in this server's child, not in
+         * the creator's browser: the creator closing a tab must not end the
+         * match for everyone else. The room passes to the next seated human
+         * and dies only with its last one (below). */
+        let creator_leaving = lobby.host_player_id == player_id;
+        let next_host = (creator_leaving && lobby.server_hosted())
+            .then(|| {
+                lobby
+                    .slots
+                    .iter()
+                    .flatten()
+                    .find(|s| s.player_id != player_id)
+                    .map(|s| (s.player_id.clone(), s.display_name.clone()))
+            })
+            .flatten();
+        if (creator_leaving && next_host.is_none()) || automatch_emptied {
             Some((lid, true, String::new()))
         } else {
             let name = lobby
@@ -1719,6 +1960,7 @@ async fn client_leave(state: &AppState, player_id: &str) {
                 .find(|s| s.player_id == player_id)
                 .map(|s| s.display_name.clone())
                 .unwrap_or_default();
+            let mut emptied = false;
             if let Some(lobby) = g.lobbies.get_mut(&lid) {
                 let leaver_in_gallery = lobby.seat_of(player_id).is_some_and(is_spectator_seat);
                 for s in lobby.slots.iter_mut().chain(lobby.spectators.iter_mut()) {
@@ -1733,8 +1975,23 @@ async fn client_leave(state: &AppState, player_id: &str) {
                     lobby.guest_endpoint.clear();
                     clear_lobby_ice_paths(lobby);
                 }
+                /* A server-hosted room with no human left would keep its
+                 * spawned authority running for nobody. (The creator leaving
+                 * already destroys it above; this covers a creator who is
+                 * not the last one out.) */
+                emptied = lobby.server_hosted() && lobby.member_ids().is_empty();
+                if let Some((next, _)) = &next_host {
+                    lobby.host_player_id = next.clone();
+                }
             }
-            Some((lid, false, name))
+            let name = match &next_host {
+                Some((_, next_name)) if !name.is_empty() => {
+                    format!("{name} has left. {next_name} now runs the room")
+                }
+                _ if !name.is_empty() => format!("{name} has left"),
+                _ => String::new(),
+            };
+            Some((lid, emptied, name))
         }
     };
     if let Some((lid, is_host, name)) = action {
@@ -1744,7 +2001,7 @@ async fn client_leave(state: &AppState, player_id: &str) {
             emit_lobby_update(hub, &lid).await;
             broadcast_list(hub).await;
             if !name.is_empty() {
-                chat_system(hub, &lid, &format!("{name} has left.")).await;
+                chat_system(hub, &lid, &format!("{name}.")).await;
             }
         }
     }
@@ -1778,7 +2035,11 @@ async fn handle_socket(socket: WebSocket, peer_ip: String, state: AppState) {
     }
 
     let (mut sink, mut stream) = socket.split();
-    let welcome = json!({ "op": "welcome", "ok": true, "player_id": player_id }).to_string();
+    /* `server_host`: whether this server can host a room's match itself
+     * (match_caps.host = "server"); lets a client hide the option. */
+    let welcome = json!({ "op": "welcome", "ok": true, "player_id": player_id,
+                          "server_host": hub.server_host })
+    .to_string();
     if sink.send(Message::Text(welcome.into())).await.is_err() {
         let mut g = hub.inner.lock().await;
         g.clients.remove(&player_id);
@@ -2071,6 +2332,7 @@ async fn handle_text(
         "mod_xfer_cancel" => handle_mod_xfer_cancel(hub, player_id).await?,
         "mod_xfer_fail" => handle_mod_xfer_fail(hub, player_id, msg).await?,
         "get_turn_credentials" => handle_get_turn_credentials(hub, player_id).await?,
+        "relay_ticket" => handle_relay_ticket(state, player_id).await?,
         "set_blocks" => handle_set_blocks(hub, player_id, msg).await?,
         "automatch_rulesets" => handle_automatch_rulesets(state, player_id, msg).await?,
         "automatch_queue" => handle_automatch_queue(state, player_id, msg).await?,
@@ -2247,6 +2509,48 @@ async fn handle_mod_xfer_fail(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> 
     Ok(())
 }
 
+/// A ticket for this server's match relay (ws_relay.rs): only for a seated
+/// player of a started room that asked for `relay_via: "server"`, and only
+/// when the room's hub is seat 0 (the wire slot is then the seat) -- or, in a
+/// server-hosted room, always, at slot = seat + 1 (`Lobby::relay_slot_for`).
+async fn handle_relay_ticket(state: &AppState, player_id: &str) -> Result<(), String> {
+    let hub = &state.ws_lobby;
+    let answer = {
+        let g = hub.inner.lock().await;
+        let lobby = g
+            .clients
+            .get(player_id)
+            .and_then(|c| c.lobby_id.as_ref())
+            .and_then(|lid| g.lobbies.get(lid));
+        match lobby {
+            None => Err("not_in_lobby"),
+            Some(l) if !l.started => Err("not_started"),
+            Some(l)
+                if l.match_caps
+                    .as_ref()
+                    .and_then(|c| c.get("relay_via"))
+                    .and_then(|x| x.as_str())
+                    != Some("server") =>
+            {
+                Err("relay_not_requested")
+            }
+            Some(l) => l
+                .relay_slot_for(player_id)
+                .map(|(slot, is_host)| (l.lobby_id.clone(), l.session_id, slot, is_host)),
+        }
+    };
+    let msg = match answer {
+        Ok((lobby_id, session_id, slot, is_host)) => {
+            let token = state.ws_relay.mint(&lobby_id, session_id, slot, is_host);
+            json!({ "op": "relay_ticket", "ok": true, "ticket": token, "slot": slot,
+                    "session_id": session_id, "host": is_host, "path": "/relay" })
+        }
+        Err(code) => json!({ "op": "relay_ticket", "ok": false, "error": code }),
+    };
+    send_to(hub, player_id, msg.to_string()).await;
+    Ok(())
+}
+
 async fn handle_get_turn_credentials(hub: &WsLobbyHub, player_id: &str) -> Result<(), String> {
     use crate::turn_credentials;
 
@@ -2341,7 +2645,12 @@ async fn handle_create(
      * seated somewhere. */
     let refused = {
         let g = hub.inner.lock().await;
-        if g.clients
+        /* Server hosting asked for where it cannot run: refuse the create
+         * rather than make a room whose Play can never work. (set_match_caps
+         * and start instead strip it to player-hosted; see their comments.) */
+        if !hub.server_host && caps_server_host(&sanitize_match_caps(msg.match_caps.clone())) {
+            Some("server_host_unavailable")
+        } else if g.clients
             .get(player_id)
             .and_then(|c| c.lobby_id.as_ref())
             .is_some()
@@ -3504,7 +3813,7 @@ async fn handle_set_match_caps(
     player_id: &str,
     msg: InMsg,
 ) -> Result<(), String> {
-    let caps = sanitize_match_caps(msg.match_caps);
+    let mut caps = sanitize_match_caps(msg.match_caps);
     if caps.is_none() {
         send_to(
             hub,
@@ -3513,6 +3822,14 @@ async fn handle_set_match_caps(
         )
         .await;
         return Ok(());
+    }
+    /* Server hosting asked for where it is unavailable: tell the host, and
+     * apply the caps as player-hosted rather than dropping the rest of them
+     * (same behaviour as `start`). */
+    let mut strip_note = false;
+    if caps_server_host(&caps) && !hub.server_host {
+        caps = strip_server_host(caps);
+        strip_note = true;
     }
     let lid = {
         let mut g = hub.inner.lock().await;
@@ -3549,6 +3866,9 @@ async fn handle_set_match_caps(
         lobby.match_caps = caps;
         lid
     };
+    if strip_note {
+        send_to(hub, player_id, server_host_unavailable_json()).await;
+    }
     emit_lobby_update(hub, &lid).await;
     Ok(())
 }
@@ -3645,8 +3965,15 @@ async fn handle_start(state: &AppState, player_id: &str, msg: InMsg) -> Result<(
         }
     };
     info!(%player_id, lobby_id = %lid, "lobby start requested by host");
-    let sent_caps = msg.match_caps.clone();
-    if let Err(code) = start_lobby(state, &lid, msg.match_caps, Some(player_id), true).await {
+    /* Server hosting asked for where it is unavailable: strip to
+     * player-hosted, tell the host, and still start (same as set_match_caps). */
+    let mut start_caps = msg.match_caps;
+    if !hub.server_host && caps_server_host(&sanitize_match_caps(start_caps.clone())) {
+        start_caps = strip_server_host(sanitize_match_caps(start_caps));
+        send_to(hub, player_id, server_host_unavailable_json()).await;
+    }
+    let sent_caps = start_caps.clone();
+    if let Err(code) = start_lobby(state, &lid, start_caps, Some(player_id), true).await {
         if code == "relay_unavailable" {
             /* Say which gate refused, so the host can act on it. The code
              * stays `relay_unavailable` (clients and automatch key on it);
@@ -3698,6 +4025,8 @@ async fn start_lobby(
             msg: String,
             members: Vec<String>,
             game_name: String,
+            /// The launch object, when a headless host must be spawned for it.
+            spawn: Option<Value>,
         },
     }
     let hub = &state.ws_lobby;
@@ -3715,6 +4044,10 @@ async fn start_lobby(
             break 'prep Err("need_players");
         }
         let caps_for_relay = fresh_caps.as_ref().or(lobby.match_caps.as_ref()).cloned();
+        /* Defence in depth: the entry points already refuse or strip it. */
+        if caps_server_host(&caps_for_relay) && !hub.server_host {
+            break 'prep Err("server_host_unavailable");
+        }
         /* The server relays nothing. A match runs through the host's own hub
          * when it can, else peer-to-peer ICE (`start_transport`). */
         let (transport, path_why) = match start_transport(lobby, &caps_for_relay, allow_ice) {
@@ -3864,6 +4197,12 @@ async fn start_lobby(
         if let Some(caps) = &lobby.match_caps {
             launch["match_caps"] = caps.clone();
         }
+        let server_hosted = lobby.server_hosted();
+        if server_hosted {
+            /* Clients map their lobby seat to wire slot seat + 1 themselves;
+             * `slots` above stays the list of lobby seats. */
+            launch["server_host"] = json!(true);
+        }
         if caps_relay_via_ice(&lobby.match_caps) {
             launch["relay_via"] = json!("ice");
         }
@@ -3882,6 +4221,7 @@ async fn start_lobby(
             msg: launch.to_string(),
             members,
             game_name: lobby.game_name.clone(),
+            spawn: server_hosted.then(|| launch.clone()),
         }
     };
     match outcome {
@@ -3890,7 +4230,27 @@ async fn start_lobby(
             msg,
             members,
             game_name,
+            spawn,
         } => {
+            match spawn {
+                Some(launch) => {
+                    /* Before the launch goes out: a room whose authority
+                     * cannot start must not tell its players the match did. */
+                    if let Err(why) = spawn_host_child(state, &lid, sid, &launch).await {
+                        warn!(lobby_id = %lid, %why, "server host failed to start");
+                        let mut g = hub.inner.lock().await;
+                        if let Some(l) = g.lobbies.get_mut(&lid) {
+                            l.started = false;
+                            l.in_match = false;
+                            l.last_launch = None;
+                        }
+                        return Err("server_host_failed");
+                    }
+                }
+                /* A re-start that is no longer server-hosted must not leave
+                 * the previous match's authority running. */
+                None => stop_host_child(hub, &lid).await,
+            }
             /* `members` is everyone who gets the launch; the metric wants
              * players. They stopped being the same number when the gallery
              * started launching with the match. */
@@ -6098,6 +6458,7 @@ mod spectator_tests {
             rooms: Default::default(),
             signals: Default::default(),
             ws_lobby: hub,
+            ws_relay: Default::default(),
             discord_logins: Default::default(),
             discord_challenges: Default::default(),
             http: reqwest::Client::new(),
@@ -6179,6 +6540,225 @@ mod spectator_tests {
         assert_eq!(host_relay_decision(&l, &udp), Err("host_relay_spectators"));
         l.late_join = true;
         assert_eq!(host_relay_decision(&l, &caps), Ok("host_relay"));
+    }
+
+    /* ---- server-hosted rooms ---- */
+
+    #[test]
+    fn caps_host_is_kept_for_server_and_player_and_dropped_otherwise() {
+        let k = |v: Value| sanitize_match_caps(Some(v)).unwrap();
+        assert_eq!(k(json!({"host": "player"}))["host"], "player");
+        let c = k(json!({"host": "server"}));
+        assert_eq!(c["host"], "server");
+        /* a server-hosted room is reachable only through this server's relay */
+        assert_eq!(c["relay_via"], "server");
+        assert_eq!(k(json!({"host": "server", "relay_via": "ice"}))["relay_via"], "server");
+        for bad in [json!("Server"), json!(1), json!(null), json!({"a": 1}), json!("")] {
+            let c = k(json!({"host": bad}));
+            assert!(c.get("host").is_none(), "{c}");
+            assert_eq!(c["relay_via"], "ice");
+        }
+        assert!(k(json!({})).get("host").is_none());
+        assert!(caps_server_host(&Some(json!({"host": "server"}))));
+        assert!(!caps_server_host(&Some(json!({"host": "player"}))));
+        let stripped = strip_server_host(Some(json!({"host": "server", "x": 1}))).unwrap();
+        assert_eq!(stripped["host"], "player");
+        assert_eq!(stripped["x"], 1);
+    }
+
+    fn server_room() -> Lobby {
+        let mut l = lobby(4, 2);
+        l.match_caps = sanitize_match_caps(Some(json!({"relay": "host", "host": "server"})));
+        l.started = true;
+        *l.seat_mut(0).unwrap() = Some(slot("host"));
+        *l.seat_mut(2).unwrap() = Some(slot("g2"));
+        *l.seat_mut(spectator_seat(0)).unwrap() = Some(slot("spec"));
+        l
+    }
+
+    #[test]
+    fn a_server_hosted_room_puts_every_human_at_seat_plus_one() {
+        let l = server_room();
+        /* the creator is a plain guest at slot 1, not the relay host */
+        assert_eq!(l.relay_slot_for("host"), Ok((1, false)));
+        assert_eq!(l.relay_slot_for("g2"), Ok((3, false)));
+        assert_eq!(l.relay_slot_for("spec"), Err("spectator"));
+        assert_eq!(l.relay_slot_for("nobody"), Err("bad_seat"));
+        /* a player-hosted room is unchanged: slot = seat, host at seat 0 */
+        let mut p = server_room();
+        p.match_caps = sanitize_match_caps(Some(json!({"relay_via": "server"})));
+        assert_eq!(p.relay_slot_for("host"), Ok((0, true)));
+        assert_eq!(p.relay_slot_for("g2"), Ok((2, false)));
+        /* ...and still needs the relay host at seat 0 */
+        *p.seat_mut(0).unwrap() = None;
+        *p.seat_mut(1).unwrap() = Some(slot("host"));
+        assert_eq!(p.relay_slot_for("g2"), Err("bad_seat"));
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    async fn wait_for_file(p: &std::path::Path) -> String {
+        for _ in 0..100 {
+            if let Ok(t) = std::fs::read_to_string(p) {
+                if !t.is_empty() && (p.extension().map_or(true, |e| e != "json") || t.ends_with('}')) {
+                    return t;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{} never appeared", p.display());
+    }
+
+    /// Start a server-hosted room whose "node" is `node` running `launcher`,
+    /// check the launch, the child's stdin, then destroy and check it died.
+    async fn run_spawn_case(tag: &str, node: &str, launcher: &str, dir: &std::path::Path) {
+        let mut cfg = crate::config::Config::default();
+        cfg.bind_addr = "0.0.0.0:18765".into();
+        cfg.host_node = node.into();
+        cfg.host_launcher = Some(launcher.into());
+        cfg.host_rom = Some("/roms/nhl94.bin".into());
+        cfg.host_log_dir = dir.to_string_lossy().into_owned();
+        cfg.server_host_available = true;
+        let mut l = lobby(4, 0);
+        l.match_caps = sanitize_match_caps(Some(json!({"relay": "host", "host": "server"})));
+        *l.seat_mut(0).unwrap() = Some(slot("host"));
+        *l.seat_mut(1).unwrap() = Some(slot("g1"));
+        let (mut hub, mut rx) = hub_with_clients(l, &["host", "g1"]).await;
+        hub.server_host = true;
+        let mut state = test_state(hub.clone());
+        state.config = std::sync::Arc::new(cfg);
+        start_lobby(&state, "L", None, Some("host"), true).await.unwrap();
+
+        let launch = drain(rx.get_mut("g1").unwrap())
+            .into_iter()
+            .find(|m| m["op"] == "launch")
+            .expect("launch");
+        assert_eq!(launch["server_host"], true, "{tag}");
+        assert_eq!(launch["slots"].as_array().unwrap().len(), 2);
+        assert_eq!(launch["slots"][1]["slot"], 1, "slots stay lobby seats");
+        let sid = launch["session_id"].as_u64().unwrap();
+
+        let input: Value =
+            serde_json::from_str(&wait_for_file(&dir.join(format!("{tag}.stdin.json"))).await)
+                .expect("stdin is one JSON object");
+        assert_eq!(input["launch"], launch, "{tag}: the exact launch object");
+        assert_eq!(input["rom"], "/roms/nhl94.bin");
+        assert_eq!(input["lobby_id"], "L");
+        assert_eq!(input["session_id"], sid);
+        let url = input["relay_url"].as_str().unwrap();
+        let ticket = url.strip_prefix("ws://127.0.0.1:18765/relay?t=").expect(url);
+        assert_eq!(
+            state.ws_relay.ticket_info(ticket),
+            Some((0, true, sid as u32)),
+            "slot-0 host ticket minted"
+        );
+        let env = wait_for_file(&dir.join(format!("{tag}.env"))).await;
+        assert!(!env.contains("JWT") && !env.contains("DATABASE"), "{env}");
+        assert!(dir.join(format!("room-L-{sid}.log")).exists());
+        let pid = wait_for_file(&dir.join(format!("{tag}.pid"))).await.trim().to_string();
+        assert!(alive(&pid), "{tag}: child should run");
+        assert_eq!(hub.inner.lock().await.host_children.len(), 1);
+
+        /* a re-start replaces the child instead of adding one */
+        start_lobby(&state, "L", None, Some("host"), true).await.unwrap();
+        assert_eq!(hub.inner.lock().await.host_children.len(), 1);
+        for _ in 0..100 {
+            if !alive(&pid) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!alive(&pid), "{tag}: the first child must be killed on re-start");
+        let pid2 = wait_for_file(&dir.join(format!("{tag}.pid"))).await.trim().to_string();
+
+        destroy_lobby(&state, "L").await;
+        assert!(!alive(&pid2), "{tag}: destroy must kill and reap the child");
+        assert!(hub.inner.lock().await.host_children.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_server_hosted_start_spawns_a_child_that_destroy_kills() {
+        let dir = std::env::temp_dir().join(format!("nhl94-host-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        /* A stand-in for `node`: ignores its arguments, records the pid, the
+         * environment and stdin, then idles like a running match. */
+        let fake = dir.join("fakenode.sh");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho $$ > fake.pid.tmp; mv fake.pid.tmp fake.pid\nenv > fake.env\n\
+             cat > fake.stdin.json.tmp; mv fake.stdin.json.tmp fake.stdin.json\nexec sleep 300\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = dir.join("launcher.mjs");
+        std::fs::write(&launcher, "// unused by the fake node\n").unwrap();
+        let sub = dir.join("fake");
+        std::fs::create_dir_all(&sub).unwrap();
+        run_spawn_case("fake", fake.to_str().unwrap(), launcher.to_str().unwrap(), &dir).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_real_node_launcher_gets_the_same_stdin() {
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node is not installed; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nhl94-host-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let launcher = dir.join("launcher.mjs");
+        std::fs::write(
+            &launcher,
+            "import fs from 'node:fs';\nfs.writeFileSync('real.pid', String(process.pid));\n\
+             fs.writeFileSync('real.env', JSON.stringify(process.env));\nlet d='';\n\
+             process.stdin.on('data',c=>d+=c).on('end',()=>{fs.writeFileSync('real.stdin.json',d);\
+             setInterval(()=>{},1000);});\n",
+        )
+        .unwrap();
+        run_spawn_case("real", "node", launcher.to_str().unwrap(), &dir).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_server_hosted_room_outlives_its_creator_and_dies_with_its_last_player() {
+        let mut l = server_room();
+        l.started = false;
+        let (hub, mut rx) = hub_with_clients(l, &["host", "g2", "spec"]).await;
+        let state = test_state(hub.clone());
+        /* the creator's tab closes: the match is the server's, the room
+         * passes to the next seated player */
+        client_leave(&state, "host").await;
+        {
+            let g = hub.inner.lock().await;
+            let l = g.lobbies.values().next().expect("the room outlives its creator");
+            assert_eq!(l.host_player_id, "g2");
+            assert!(l.seat_of("host").is_none());
+        }
+        let m = drain(rx.get_mut("g2").unwrap());
+        assert!(m.iter().any(|m| m["op"] == "lobby_update" && m["host_player_id"] == "g2"), "{m:?}");
+        /* the last seated player leaves: a spectator alone is no match */
+        client_leave(&state, "g2").await;
+        assert!(hub.inner.lock().await.lobbies.is_empty());
+    }
+
+    #[tokio::test]
+    async fn welcome_availability_gates_create() {
+        let (hub, mut rx) = hub_with_clients(lobby(2, 0), &["p"]).await;
+        hub.inner.lock().await.lobbies.clear();
+        hub.inner.lock().await.clients.get_mut("p").unwrap().lobby_id = None;
+        let msg = imsg(r#"{"op":"create","match_caps":{"host":"server"}}"#);
+        handle_create(&hub, "p", "127.0.0.1", msg).await.unwrap();
+        let m = drain(rx.get_mut("p").unwrap());
+        assert!(m.iter().any(|m| m["code"] == "server_host_unavailable" && m["ok"] == false), "{m:?}");
+        assert!(hub.inner.lock().await.lobbies.is_empty());
     }
 
     fn imsg(json: &str) -> InMsg {
