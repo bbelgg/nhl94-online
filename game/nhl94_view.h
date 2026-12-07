@@ -5,6 +5,7 @@
 #ifndef NHL94_VIEW_H
 #define NHL94_VIEW_H
 #include <stdint.h>
+#include <stdio.h>
 
 /* GameSpec.view_prepare */
 void nhl94_view_prepare(int view_index, void *user);
@@ -35,5 +36,10 @@ int  nhl94_view_team(int view_index);
  * 6 (1.5x), 8 (2x); 0 = default (1.5x for position lock, else 1x). */
 void nhl94_view_set_zoom_setting(int q);
 int  nhl94_view_zoom_setting(void);
+
+/* Camera / zoom hotkeys in nhl94-control.ini (camera_key, camera_pad,
+ * zoom_key, zoom_pad): returns 1 when `key` was one of them. */
+int  nhl94_view_hotkey_ini_key(const char *key, const char *val);
+void nhl94_view_hotkeys_ini_write(FILE *f);   /* nhl94_mode.c save */
 
 #endif /* NHL94_VIEW_H */

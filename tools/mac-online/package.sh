@@ -36,7 +36,9 @@ REPO="$(cd "$HERE/../.." && pwd)"
 ENGINE="$REPO/segagenesisrecomp"
 BREW="$(brew --prefix 2>/dev/null || echo /nonexistent)"
 
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/nhl94-mac-stage.XXXXXX")"
+# Inside the build dir: the engine packager checks the release profile in the
+# CMakeCache.txt above the exe it is given (cmake/GenesisRequireRelease.cmake).
+STAGE="$(mktemp -d "$BUILD/.nhl94-mac-stage.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 cp "$BUILD/NHL94Recomp" "$STAGE/NHL94Recomp"
 chmod u+w "$STAGE/NHL94Recomp"
@@ -164,6 +166,7 @@ lic "$ENGINE/runner/external/superzazu/LICENSE"         superzazu-z80-LICENSE.tx
 lic "$ENGINE/runner/external/clowncommon/LICENCE.txt"   clowncommon-LICENCE.txt
 lic "$ENGINE/runner/external/minicoro/LICENSE"          minicoro-LICENSE.txt
 lic "$ENGINE/runner/external/xxhash/LICENSE.txt"        xxhash-LICENSE.txt
+lic "$ENGINE/runner/external/SDL_GameControllerDB/LICENSE" SDL_GameControllerDB-LICENSE.txt
 if [ "$PORTABLE" = 1 ]; then
 cp "${SDL2_SRC:?set SDL2_SRC to the SDL2-<ver> source dir}/LICENSE.txt" "$L/SDL2-LICENSE.txt"
 cat > "$L/README-licenses.txt" <<'TXT'
@@ -177,6 +180,7 @@ Notices for components linked into NHL94Recomp or shipped beside it.
   launcher fonts/images                     OFL-1.1 / CC BY-SA 4.0
   recomp-net, rbengine                      MIT
   ymfm BSD-3, superzazu Z80 MIT, clowncommon ISC, minicoro, xxHash BSD-2
+  SDL_GameControllerDB (gamecontrollerdb.txt)  zlib
   segagenesisrecomp engine                  PolyForm Noncommercial 1.0.0 (+ PERMISSIONS)
 TXT
 else
@@ -203,6 +207,7 @@ Notices for components linked into NHL94Recomp or shipped beside it.
   launcher fonts/images                     OFL-1.1 / CC BY-SA 4.0
   recomp-net, rbengine                      MIT
   ymfm BSD-3, superzazu Z80 MIT, clowncommon ISC, minicoro, xxHash BSD-2
+  SDL_GameControllerDB (gamecontrollerdb.txt)  zlib
   FreeType (FTL), HarfBuzz (MIT), GLib + gettext libintl (LGPL-2.1-or-later,
       dynamically linked, unmodified Homebrew builds: replaceable .dylib
       files in this folder), PCRE2 (BSD), libpng (libpng), Brotli (MIT),
@@ -212,7 +217,8 @@ TXT
 fi
 
 # ---- zip through the allowlist packager ------------------------------------
-EXTRA=("$REPO/release/settings.ini" "$STAGE/NHL94.command")
+EXTRA=("$REPO/release/settings.ini" "$STAGE/NHL94.command"
+       "$ENGINE/runner/external/SDL_GameControllerDB/gamecontrollerdb.txt")
 for f in "$STAGE"/*.dylib; do [ -e "$f" ] && EXTRA+=("$f"); done
 mkdir -p "$(dirname "$OUT")"
 python3 "$ENGINE/tools/package_release.py" \

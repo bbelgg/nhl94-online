@@ -14,6 +14,7 @@ Those retired oracle components exist only in Git history.
 | **clowncommon** (`runner/external/clowncommon/`) | Integer types and small C helpers | ISC | <https://github.com/Clownacy/clowncommon> |
 | **minicoro** (`runner/external/minicoro/`) | Game-fiber context switch on an engine-owned, snapshottable stack | Unlicense OR MIT-0; its embedded context-switch assembly derives from LuaCoco (MIT, Mike Pall) | <https://github.com/edubart/minicoro> |
 | **SDL2** (`runner/external/SDL2/`) | Windowing, input, rendering, and audio delivery | zlib | <https://libsdl.org> |
+| **SDL_GameControllerDB** (`runner/external/SDL_GameControllerDB/`) | Controller mappings shipped as `gamecontrollerdb.txt` beside the executable | zlib | <https://github.com/mdqinc/SDL_GameControllerDB> |
 | **ares Mega-CD device algorithms** (`runner/cd/stamp.c`, `dma.c`, `cdd.c`) | Stamp graphics, CDC DMA and drive motor/TOC progression in the experimental Sega CD backend | ISC | [Pinned source and port details](docs/SEGA_CD_REUSE.md) |
 | **zlib 1.3.1** (`external/shared-cores/recomp-persistence-core/third_party/zlib/`) | Save-slot snapshot compression; built static when no system zlib is found | zlib | <https://zlib.net> |
 | **tomlc99** (`recompiler/src/toml.{c,h}`) | TOML parsing for game configuration | MIT | <https://github.com/cktan/tomlc99> |
@@ -29,6 +30,7 @@ License texts are retained with the vendored or submodule sources:
 - `runner/external/minicoro/LICENSE`, plus the LuaCoco MIT notice embedded in
   `runner/external/minicoro/minicoro.h`
 - `runner/external/SDL2/SDL2-2.28.5/COPYING.txt`
+- `runner/external/SDL_GameControllerDB/LICENSE`
 - `external/shared-cores/recomp-persistence-core/third_party/zlib/LICENSE`
 - the MIT notice embedded at the top of `recompiler/src/toml.c` and `toml.h`
 - `external/recomp-net/LICENSE`

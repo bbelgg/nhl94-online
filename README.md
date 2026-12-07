@@ -47,8 +47,12 @@ The site has two pages:
   keeps the frame timing and sound numbers in your browser; when you send a
   test from this page, they go with your answers.
 
-Controls: the keyboard (keys can be changed on the page) or a gamepad (after its
-first button press). F3 shows a small performance and network display.
+Controls: the keyboard or a gamepad, both changeable on the page, including the
+camera and zoom keys. A gamepad shows up after its first button press; for one
+the browser has no layout for (many Sega-style USB pads), **Set up gamepad** asks
+for A, B, C, Start and Up once. F3 shows a small performance and network display.
+The desktop builds also take pads SDL has no mapping for, and ship the community
+`gamecontrollerdb.txt` beside the game.
 
 Three settings are worth knowing:
 

@@ -336,3 +336,11 @@ endif()
 # Deferred: the engine applies its runner requirements (bin/) in a deferred
 # call queued earlier, so this one runs after it.
 cmake_language(DEFER CALL set_property TARGET NHL94Recomp PROPERTY RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+# Community controller mappings beside the exe, as in the release zips:
+# runner/gamepad.c loads gamecontrollerdb.txt from the executable's folder.
+add_custom_command(TARGET NHL94Recomp POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/segagenesisrecomp/runner/external/SDL_GameControllerDB/gamecontrollerdb.txt"
+        "$<TARGET_FILE_DIR:NHL94Recomp>"
+    VERBATIM)

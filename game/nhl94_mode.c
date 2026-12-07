@@ -173,11 +173,13 @@ static int save(void)
                "# viewzoom = 1 | 1.25 | 1.5 | 2 (position lock's own view; display only)\n"
                "# format = 6v6 | 4v4 (4v4 = G, C, LW, LD per team; seats G|LD|LW|C only)\n"
                "# smooth = on | off (on: no slowdown frames in busy play; off: original timing)\n"
+               "# camera_key / zoom_key = SDL scancode (0 none); camera_pad / zoom_pad = button:N | axis:N:+ | axis:N:- | none\n"
                "[control]\nmode = %s\nnametags = %s\ncallicon = %s\nviewzoom = %s\nformat = %s\nsmooth = %s\n",
             s_lock ? "lock" : "classic", nhl94_tags_setting() ? "on" : "off",
             nhl94_tags_callicon_setting() ? "on" : "off", zoom_value(), nhl94_format_name(s_format),
             s_smooth ? "on" : "off");
     for (int i = 0; i < SEATS; i++) fprintf(f, "seat%d = %s\n", i + 1, s_seat[i]);
+    nhl94_view_hotkeys_ini_write(f);
     nhl94_builds_ini_write(f);
     int ok = fclose(f) == 0;
     return ok;
@@ -207,6 +209,7 @@ void nhl94_mode_load(const char *settings_ini)
             else if (!strcmp(key, "smooth")) s_smooth = strcmp(val, "off") && strcmp(val, "0");
             else if (seat_key(key) >= 0 && (valid_role(val) || !strcmp(val, "none")))
                 snprintf(s_seat[seat_key(key)], sizeof s_seat[0], "%s", val);
+            else if (nhl94_view_hotkey_ini_key(key, val)) {}  /* camera_key / camera_pad / zoom_key / zoom_pad */
             else nhl94_builds_ini_key(key, val);      /* build_skater / build_goalie (nhl94_builds.c) */
         }
         fclose(f);

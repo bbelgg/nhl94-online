@@ -44,7 +44,7 @@ The 68K->C generator runs on the build host; reuse the native one from the
 FLAGS="-Werror=unguarded-availability-new -ffile-prefix-map=$B/mac-portable=build -ffile-prefix-map=$HOME/src/nhl94-online/NHL94Recomp=src"
 cmake -S ~/src/nhl94-online/NHL94Recomp -B $B/mac-portable -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
-  -DGEN_ENABLE_TRACE=OFF -DGENESIS_REVERSE_DEBUG=OFF -DGENESISRECOMP_NETPLAY=ON -DGENESISRECOMP_NET_ICE=ON \
+  -DGENESIS_BUILD_PROFILE=release -DGENESIS_REVERSE_DEBUG=OFF -DGENESISRECOMP_NETPLAY=ON -DGENESISRECOMP_NET_ICE=ON \
   -DGENESIS_RECOMPILER_EXE=$B/mac-ice/GenesisRecomp \
   -DSDL2_DIR=$B/deps/macos-universal/lib/cmake/SDL2 \
   -DCMAKE_DISABLE_FIND_PACKAGE_Freetype=ON -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON \

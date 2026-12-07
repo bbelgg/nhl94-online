@@ -422,22 +422,94 @@ static void set_labels(void)
     }
 }
 
-/* Host-only camera toggle: keyboard G or L3 on any open controller (L3
- * without Back: Back+L3 belongs to the runtime menu). Edge-triggered, polled
- * once per presented tick. Never reaches the simulation. */
+/* The camera and zoom hotkeys: a keyboard key (SDL scancode, 0 = none) and a
+ * controller bind ("button:N", "axis:N:+" / "axis:N:-" in SDL_GameController
+ * numbering, or "none"), set by nhl94-control.ini camera_key / camera_pad /
+ * zoom_key / zoom_pad (the web controls card writes them). Defaults: G / L3
+ * and F / R3. Keyboard and controller both work, whichever is bound. */
+typedef struct ViewHotkey { int key, kind, code, dir; } ViewHotkey;   /* kind 0 none, 1 button, 2 axis */
+static ViewHotkey s_hk_camera = { SDL_SCANCODE_G, 1, SDL_CONTROLLER_BUTTON_LEFTSTICK, 0 };
+static ViewHotkey s_hk_zoom   = { SDL_SCANCODE_F, 1, SDL_CONTROLLER_BUTTON_RIGHTSTICK, 0 };
+
+static int hotkey_pad_parse(const char *v, ViewHotkey *h)
+{
+    int code = 0;
+    char sign = 0;
+    if (!strcmp(v, "none")) { h->kind = 0; h->code = 0; h->dir = 0; return 1; }
+    if (sscanf(v, "button:%d", &code) == 1 && code >= 0 && code < SDL_CONTROLLER_BUTTON_MAX) {
+        h->kind = 1; h->code = code; h->dir = 0; return 1;
+    }
+    if (sscanf(v, "axis:%d:%c", &code, &sign) == 2 && code >= 0 && code < SDL_CONTROLLER_AXIS_MAX &&
+        (sign == '+' || sign == '-')) {
+        h->kind = 2; h->code = code; h->dir = sign == '-' ? -1 : 1; return 1;
+    }
+    return 0;
+}
+
+static void hotkey_pad_format(const ViewHotkey *h, char *out, size_t n)
+{
+    if (h->kind == 1) snprintf(out, n, "button:%d", h->code);
+    else if (h->kind == 2) snprintf(out, n, "axis:%d:%c", h->code, h->dir < 0 ? '-' : '+');
+    else snprintf(out, n, "none");
+}
+
+int nhl94_view_hotkey_ini_key(const char *key, const char *val)
+{
+    ViewHotkey *h = !strncmp(key, "camera_", 7) ? &s_hk_camera : !strncmp(key, "zoom_", 5) ? &s_hk_zoom : NULL;
+    if (!h) return 0;
+    const char *what = key + (h == &s_hk_camera ? 7 : 5);
+    if (!strcmp(what, "key")) {
+        int sc = atoi(val);
+        if (sc >= 0 && sc < SDL_NUM_SCANCODES) h->key = sc;
+        return 1;
+    }
+    if (!strcmp(what, "pad")) {
+        if (!hotkey_pad_parse(val, h)) fprintf(stderr, "nhl94_view: %s = %s not understood\n", key, val);
+        return 1;
+    }
+    return 0;
+}
+
+void nhl94_view_hotkeys_ini_write(FILE *f)
+{
+    char cam[32], zoom[32];
+    hotkey_pad_format(&s_hk_camera, cam, sizeof cam);
+    hotkey_pad_format(&s_hk_zoom, zoom, sizeof zoom);
+    fprintf(f, "camera_key = %d\ncamera_pad = %s\nzoom_key = %d\nzoom_pad = %s\n",
+            s_hk_camera.key, cam, s_hk_zoom.key, zoom);
+}
+
+/* A hotkey held on the keyboard or any open controller. A controller bind
+ * other than Back does not count while Back is held: Back + a button belongs
+ * to the runtime menu and the state shortcuts. */
+static int hotkey_down(const ViewHotkey *h)
+{
+    const Uint8 *ks = SDL_GetKeyboardState(NULL);
+    if (ks && h->key > 0 && h->key < SDL_NUM_SCANCODES && ks[h->key]) return 1;
+    if (!h->kind) return 0;
+    for (int j = 0, n = SDL_NumJoysticks(); j < n; j++) {
+        if (!SDL_IsGameController(j)) continue;
+        SDL_GameController *gc = SDL_GameControllerFromInstanceID(SDL_JoystickGetDeviceInstanceID(j));
+        if (!gc) continue;
+        if (!(h->kind == 1 && h->code == SDL_CONTROLLER_BUTTON_BACK) &&
+            SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK))
+            continue;
+        if (h->kind == 1 && SDL_GameControllerGetButton(gc, (SDL_GameControllerButton)h->code)) return 1;
+        if (h->kind == 2) {
+            int v = SDL_GameControllerGetAxis(gc, (SDL_GameControllerAxis)h->code);
+            if (h->dir < 0 ? v < -16000 : v > 16000) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Host-only camera toggle: the camera hotkey (default keyboard G or L3 on
+ * any open controller). Edge-triggered, polled once per presented tick.
+ * Never reaches the simulation. */
 static void poll_follow_toggle(void)
 {
     static int prev = 1;   /* swallow a key held at start-up */
-    int down = 0;
-    const Uint8 *ks = SDL_GetKeyboardState(NULL);
-    if (ks && ks[SDL_SCANCODE_G]) down = 1;
-    for (int j = 0, n = SDL_NumJoysticks(); j < n && !down; j++) {
-        if (!SDL_IsGameController(j)) continue;
-        SDL_GameController *gc = SDL_GameControllerFromInstanceID(SDL_JoystickGetDeviceInstanceID(j));
-        if (gc && SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSTICK) &&
-            !SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK))
-            down = 1;
-    }
+    int down = hotkey_down(&s_hk_camera);
     if (down && !prev) {
         s_follow_puck = !s_follow_puck;
         fprintf(stderr, "nhl94_view: camera follows %s\n", s_follow_puck ? "the puck" : "the player");
@@ -446,24 +518,15 @@ static void poll_follow_toggle(void)
     prev = down;
 }
 
-/* Host-only zoom cycle: keyboard F or a controller's right-stick click (R3,
- * without Back) steps 1x -> 1.25x -> 1.5x -> 2x -> 1x. Edge-triggered,
+/* Host-only zoom cycle: the zoom hotkey (default keyboard F or a controller's
+ * right-stick click, R3) steps 1x -> 1.25x -> 1.5x -> 2x -> 1x. Edge-triggered,
  * polled once per presented tick; never an input, never on the wire. The
  * spectator rule (native unless asked) ends once the player picks a zoom. */
 static int view_zoom(void);
 static void poll_zoom_toggle(void)
 {
     static int prev = 1;
-    int down = 0;
-    const Uint8 *ks = SDL_GetKeyboardState(NULL);
-    if (ks && ks[SDL_SCANCODE_F]) down = 1;
-    for (int j = 0, n = SDL_NumJoysticks(); j < n && !down; j++) {
-        if (!SDL_IsGameController(j)) continue;
-        SDL_GameController *gc = SDL_GameControllerFromInstanceID(SDL_JoystickGetDeviceInstanceID(j));
-        if (gc && SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSTICK) &&
-            !SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK))
-            down = 1;
-    }
+    int down = hotkey_down(&s_hk_zoom);
     /* the launcher / runtime menu changed "View zoom" (no env override) */
     static int seen;
     if (!s_zoom_env && s_zoom_setting && s_zoom_setting != seen) {

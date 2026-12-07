@@ -4877,10 +4877,15 @@ session_begin:;
             }
         }
 
-        /* Tab OR controller Back = hold for turbo */
-        { const Uint8 *ks = SDL_GetKeyboardState(NULL);
-          int held = !input_gameplay_blocked() &&
-                     (ks[SDL_SCANCODE_TAB] || gamepad_turbo_held());
+        /* Tab OR controller Back = hold for turbo. Not in the browser: its
+         * ticks are paced by web_host.js, so a held turbo only muted the
+         * sound; Tab and Back are free for the player's own bindings there. */
+        { int held = 0;
+#if !defined(__EMSCRIPTEN__)
+          const Uint8 *ks = SDL_GetKeyboardState(NULL);
+          held = !input_gameplay_blocked() &&
+                 (ks[SDL_SCANCODE_TAB] || gamepad_turbo_held());
+#endif
           turbo = held ? 1 : (start_turbo ? 1 : 0);
           if (runtime_measure_frames) turbo = 0;
 #if GENESIS_HAS_RECOMP_NET

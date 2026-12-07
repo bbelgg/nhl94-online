@@ -45,6 +45,7 @@ cp "$ENGINE/runner/external/superzazu/LICENSE"     "$L/superzazu-z80-LICENSE.txt
 cp "$ENGINE/runner/external/clowncommon/LICENCE.txt" "$L/clowncommon-LICENCE.txt"
 cp "$ENGINE/runner/external/minicoro/LICENSE"      "$L/minicoro-LICENSE.txt"
 cp "$ENGINE/runner/external/xxhash/LICENSE.txt"    "$L/xxhash-LICENSE.txt"
+cp "$ENGINE/runner/external/SDL_GameControllerDB/LICENSE" "$L/SDL_GameControllerDB-LICENSE.txt"
 if [ -n "$MINGW_PREFIX" ] && [ -f "$MINGW_PREFIX/COPYING" ]; then
     cp "$MINGW_PREFIX/COPYING" "$L/mingw-w64-COPYING.txt"
 fi
@@ -59,6 +60,7 @@ Notices for components linked into NHL94Recomp.exe or shipped beside it.
   launcher fonts/images                     OFL-1.1 / CC BY-SA 4.0  recomp-ui-*-NOTICE.md
   recomp-net, rbengine                      MIT
   ymfm BSD-3, superzazu Z80 MIT, clowncommon ISC, minicoro, xxHash BSD-2
+  SDL_GameControllerDB (gamecontrollerdb.txt)  zlib   SDL_GameControllerDB-LICENSE.txt
   MinGW-w64 runtime (CRT startup, winpthreads; libgcc/libstdc++ under the
       GCC Runtime Library Exception)        mingw-w64-COPYING.txt
   segagenesisrecomp engine                  PolyForm Noncommercial 1.0.0 (+ PERMISSIONS)
@@ -67,6 +69,7 @@ TXT
 python3 "$ENGINE/tools/package_release.py" \
     --exe       "$BUILD/NHL94Recomp.exe" \
     --extra     "$BUILD/SDL2.dll" "$REPO/release/settings.ini" \
+                "$ENGINE/runner/external/SDL_GameControllerDB/gamecontrollerdb.txt" \
     --asset-dir "$BUILD/assets" "$L" \
     --license   "$REPO/LICENSE" \
     --notices   "$ENGINE/THIRD-PARTY-LICENSES.md" \

@@ -94,3 +94,10 @@ button.key-btn.waiting { border-color: var(--accent); color: var(--accent); back
 .controls-note:empty { display: none; }
 .controls-foot { display: flex; gap: 6px 16px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
 .controls-foot button.link { font-size: 13px; white-space: nowrap; }
+.controls-resets { display: flex; gap: 16px; }
+button.pad-btn { min-width: 9em; }
+table.controls tbody tr.held td:first-child { color: var(--ok); font-weight: 600; }
+table.controls tbody tr.held button.pad-btn { border-color: var(--ok); }
+.pad-badge { font-weight: 400; margin-left: 6px; vertical-align: 1px; }
+.pad-status { margin: 0; font-size: 13px; color: var(--muted); padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.pad-status.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, var(--line)); }

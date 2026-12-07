@@ -59,7 +59,7 @@ The ROM stays at `game/NHL94.bin`; nothing copies it.
 ```sh
 B=~/nhl94-online-build
 cmake -S ~/src/nhl94-online/NHL94Recomp -B $B/mac-ice -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DGEN_ENABLE_TRACE=OFF -DGENESIS_REVERSE_DEBUG=OFF \
+  -DCMAKE_BUILD_TYPE=Release -DGENESIS_BUILD_PROFILE=release -DGENESIS_REVERSE_DEBUG=OFF \
   -DGENESISRECOMP_NETPLAY=ON -DGENESISRECOMP_NET_ICE=ON
 cmake --build $B/mac-ice --target NHL94Recomp
 ```
@@ -71,7 +71,7 @@ cmake --build $B/mac-ice --target NHL94Recomp
 ```sh
 cmake -S ~/src/nhl94-online/NHL94Recomp -B $B/win64 -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE=$HOME/src/nhl94-online/NHL94Recomp/cmake/mingw-w64-x86_64.cmake \
-  -DCMAKE_BUILD_TYPE=Release -DGEN_ENABLE_TRACE=OFF -DGENESIS_REVERSE_DEBUG=OFF \
+  -DCMAKE_BUILD_TYPE=Release -DGENESIS_BUILD_PROFILE=release -DGENESIS_REVERSE_DEBUG=OFF \
   -DGENESISRECOMP_NETPLAY=ON -DGENESISRECOMP_NET_ICE=ON \
   -DNHL94_COPY_ROM_TO_BUILD=OFF \
   -DGENESIS_RECOMPILER_EXE=$B/mac-ice/GenesisRecomp \
@@ -79,8 +79,11 @@ cmake -S ~/src/nhl94-online/NHL94Recomp -B $B/win64 -G Ninja \
 cmake --build $B/win64 --target NHL94Recomp
 ```
 
-Both builds must use the same options (`GEN_ENABLE_TRACE`, `GENESIS_REVERSE_DEBUG`,
-ICE) or their versions differ by design. Check:
+Both builds must use the same options (`GENESIS_BUILD_PROFILE`, `GENESIS_REVERSE_DEBUG`,
+ICE) or their versions differ by design. The engine derives `GEN_ENABLE_TRACE` from
+the profile (`segagenesisrecomp/cmake/GenesisBuildProfile.cmake`: `quick` forces it ON,
+`release` OFF), so `-DGEN_ENABLE_TRACE=OFF` alone no longer works and the packagers
+refuse a `quick` build. Check:
 
 ```sh
 grep FP $B/mac-ice/netplay_source_identity/*.h $B/win64/netplay_source_identity/*.h

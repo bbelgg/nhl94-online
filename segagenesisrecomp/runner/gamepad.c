@@ -36,9 +36,139 @@ static int shortcut_button(int configured,int original)
     return configured>=0&&configured<SDL_CONTROLLER_BUTTON_MAX?configured:-1;
 }
 
+#if !defined(__EMSCRIPTEN__)
+/* SDL only treats a joystick as a game controller when it has a mapping for
+ * the device's GUID, and the GUID differs per OS (driver/bus are part of it).
+ * A pad that works on Windows can therefore be skipped on macOS/Linux. Two
+ * remedies, both native-only (the browser port maps every pad as "Standard
+ * Gamepad" already):
+ *   1. load a community gamecontrollerdb.txt when one sits next to the game
+ *      (or at $GENESIS_GAMECONTROLLERDB) — SDL itself also honours
+ *      SDL_GAMECONTROLLERCONFIG / SDL_GAMECONTROLLERCONFIG_FILE;
+ *   2. give any remaining pad-like joystick a generic positional mapping so
+ *      it is at least detected; its buttons can then be rebound. */
+static int load_mapping_db_file(const char *path)
+{
+    if (!path || !*path) return 0;
+    SDL_RWops *rw = SDL_RWFromFile(path, "rb");
+    if (!rw) return 0;
+    int n = SDL_GameControllerAddMappingsFromRW(rw, 1);
+    if (n >= 0) fprintf(stderr, "[gamepad] %d mappings from %s\n", n, path);
+    else fprintf(stderr, "[gamepad] mappings %s: %s\n", path, SDL_GetError());
+    return 1;
+}
+
+static void load_mapping_db_once(void)
+{
+    static int loaded;
+    if (loaded) return;
+    loaded = 1;
+    int found = 0;
+    char *base = SDL_GetBasePath();
+    if (base) {
+        size_t len = SDL_strlen(base) + sizeof "gamecontrollerdb.txt";
+        char *path = (char *)SDL_malloc(len);
+        if (path) {
+            SDL_snprintf(path, len, "%sgamecontrollerdb.txt", base);
+            found = load_mapping_db_file(path);
+            SDL_free(path);
+        }
+        SDL_free(base);
+    }
+    if (!found) load_mapping_db_file("gamecontrollerdb.txt");   /* the folder the game runs from */
+    load_mapping_db_file(SDL_getenv("GENESIS_GAMECONTROLLERDB"));
+}
+
+/* Wheels, flight sticks, guitars etc. must not take a player slot. */
+static int pad_like_type(SDL_JoystickType t)
+{
+    return t == SDL_JOYSTICK_TYPE_UNKNOWN || t == SDL_JOYSTICK_TYPE_GAMECONTROLLER ||
+           t == SDL_JOYSTICK_TYPE_ARCADE_STICK || t == SDL_JOYSTICK_TYPE_ARCADE_PAD;
+}
+
+static void map_add(char *buf, size_t cap, const char *field, char kind, int idx, int count)
+{
+    if (idx >= count) return;
+    size_t at = SDL_strlen(buf);
+    if (at < cap) SDL_snprintf(buf + at, cap - at, "%s:%c%d,", field, kind, idx);
+}
+
+/* Adds a generic mapping for an unmapped, pad-like joystick. Returns 1 when
+ * the joystick is a game controller afterwards. */
+static int add_fallback_mapping(int joystick_index)
+{
+    char guid[64], name[128], map[768];
+    SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(joystick_index), guid, sizeof guid);
+    const char *raw = SDL_JoystickNameForIndex(joystick_index);
+    SDL_strlcpy(name, raw && *raw ? raw : "Unknown pad", sizeof name);
+    for (char *p = name; *p; ++p) if (*p == ',') *p = ' ';
+
+    SDL_JoystickType type = SDL_JoystickGetDeviceType(joystick_index);
+    SDL_Joystick *j = SDL_JoystickOpen(joystick_index);
+    if (!j) {
+        fprintf(stderr, "[gamepad] ignored \"%s\" (%s): %s\n", name, guid, SDL_GetError());
+        return 0;
+    }
+    int nb = SDL_JoystickNumButtons(j), na = SDL_JoystickNumAxes(j), nh = SDL_JoystickNumHats(j);
+    SDL_JoystickClose(j);
+    if (!pad_like_type(type) || nb < 2 || (na < 2 && nh < 1)) {
+        fprintf(stderr, "[gamepad] ignored \"%s\" (%s): not a gamepad (type %d, %d buttons, "
+                "%d axes, %d hats)\n", name, guid, (int)type, nb, na, nh);
+        return 0;
+    }
+
+    SDL_snprintf(map, sizeof map, "%s,%s,", guid, name);
+    /* Common generic-HID layouts: 10+ buttons is usually face x4, L1/R1,
+     * L2/R2, Select, Start, stick clicks; 8-9 buttons drop the triggers.
+     * Smaller pads get face/shoulder buttons in order and Start last. */
+    static const char *const face[] = { "a", "b", "x", "y", "leftshoulder", "rightshoulder" };
+    if (nb >= 10) {
+        for (int i = 0; i < 6; i++) map_add(map, sizeof map, face[i], 'b', i, nb);
+        map_add(map, sizeof map, "lefttrigger", 'b', 6, nb);
+        map_add(map, sizeof map, "righttrigger", 'b', 7, nb);
+        map_add(map, sizeof map, "back", 'b', 8, nb);
+        map_add(map, sizeof map, "start", 'b', 9, nb);
+        map_add(map, sizeof map, "leftstick", 'b', 10, nb);
+        map_add(map, sizeof map, "rightstick", 'b', 11, nb);
+    } else if (nb >= 8) {
+        for (int i = 0; i < 6; i++) map_add(map, sizeof map, face[i], 'b', i, nb);
+        map_add(map, sizeof map, "back", 'b', 6, nb);
+        map_add(map, sizeof map, "start", 'b', 7, nb);
+    } else {
+        for (int i = 0; i < nb - 1 && i < 6; i++) map_add(map, sizeof map, face[i], 'b', i, nb);
+        map_add(map, sizeof map, "start", 'b', nb - 1, nb);
+    }
+    map_add(map, sizeof map, "leftx", 'a', 0, na);
+    map_add(map, sizeof map, "lefty", 'a', 1, na);
+    map_add(map, sizeof map, "rightx", 'a', 2, na);
+    map_add(map, sizeof map, "righty", 'a', 3, na);
+    if (nh >= 1) {
+        size_t at = SDL_strlen(map);
+        SDL_snprintf(map + at, sizeof map - at, "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,");
+    }
+
+    if (SDL_GameControllerAddMapping(map) < 0) {
+        fprintf(stderr, "[gamepad] ignored \"%s\" (%s): mapping refused: %s\n",
+                name, guid, SDL_GetError());
+        return 0;
+    }
+    if (!SDL_IsGameController(joystick_index)) return 0;   /* e.g. SDL_GAMECONTROLLER_IGNORE_DEVICES */
+    fprintf(stderr, "[gamepad] \"%s\" (%s) has no SDL mapping; using a generic one "
+            "(%d buttons, %d axes, %d hats). Rebind its buttons if they are off, or put a "
+            "gamecontrollerdb.txt next to the game.\n", name, guid, nb, na, nh);
+    return 1;
+}
+#endif
+
 static void open_pad_index(int joystick_index)
 {
-    if (!SDL_IsGameController(joystick_index)) return;
+    if (!SDL_IsGameController(joystick_index)) {
+#if !defined(__EMSCRIPTEN__)
+        if (!add_fallback_mapping(joystick_index)) return;
+#else
+        return;
+#endif
+    }
 
     /* Preserve other assignments on disconnect; fill the first empty slot. */
     int slot = -1;
@@ -87,6 +217,11 @@ void gamepad_init_players(unsigned logical_players)
     /* Walk the already-attached joysticks so pads plugged in before the window
      * opened still work without waiting for a re-plug. */
     int n = SDL_NumJoysticks();
+#if !defined(__EMSCRIPTEN__)
+    load_mapping_db_once();
+    /* Known pads first, so a generically mapped device never takes P1 from one. */
+    for (int i = 0; i < n; i++) if (SDL_IsGameController(i)) open_pad_index(i);
+#endif
     for (int i = 0; i < n; i++) open_pad_index(i);
 }
 
@@ -112,6 +247,13 @@ void gamepad_handle_event(const SDL_Event *ev)
             /* cdevice.which is a joystick index here (not an instance id). */
             open_pad_index(ev->cdevice.which);
             break;
+#if !defined(__EMSCRIPTEN__)
+        case SDL_JOYDEVICEADDED:
+            /* Only unmapped joysticks need this; mapped ones also arrive as
+             * CONTROLLERDEVICEADDED and open_pad_index ignores repeats. */
+            if (!SDL_IsGameController(ev->jdevice.which)) open_pad_index(ev->jdevice.which);
+            break;
+#endif
         case SDL_CONTROLLERDEVICEREMOVED:
             /* cdevice.which is an instance id on REMOVED. */
             close_pad_by_jid((SDL_JoystickID)ev->cdevice.which);
