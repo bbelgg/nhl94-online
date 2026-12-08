@@ -5,16 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NHL '94 Online – practice vs CPU</title>
 <link rel="stylesheet" href="style.css">
-<style>
-  /* Page-specific bits on top of the lobby's style.css. */
-  .settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
-  .settings select, .settings button { width: 100%; min-width: 0; text-overflow: ellipsis; }
-  #play { font-size: 16px; padding: 9px 28px; }
-  #status:empty { display: none; }
-  /* Until Play, no canvas; then only the canvas (style.css: body.playing #canvas fills the window). */
-  body:not(.playing) #canvas { display: none; }
-  body.playing main { display: none; }
-</style>
+<link rel="stylesheet" href="offline.css">
 </head>
 <body>
 <header></header>
@@ -22,145 +13,43 @@
 <main>
   <section class="card">
     <h2>Practice vs CPU</h2>
-    <p class="hint">Play a game against the computer on this device, without a room.</p>
+    <p class="hint">Play a game against the computer on this device, without a room. Good for learning the
+      controls before an online match.</p>
   </section>
 
   <section class="card" id="rom"></section>
 
   <section class="card">
-    <h2>Control</h2>
+    <h2>Game</h2>
     <div class="settings">
       <label>Mode
-        <select id="mode"><option value="lock">Position lock</option><option value="classic">Classic</option></select></label>
+        <select id="mode"><option value="classic">Whole team (classic)</option><option value="lock">One position</option></select></label>
       <label>Format
         <select id="format"><option value="6v6">6 vs 6</option><option value="4v4">4 vs 4</option></select></label>
+      <label>Rosters <select id="rosters"></select></label>
       <label id="seat-row">Your position <select id="seat"></select></label>
       <label id="pick-row">Plays as <button type="button" id="pick-btn">Team default ▾</button></label>
-      <label>Timing
-        <select id="timing"><option value="smooth">Smooth play</option><option value="original">Original timing</option></select></label>
-      <label id="motion"></label>
-      <label title="60 Hz: the game runs 0.13 % faster than the console, so its frames meet a 60 or 120 Hz screen evenly (online games always use it). Console: the original 59.92 Hz, with a repeated frame every 12-17 seconds.">Clock
-        <select id="clock"><option value="60">60 Hz</option><option value="console">Console, 59.92 Hz</option></select></label>
+      <label>Game speed
+        <select id="timing"><option value="smooth">Smooth (no slowdown)</option><option value="original">Original (slows down like the console)</option></select></label>
     </div>
     <p class="hint" id="mode-help"></p>
+    <details class="hint"><summary>Display options</summary>
+      <div class="settings">
+        <label id="motion"></label>
+        <label title="60 Hz: the game runs 0.13 % faster than the console, so its frames meet a 60 or 120 Hz screen evenly (online games always use it). Console: the original 59.92 Hz, with a repeated frame every 12-17 seconds.">Clock
+          <select id="clock"><option value="60">60 Hz</option><option value="console">Console, 59.92 Hz</option></select></label>
+      </div>
+    </details>
     <div class="row">
       <button id="play" type="button" disabled>Play</button>
       <span id="status" class="hint"></span>
     </div>
   </section>
 
-  <dialog id="pick-dlg">
-    <form method="dialog" id="pick-form">
-      <h2 id="pick-title">Choose your player</h2>
-      <p class="hint">Any player of any NHL ’94 team. You keep his ratings, number and name for the whole game.
-        Team default = your team’s own first-line player at your position.</p>
-      <input id="pick-search" placeholder="Search: name, team, city or #number" autocomplete="off">
-      <div id="pick-list"></div>
-      <div class="row"><button type="button" id="pick-default">Team default</button><button value="cancel">Close</button></div>
-    </form>
-  </dialog>
-
   <details class="card" id="controls"></details>
 </main>
 
-<canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
-<script type="module">
-import { myPicks, storePick, validPick, pickName, initPicker } from './picker.js';
-import { initControls } from './keys.js';
-import { initRom } from './rom.js';
-import { initMotion, launchGame } from './game.js';
-import { initHeader } from './site.js';
-import { PRESET, seatName } from './launch_env.js';
-initHeader('practice');
-const $ = (id) => document.getElementById(id);
-const status = (msg, cls) => { const s = $('status'); s.textContent = msg; s.className = cls || ''; };
-let rom = null, roster = null;   // the cartridge image (rom.js) and its rosters
-
-// ---- Settings (localStorage); written into nhl94-control.ini at launch ----
-const KEY = 'nhl94.web.settings';
-const settings = Object.assign({ mode: 'lock', format: '6v6', seat: 'home:C', timing: 'smooth' }, JSON.parse(localStorage.getItem(KEY) || '{}'));
-function fillSeats() {
-  const sel = $('seat'); sel.textContent = '';
-  // The format's positions (launch_env.js PRESET), home side first.
-  const seats = ['home', 'away'].flatMap((side) => PRESET[settings.format].filter((x) => x.startsWith(side)));
-  for (const seat of seats) sel.add(new Option(seatName(seat), seat));
-  if (!seats.includes(settings.seat)) settings.seat = settings.seat.split(':')[0] + ':C';
-  sel.value = settings.seat;
-  // Classic: you run the whole team, so there is no position or player to pick.
-  $('seat-row').hidden = settings.mode !== 'lock';
-  $('pick-row').hidden = settings.mode !== 'lock';
-  showPick();
-  $('mode-help').textContent = settings.mode === 'lock'
-    ? 'Position lock: you play one position for the whole game and the CPU plays everyone else. ' +
-      'Line changes are off: the same players stay on the ice, with no fatigue.'
-    : 'Classic: you run the whole team and the pad switches to the skater nearest the puck, as on the cartridge. ' +
-      'Line changes and the other options are set in the game’s own menus.';
-}
-function saveSettings() { localStorage.setItem(KEY, JSON.stringify(settings)); }
-$('mode').value = settings.mode; $('format').value = settings.format; fillSeats();
-$('mode').addEventListener('change', (e) => { settings.mode = e.target.value; fillSeats(); saveSettings(); });
-$('format').addEventListener('change', (e) => { settings.format = e.target.value; fillSeats(); saveSettings(); });
-$('seat').addEventListener('change', (e) => { settings.seat = e.target.value; showPick(); saveSettings(); });
-// Smooth play: twice the console's CPU time on the ice, no slowdown frames (game/nhl94_spec.c).
-$('timing').value = settings.timing === 'original' ? 'original' : 'smooth';
-$('timing').addEventListener('change', (e) => { settings.timing = e.target.value; saveSettings(); });
-// Motion (game.js): this browser's, for practice and online alike.
-initMotion($('motion'));
-// Clock (SMOOTH_PLAY_PLAN.md lever C): practice only; online rooms always run 60 Hz.
-$('clock').value = localStorage.getItem('nhl94.clock') === 'console' ? 'console' : '60';
-$('clock').addEventListener('change', (e) => localStorage.setItem('nhl94.clock', e.target.value));
-
-// ---- Player pick (loadout): the same picker and stored picks as the lobby ----
-// A goalie seat plays as the goalie pick, every other seat as the skater pick.
-function seatIsGoalie() { return settings.seat.endsWith(':G'); }
-function currentPick() {
-  const g = seatIsGoalie(), tok = myPicks()[g ? 'G' : 'S'];
-  return validPick(roster, tok, g) ? tok : '--';
-}
-function showPick() {
-  const b = $('pick-btn');
-  const g = seatIsGoalie(), tok = currentPick();
-  b.textContent = `${(tok !== '--' && pickName(roster, tok)) || 'Team default'} ▾`;
-  b.disabled = !roster;
-  b.title = roster ? `Choose the ${g ? 'goalie' : 'skater'} you play as`
-    : 'Player picks need the NHL ’94 (USA) rosters in your ROM';
-}
-const picker = initPicker({ getRoster: () => roster, onChoose: (cls, tok) => { storePick(cls, tok); showPick(); } });
-$('pick-btn').addEventListener('click', () => picker.open(seatIsGoalie()));
-
-// Merge the page's keys into the persisted nhl94-control.ini (other keys, e.g.
-// the build picks the game itself saves, are kept).
-function writeControlIni(FS) {
-  const path = '/persist/nhl94-control.ini';
-  let lines = [];
-  try { lines = FS.readFile(path, { encoding: 'utf8' }).split('\n'); } catch (e) { lines = ['[control]']; }
-  const set = { mode: settings.mode, format: settings.format, seat1: settings.mode === 'lock' ? settings.seat : 'home:C' };
-  for (let i = 2; i <= 12; i++) set['seat' + i] = 'none';   // CPU everywhere else (offline)
-  const seen = new Set();
-  lines = lines.map((l) => { const m = /^\s*([a-z0-9_]+)\s*=/.exec(l); if (m && m[1] in set) { seen.add(m[1]); return `${m[1]} = ${set[m[1]]}`; } return l; });
-  if (!lines.some((l) => /^\s*\[control\]/.test(l))) lines.unshift('[control]');
-  for (const k in set) if (!seen.has(k)) lines.push(`${k} = ${set[k]}`);
-  FS.writeFile(path, lines.filter((l, i, a) => l !== '' || i < a.length - 1).join('\n') + '\n');
-}
-
-// ---- Launch (game.js): the Play click is the user gesture that lets sound start ----
-$('play').addEventListener('click', () => {
-  if (!rom) return;
-  const env = {};
-  // Position lock: your seat plays as your pick ("default" spelled out, so an
-  // older pick saved in the game's own ini is not used instead).
-  if (settings.mode === 'lock') {
-    const tok = currentPick();
-    env.NHL94_BUILDS = `${settings.seat}=${tok === '--' ? 'default' : '@' + tok}`;
-  }
-  env.NHL94_CPU_HEADROOM = settings.timing === 'original' ? '1' : '2';
-  if (localStorage.getItem('nhl94.clock') !== 'console') env.GENESIS_TICK_HZ = '60';
-  launchGame({ page: 'practice', env, rom, prepare: writeControlIni, pacer: 'raf',
-               onStatus: (t, err) => status(t, err ? 'err' : ''), measure: { mode: settings.mode, format: settings.format } });
-});
-
-initControls($('controls'));   // keyboard keys (keys.js), written into the game's settings.ini at launch
-initRom($('rom'), (r) => { rom = r.bytes; roster = r.roster; $('play').disabled = !rom; showPick(); });
-</script>
+<canvas id="canvas" tabindex="-1"></canvas>
+<script type="module" src="offline.js"></script>
 </body>
 </html>

@@ -1,0 +1,8 @@
+/* offline.html: page-specific bits on top of style.css. */
+.settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+.settings select, .settings button { width: 100%; min-width: 0; text-overflow: ellipsis; }
+#play { font-size: 16px; padding: 9px 28px; }
+#status:empty { display: none; }
+/* Until Play, no canvas; then only the canvas (style.css: body.playing #canvas fills the window). */
+body:not(.playing) #canvas { display: none; }
+body.playing main { display: none; }

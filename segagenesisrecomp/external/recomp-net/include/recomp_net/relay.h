@@ -47,6 +47,11 @@ RNetRelayState rnet_relay_state(const RNetRelay *r);
 const char *rnet_relay_error(const RNetRelay *r);
 /* Move bytes both ways. Cheap when idle; call every frame and before recv. */
 void rnet_relay_pump(RNetRelay *r);
+/* Browser only: call fn(arg) after each datagram is queued (from the
+ * WebSocket's message event, i.e. between the host's frames), so a host can
+ * act on it without waiting for its next frame. 0 set; -1 natively, where the
+ * link is polled. fn NULL clears it. */
+int rnet_relay_set_rx_notify(RNetRelay *r, void (*fn)(void *), void *arg);
 /* Queue one datagram. 0 queued, -1 dropped (not open or send buffer full:
  * datagram semantics, the protocol above resends what matters). */
 int rnet_relay_send(RNetRelay *r, const void *buf, size_t len);

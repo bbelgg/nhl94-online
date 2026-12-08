@@ -43,6 +43,9 @@ struct RNetTransport
     int netsim_probed;
     /* RNET_TRANSPORT_WSRELAY: the link; hub_mode marks the host's end. */
     struct RNetRelay *relay;
+    /* Input forwarding (RNetConfig.input_forward): the hub delivers a guest's
+     * INPUT to its own process only; the authority forwards the rows. */
+    int hub_input_host_only;
 };
 
 void rnet_transport_init(RNetTransport *t);
@@ -72,6 +75,12 @@ size_t rnet_transport_tx_backlog(const RNetTransport *t);
 int rnet_transport_recv(RNetTransport *t, rnet_u8 *buf, size_t cap);
 /* Accept the source of the most recently received LAN datagram. */
 void rnet_transport_accept_pending_peer(RNetTransport *t);
+/* Hub: stop copying guests' INPUT to the other guests (input forwarding). */
+void rnet_transport_set_input_host_only(RNetTransport *t, int on);
+/* Call fn(arg) whenever a datagram arrives, between the host's frames (the
+ * browser relay link: its socket callback). 0 set, -1 this link has no such
+ * event (it is polled: native sockets, ICE). fn NULL clears it. */
+int rnet_transport_set_rx_notify(RNetTransport *t, void (*fn)(void *), void *arg);
 
 #ifdef __cplusplus
 }

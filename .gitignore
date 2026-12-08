@@ -34,6 +34,8 @@ Listings.asm
 # Release zips built by _package_release.bat.
 *.zip
 tools/builds/roster.json
+# Roster packs (tools/rosters/make_roster_pack.py): made from cartridge data, served by our server only.
+*.n94r
 
 # Generated from the player's ROM at build time (tools/builds/gen_roster.py)
 game/nhl94_roster_table.[ch]

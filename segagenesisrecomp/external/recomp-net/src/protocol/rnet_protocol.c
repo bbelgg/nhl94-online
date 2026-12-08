@@ -167,6 +167,81 @@ int rnet_proto_encode_input(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 s
     return finish_packet(out, c, cap);
 }
 
+int rnet_proto_encode_input_fwd(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                rnet_u8 local_slot, rnet_u16 input_epoch, const rnet_u8 *seats,
+                                const RNetWireFrame *frames, int count, int *used)
+{
+    rnet_u8 *c = out;
+    rnet_u8 *nblocks;
+    int i = 0;
+    int blocks = 0;
+    if (used != NULL)
+        *used = 0;
+    if (out == NULL || seats == NULL || frames == NULL || count < 1 || cap > RNET_MAX_PACKET ||
+        cap < 10u + 4u + 7u + 4u)
+        return -1;
+    write_u32(&c, magic);
+    write_u16(&c, RNET_PKT_INPUT_FWD);
+    write_u32(&c, session_id);
+    *c++ = local_slot;
+    write_u16(&c, input_epoch);
+    nblocks = c++;
+    while (i < count && blocks < 255)
+    {
+        /* A block: one seat, consecutive ticks, one row size; as many rows as
+         * still fit before the checksum. */
+        rnet_u16 sz = frames[i].size;
+        size_t room = cap - (size_t)(c - out);
+        rnet_u8 *block = c;
+        int n = 0;
+        if (sz > RNET_INPUT_MAX || room < 7u + 4u + sz)
+            break;
+        room -= 7u + 4u;
+        *c++ = seats[i];
+        *c++ = 0; /* count, below */
+        *c++ = (rnet_u8)sz;
+        write_u32(&c, frames[i].tick);
+        do
+        {
+            memcpy(c, frames[i + n].bytes, sz);
+            c += sz;
+            room -= sz;
+            ++n;
+        } while (i + n < count && n < 255 && seats[i + n] == seats[i] && frames[i + n].size == sz &&
+                 frames[i + n].tick == frames[i + n - 1].tick + 1u && room >= sz);
+        block[1] = (rnet_u8)n;
+        i += n;
+        ++blocks;
+    }
+    if (i == 0)
+        return -1;
+    *nblocks = (rnet_u8)blocks;
+    if (used != NULL)
+        *used = i;
+    return finish_packet(out, c, cap);
+}
+
+int rnet_proto_input_fwd_block(const RNetDecodedPacket *pkt, size_t *cursor, rnet_u8 *seat,
+                               rnet_u8 *count, rnet_u8 *size, rnet_u32 *first_tick, const rnet_u8 **bytes)
+{
+    const rnet_u8 *c;
+    size_t at;
+    if (pkt == NULL || cursor == NULL || pkt->type != RNET_PKT_INPUT_FWD)
+        return 0;
+    at = *cursor;
+    if (at + 7u > pkt->fwd_len)
+        return 0;
+    c = pkt->fwd_blocks + at;
+    *seat = c[0];
+    *count = c[1];
+    *size = c[2];
+    c += 3;
+    *first_tick = read_u32(&c);
+    *bytes = c;
+    *cursor = at + 7u + (size_t)(*count) * (size_t)(*size);
+    return 1;
+}
+
 int rnet_proto_encode_input_acks(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
                                  rnet_u8 local_slot, rnet_u16 input_epoch, rnet_u32 ack_tick,
                                  const RNetWireFrame *frames, int frame_count,
@@ -961,6 +1036,40 @@ int rnet_proto_decode(const rnet_u8 *data, size_t len, rnet_u32 expect_magic, RN
         }
         out->start_tick = read_u32(&c);
         break;
+    case RNET_PKT_INPUT_FWD:
+    {
+        /* Validate every block now, so the session can walk them blindly. */
+        const rnet_u8 *b0;
+        int nb, b;
+        if ((size_t)(end - c) < 4)
+            return -1;
+        out->local_slot = *c++;
+        out->input_epoch = read_u16(&c);
+        nb = *c++;
+        if (nb < 1)
+            return -1;
+        b0 = c;
+        for (b = 0; b < nb; ++b)
+        {
+            rnet_u8 seat, n, sz;
+            if ((size_t)(end - c) < 7)
+                return -1;
+            seat = c[0];
+            n = c[1];
+            sz = c[2];
+            c += 7;
+            if (seat >= RNET_MAX_SLOTS || n < 1 || sz > RNET_INPUT_MAX || (size_t)(end - c) < (size_t)n * sz)
+                return -1;
+            c += (size_t)n * sz;
+            out->fwd_rows = (rnet_u16)(out->fwd_rows + n);
+        }
+        if (c != end || (size_t)(c - b0) > sizeof(out->fwd_blocks))
+            return -1;
+        out->fwd_block_count = (rnet_u8)nb;
+        out->fwd_len = (rnet_u16)(c - b0);
+        memcpy(out->fwd_blocks, b0, out->fwd_len);
+        break;
+    }
     case RNET_PKT_INPUT:
         if ((size_t)(end - c) < 8)
         {

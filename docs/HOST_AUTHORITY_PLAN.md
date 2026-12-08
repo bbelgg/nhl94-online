@@ -386,7 +386,8 @@ the baseline until the new one passes the acceptance runs.
 
 ## 7. Wire
 
-- Wire **v7** (now **v8**: SEAL slack = lead + H, adaptive H, per-seat delay, `REPAIR_*` 36-38). Identity and session handshake already refuse a different wire
+- Wire **v7** (then **v8**: SEAL slack = lead + H, adaptive H, per-seat delay, `REPAIR_*` 36-38;
+  now **v9**: `INPUT_FWD` 39, the authority forwards guest input in server-hosted rooms, see §8). Identity and session handshake already refuse a different wire
   version; v6 and v7 builds never meet in a match.
 - New packets: `SEAL` (authority -> all: cumulative substitutions since the
   receiver's ack, plus the sealed-through tick), `SEAL_ACK` (client -> authority:
@@ -424,7 +425,25 @@ it) or **Me** in the create dialog.
   spawns `$NHL94_HOST_NODE --no-warnings $NHL94_HOST_LAUNCHER` (env: PATH and
   HOME only) with the launch on stdin, logging to
   `$NHL94_HOST_LOG_DIR/room-<lobby>-<session>.log`. `launch.server_host` tells
-  the seats to shift. At most 2 rooms exist (`MAX_LOBBIES`: the VPS has one core and about 1 GB free; a host process is about 250 MB), so at most 2 hosts.
+  the seats to shift. How many matches may run is a CPU and memory budget
+  (2026-12-08, replacing a fixed cap of 2): a cost model per room size and host
+  type, checked at Start against the machine's measured load (recomp-net-server
+  `docs/WS_LOBBY.md`, "Match capacity"). A Start that does not fit is refused with
+  `server_host_busy` (the leader can host from their browser instead) or
+  `game_limit`, and the room stays open. Waiting rooms cost nothing.
+- **Input forwarding (wire v9, 2026-12-08).** Every seat of a server-hosted room
+  sets `GENESIS_NET_INPUT_FWD=1`. The relay sends a guest's `INPUT` to the
+  authority only, and the authority forwards the rows (`INPUT_FWD`) as they
+  arrive. Measured with 4 rooms of 12 seats: relay messages -47%, bytes -64%,
+  remote rows about 2 ms later, 0 desyncs.
+- **Nothing drawn (2026-12-08).** Nobody sees the authority's picture, so the
+  launcher runs it with `NHL94_VIEW=off` (no per-player camera view, which
+  replays ticks on a copy of the state) and `GENESIS_NO_DRAW=1` (live ticks run
+  without drawing). On the one-core VPS a 6v6 authority went from 36-47% to
+  11-16% of the core, with the same boot digest and 0 desyncs.
+- **Rosters.** A room on a roster pack set loads the same pack as every seat
+  (docs/ROSTER_SETS.md); the launcher finds it beside itself or in
+  `/opt/nhl94-rosters` and stops if it is missing.
 - **Lifecycle.** The process dies with the room (killed and reaped) and is
   replaced on a re-start. The creator leaving a server-hosted room hands it to the
   next seated player instead of closing it, so the match goes on (the creator's
@@ -471,7 +490,7 @@ time-sync behaviour can be measured.
 |---|---|
 | 1 Baseline | done |
 | 2 Toy driver | done (`rb_driver_test` auth cases) |
-| 3 NHL94 | done; in use on the web build. Added since: audio-safe clock (3a), room slowdown removed, slow-device LOD, adaptive H, per-seat input delay, desync repair (5). Wire v8 |
+| 3 NHL94 | done; in use on the web build. Added since: audio-safe clock (3a), room slowdown removed, slow-device LOD, adaptive H, per-seat input delay, desync repair (5), input forwarding in server-hosted rooms (§8). Wire v9 |
 | 4 Drop-in / late join | the browser lobby launches auth rooms; the native lobby (desktop app) still launches the episode stack |
 | 5 Polish | open: changed-rows-only encoding, remote-skater smoothing, netplay HUD |
 

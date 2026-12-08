@@ -4,7 +4,7 @@
 //
 //   const rom = initRom(root, onChange);   // rom.bytes, rom.roster, rom.fp
 //
-// initRom fills `root` with the ROM row (state, Choose ROM…, forget) and the
+// initRom fills `root` with the ROM row (state, Choose game file…, Remove file) and the
 // note about where the image comes from, loads a stored image and calls
 // onChange(rom) whenever the image changes (null bytes when forgotten).
 
@@ -32,14 +32,19 @@ export function initRom(root, onChange = () => {}) {
   root.classList.add('rom-body');
   root.innerHTML = `
     <div class="rom-row">
-      <span class="rom-state">No ROM chosen yet.</span>
-      <label class="button">Choose ROM…<input type="file" accept=".bin,.md,.gen,.smd" hidden></label>
-      <button type="button" class="link" hidden>forget</button>
+      <span class="rom-state">Your game file: needed before you can play.</span>
+      <button type="button" class="rom-pick">Choose game file…</button>
+      <input type="file" accept=".bin,.md,.gen,.smd" hidden>
+      <button type="button" class="link rom-forget" hidden>Remove file</button>
     </div>
-    <p class="hint">The game runs from your own copy of the NHL Hockey ’94 (Genesis, USA) cartridge image
-      (<code>NHL94.bin</code>, CRC32 <code>9438F5DD</code>). It stays in this browser and is never uploaded.
-      <a href="https://www.nhl94.com/multimedia/apps/nhl94_original_bin.zip" target="_blank" rel="noopener">Get original nhl94 bin</a></p>`;
-  const stateEl = root.querySelector('.rom-state'), file = root.querySelector('input'), forget = root.querySelector('button');
+    <details class="hint"><summary>Which file? (it stays on your computer)</summary>
+      <p>The game runs from your own copy of the NHL Hockey ’94 cartridge image (Sega Genesis, USA:
+        <code>NHL94.bin</code>, CRC32 <code>9438F5DD</code>). It stays in this browser and is never uploaded.
+        <a href="https://www.nhl94.com/multimedia/apps/nhl94_original_bin.zip" target="_blank" rel="noopener noreferrer">Where to get NHL94.bin</a></p>
+    </details>`;
+  const stateEl = root.querySelector('.rom-state'), file = root.querySelector('input'), forget = root.querySelector('.rom-forget');
+  const pick = root.querySelector('.rom-pick');
+  pick.addEventListener('click', () => file.click());
   const rom = { bytes: null, roster: null, fp: '' };
   const show = (text, cls = '') => { stateEl.textContent = text; stateEl.className = 'rom-state ' + cls; };
 
@@ -49,8 +54,10 @@ export function initRom(root, onChange = () => {}) {
     if (bytes && !rom.roster) console.warn('nhl94: this ROM’s rosters do not match the game’s table: no player picks');
     // The lobby's disc fingerprint: rooms only take players with the same image.
     rom.fp = bytes ? [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('') : '';
-    if (bytes) show('ROM ready (NHL Hockey ’94, CRC32 9438F5DD).', 'ok'); else show('No ROM chosen yet.');
+    if (bytes) show('✓ Game file ready (NHL Hockey ’94).', 'ok'); else show('Your game file: needed before you can play.');
     forget.hidden = !bytes;
+    pick.textContent = bytes ? 'Change file…' : 'Choose game file…';
+    pick.classList.toggle('secondary', !!bytes);
     onChange(rom);
   }
   file.addEventListener('change', async () => {
@@ -59,7 +66,7 @@ export function initRom(root, onChange = () => {}) {
     if (!f) return;
     const bytes = new Uint8Array(await f.arrayBuffer());
     const bad = romProblem(bytes);
-    if (bad) { show(`That file is not the NHL Hockey ’94 cartridge image: ${bad}.`, 'err'); return; }
+    if (bad) { show(`That file is not the NHL Hockey ’94 (USA) game file: ${bad}.`, 'err'); return; }
     await stored('put', bytes);
     adopt(bytes);
   });

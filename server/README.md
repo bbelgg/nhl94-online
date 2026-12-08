@@ -52,7 +52,8 @@ Clients often default to `ws://127.0.0.1:8765` for local bring-up.
 
 ```bash
 cp .env.example .env
-# BIND_ADDR=0.0.0.0:8765 is the MotK-friendly default
+# .env.example sets BIND_ADDR=0.0.0.0:8765 (LAN / MotK); unset, the server
+# listens on 127.0.0.1:8765 only (behind a reverse proxy on the same host)
 
 cargo run
 # optional: cargo run -- --debug

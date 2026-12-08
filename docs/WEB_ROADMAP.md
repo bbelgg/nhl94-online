@@ -2,6 +2,14 @@
 
 Status: **plan** (2026-12-03). Nothing here is started.
 
+Update (2026-12-08): the browser version is built and in public use. Done since the plan:
+the authority-sealed netcode (wire v9, [HOST_AUTHORITY_PLAN.md](HOST_AUTHORITY_PLAN.md)), the
+WASM build with the game fiber under Asyncify ([WEB_BUILD.md](WEB_BUILD.md)), rooms over the lobby
+server's WebSocket relay behind TLS, server-hosted rooms (a headless authority per room, with a CPU
+and memory budget for running matches), smooth play ([SMOOTH_PLAY_PLAN.md](SMOOTH_PLAY_PLAN.md)),
+and roster sets ([ROSTER_SETS.md](ROSTER_SETS.md)). Not done: WebRTC between players (every room
+goes through the relay) and a threaded build. The rest of this file is the original plan.
+
 **Goal:** open a link, pick your ROM once, join a room, and play everything the desktop build
 plays today. That includes Position lock 4v4 and 6v6 with up to 12 humans and CPU fill. No login.
 

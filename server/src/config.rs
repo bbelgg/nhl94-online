@@ -38,7 +38,9 @@ pub struct Config {
     /// client's country is resolved from its TCP source IP and shown as a
     /// flag in lobbies. Unset = no flags; private / loopback peers never get one.
     pub geoip_db_path: Option<String>,
-    /// Trust `X-Forwarded-For` for the client's address (GeoIP only).
+    /// Trust `X-Forwarded-For` for the client's address, from a loopback peer
+    /// only (the reverse proxy on this machine). Used for flags and the
+    /// per-address limits.
     ///
     /// OFF by default, and it must stay that way: the header is trivially
     /// spoofable by anyone talking to the server directly, so trusting it
@@ -140,14 +142,23 @@ pub struct Config {
     pub server_host_available: bool,
     /// Why not, for the startup log line. Empty when available.
     pub server_host_note: String,
+    /// `LOBBY_MAX_CONNS` (default 1000), `LOBBY_MAX_CONNS_PER_IP` (8),
+    /// `LOBBY_MAX_ROOMS_PER_IP` (2): lobby connections in all and per
+    /// address, and rooms led from one address. 0 = no cap. Per-address caps
+    /// skip loopback (see `ws_lobby::LobbyLimits`), so behind a reverse proxy
+    /// they need `TRUST_PROXY_HEADER`.
+    pub lobby_limits: crate::ws_lobby::LobbyLimits,
 }
 
 impl Config {
     pub fn from_env() -> Result<Self> {
         let _ = dotenvy::dotenv();
 
-        // MotK / psxrecomp clients default to ws://127.0.0.1:8765.
-        let bind_addr = env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8765".to_string());
+        // MotK / psxrecomp clients default to ws://127.0.0.1:8765. Loopback by
+        // default: a public deployment sits behind a reverse proxy on the same
+        // host, and one that should listen on every interface (a LAN server)
+        // says so with BIND_ADDR=0.0.0.0:8765.
+        let bind_addr = env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8765".to_string());
         let database_url = env::var("DATABASE_URL").ok().filter(|s| !s.is_empty());
         let require_auth = parse_bool_env(&env::var("REQUIRE_AUTH").unwrap_or_default());
         let discord_client_id = env::var("DISCORD_CLIENT_ID").ok().filter(|s| !s.trim().is_empty());
@@ -334,8 +345,21 @@ impl Config {
             .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
         let (server_host_available, server_host_note) =
             server_host_status(host_launcher.as_deref(), host_rom.as_deref());
+        let limit_defaults = crate::ws_lobby::LobbyLimits::default();
+        let lobby_limits = crate::ws_lobby::LobbyLimits {
+            max_conns: parse_u64_env("LOBBY_MAX_CONNS", limit_defaults.max_conns as u64) as usize,
+            max_conns_per_ip: parse_u64_env(
+                "LOBBY_MAX_CONNS_PER_IP",
+                limit_defaults.max_conns_per_ip as u64,
+            ) as usize,
+            max_rooms_per_ip: parse_u64_env(
+                "LOBBY_MAX_ROOMS_PER_IP",
+                limit_defaults.max_rooms_per_ip as u64,
+            ) as usize,
+        };
 
         Ok(Config {
+            lobby_limits,
             host_node,
             host_launcher,
             host_rom,

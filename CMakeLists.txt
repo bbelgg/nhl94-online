@@ -166,6 +166,7 @@ add_executable(NHL94Recomp
     "${GAME_DIR}/nhl94_builds.c"
     "${NHL94_ROSTER_DIR}/nhl94_roster_table.c"
     "${GAME_DIR}/nhl94_roster_runtime.c"
+    "${GAME_DIR}/nhl94_roster_sets.c"
 )
 add_dependencies(NHL94Recomp ${NHL94_GEN_TARGET})
 

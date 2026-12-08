@@ -1,6 +1,8 @@
 // NHL '94 Online: the player picker (loadout), shared by the lobby page
-// (app.js) and the offline page (offline.html). The roster comes from the
+// (app.js) and the practice page (offline.js). The roster comes from the
 // player's own ROM; nothing from the ROM is ever served by the site.
+
+import { crc32, ROSTERS, rosterPackFile, rosterPackImage } from './launch_env.js';
 
 // ── rosters ─────────────────────────────────────────────────────────────────
 // The same walk as game/nhl94_roster_runtime.c (and tools/builds/gen_roster.py),
@@ -9,51 +11,52 @@
 const ROSTER_CRC = 0xb097e261;   // g_nhl_table_crc (684 players)
 const B32 = '0123456789ABCDEFGHIJKLMNOPQRSTUV';
 const ROLES = ['G', 'LD', 'RD', 'LW', 'C', 'RW'];   // ROM line-set order
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-function crc32u(prev, bytes) {
-  let c = ~prev >>> 0;
-  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  return ~c >>> 0;
-}
 export function parseRoster(rom) {
-  const be16 = (a) => (rom[a] << 8) | rom[a + 1];
   const be32 = (a) => ((rom[a] << 24) | (rom[a + 1] << 16) | (rom[a + 2] << 8) | rom[a + 3]) >>> 0;
-  const text = (a, n) => String.fromCharCode(...rom.subarray(a, a + n));
   if (be32(0x30a) !== 0) return null;
+  return walkRoster(rom, (t) => be32(0x30e + 4 * t), 0x30e + 4 * 28, 0x100000, 684, ROSTER_CRC);
+}
+// A roster pack's teams (launch_env.js rosterPackImage): the image the game
+// maps at $400000, with its 28 team pointers at the start. set: the pack's
+// ROSTERS entry (its player count and table CRC).
+export function parsePackRoster(image, set) {
+  const be32 = (a) => ((image[a] << 24) | (image[a + 1] << 16) | (image[a + 2] << 8) | image[a + 3]) >>> 0;
+  if (!image || image.length < 4 * 28) return null;
+  return walkRoster(image, (t) => be32(4 * t) - 0x400000, 4 * 28, image.length, set.players, set.table);
+}
+// mem: the bytes holding the records; base(t): team t's record in mem; records
+// lie in [lo, hi). The walk the game makes, with the count and CRC it must give.
+function walkRoster(mem, base0, lo, hi, count, tableCrc) {
+  const be16 = (a) => (mem[a] << 8) | mem[a + 1];
+  const text = (a, n) => String.fromCharCode(...mem.subarray(a, a + n));
   const teams = [], players = [];
   let crc = 0;
   for (let t = 0; t < 28; t++) {
-    const base = be32(0x30e + 4 * t);
-    if (base < 0x30e + 4 * 28 || base >= 0x100000 - 64 || (base & 1)) return null;
+    const base = base0(t);
+    if (base < lo || base >= hi - 64 || (base & 1)) return null;
     const hdr = [0, 1, 2, 3, 4, 5].map((i) => be16(base + 2 * i));
     const str = [];
     for (let i = 0, a = base + hdr[2]; i < 3; i++) {   // city, abbreviation, nickname
+      if (a + 2 > hi) return null;
       const n = be16(a);
-      if (n < 2 || n >= 64) return null;
+      if (n < 2 || n >= 64 || a + n > hi) return null;
       let len = 0;
-      while (len < n - 2 && rom[a + 2 + len]) len++;
+      while (len < n - 2 && mem[a + 2 + len]) len++;
       str.push(text(a + 2, len));
       a += n;
     }
-    const l1 = rom.subarray(base + hdr[3], base + hdr[3] + 6);   // line 1 (G LD RD LW C RW)
+    if (base + hdr[3] + 6 > hi) return null;
+    const l1 = mem.subarray(base + hdr[3], base + hdr[3] + 6);   // line 1 (G LD RD LW C RW)
     const team = { idx: t, city: str[0], abbr: str[1], nick: str[2], players: [] };
-    for (let p = base + hdr[0], slot = 0; be16(p) !== 2; slot++) {
+    for (let p = base + hdr[0], slot = 0; p + 2 <= hi && be16(p) !== 2; slot++) {
       const ln = be16(p);
-      if (ln < 4 || ln > 40 || slot >= 26) return null;
+      if (ln < 4 || ln > 40 || slot >= 26 || p + ln + 8 > hi) return null;
       let len = ln - 2;
-      while (len > 0 && rom[p + 2 + len - 1] === 0) len--;
-      const attr = rom.slice(p + ln, p + ln + 8);
-      crc = crc32u(crc, [t, slot]);
-      crc = crc32u(crc, attr);
-      crc = crc32u(crc, [...rom.subarray(p + 2, p + 2 + len), 0]);
+      while (len > 0 && mem[p + 2 + len - 1] === 0) len--;
+      const attr = mem.slice(p + ln, p + ln + 8);
+      crc = crc32([t, slot], crc);
+      crc = crc32(attr, crc);
+      crc = crc32([...mem.subarray(p + 2, p + 2 + len), 0], crc);
       const pl = {
         team, slot, name: text(p + 2, len), attr, goalie: attr[5] === 0,
         role: ROLES.find((_, r) => l1[r] === slot + 1) || '', tok: B32[t] + B32[slot],
@@ -65,9 +68,32 @@ export function parseRoster(rom) {
     }
     teams.push(team);
   }
-  if (players.length !== 684 || crc !== ROSTER_CRC) return null;
+  if (players.length !== count || crc !== tableCrc) return null;
   return { teams, byTok: new Map(players.map((p) => [p.tok, p])) };
 }
+// A roster set's pack from our server (rosters/<id>.n94r), fetched once per page
+// and checked against its id: resolves to { bytes, roster } or { error }. Each
+// page writes the bytes into its game at launch (launch_env.js ROSTER_PACK_PATH).
+const packs = new Map();
+export function loadRosterPack(id) {
+  if (!packs.has(id)) packs.set(id, (async () => {
+    try {
+      const r = await fetch(`rosters/${rosterPackFile(id)}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      const image = rosterPackImage(bytes, id);
+      if (!image) throw new Error('the file is not the roster set it should be');
+      const roster = parsePackRoster(image, Object.values(ROSTERS).find((x) => x.pack === id));
+      if (!roster) throw new Error('its teams do not read as the game reads them');
+      return { bytes, roster };
+    } catch (e) {
+      console.warn(`nhl94: roster pack ${id}: ${e.message || e}`);
+      return { error: String(e.message || e) };
+    }
+  })());
+  return packs.get(id);
+}
+
 // The desktop picker's summary: ratings on the ROM's own 0-6 scale.
 export function pickDetail(p) {
   const a = p.attr;
@@ -77,13 +103,16 @@ export function pickDetail(p) {
 }
 
 // ── this browser's picks: one skater and one goalie, kept in localStorage ───
-// ('--' = team default). Both pages read the same keys.
-export function myPicks() {
-  return { S: localStorage.getItem('nhl94.pick.S') || '--', G: localStorage.getItem('nhl94.pick.G') || '--' };
+// ('--' = team default). Both pages read the same keys. A token names a roster
+// slot, so each roster set (launch_env.js ROSTERS) keeps its own picks; the
+// original rosters keep the keys they always had.
+const pickKey = (cls, set) => (set && set !== 'original' ? `nhl94.pick.${set}.${cls}` : `nhl94.pick.${cls}`);
+export function myPicks(set) {
+  return { S: localStorage.getItem(pickKey('S', set)) || '--', G: localStorage.getItem(pickKey('G', set)) || '--' };
 }
-export function storePick(cls, tok) {
-  if (tok === '--') localStorage.removeItem(`nhl94.pick.${cls}`);
-  else localStorage.setItem(`nhl94.pick.${cls}`, tok);
+export function storePick(cls, tok, set) {
+  if (tok === '--') localStorage.removeItem(pickKey(cls, set));
+  else localStorage.setItem(pickKey(cls, set), tok);
 }
 export function validPick(roster, tok, goalie) {
   const p = roster && roster.byTok.get(tok);
@@ -95,16 +124,26 @@ export function pickName(roster, tok) {
 }
 
 // ── the dialog ──────────────────────────────────────────────────────────────
-// The page supplies the markup (#pick-dlg, #pick-title, #pick-search,
-// #pick-list, #pick-default). onChoose(cls, tok) gets 'S' or 'G' and a token
-// ('--' = team default) and stores it.
-export function initPicker({ getRoster, onChoose }) {
-  const $ = (id) => document.getElementById(id);
+// onChoose(cls, tok) gets 'S' or 'G' and a token ('--' = team default) and
+// stores it. The dialog's markup is made here (static, no outside text).
+export function initPicker({ getRoster, onChoose, getSet = () => 'original' }) {
+  const dlg = document.createElement('dialog');
+  dlg.id = 'pick-dlg';
+  dlg.innerHTML = `<form method="dialog">
+      <h2 id="pick-title">Choose your player</h2>
+      <p class="hint">Any player on any <span id="pick-set">NHL ’94</span> team. You keep his ratings (0-6), number and
+        name for the whole game. Team default = your team’s own first-line player at your position.</p>
+      <input id="pick-search" placeholder="Search: name, team, city or #number" autocomplete="off" aria-label="Search players">
+      <div id="pick-list"></div>
+      <div class="row end"><button type="button" id="pick-default" class="secondary">Team default</button><button value="cancel" class="secondary">Close</button></div>
+    </form>`;
+  document.body.append(dlg);
+  const $ = (id) => dlg.querySelector('#' + id);
   let goalie = false, first = null;
   function render() {
     const roster = getRoster();
     const words = $('pick-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const cur = myPicks()[goalie ? 'G' : 'S'];
+    const cur = myPicks(getSet())[goalie ? 'G' : 'S'];
     const list = $('pick-list');
     list.textContent = '';
     first = null;
@@ -139,7 +178,7 @@ export function initPicker({ getRoster, onChoose }) {
   }
   function choose(tok) {
     onChoose(goalie ? 'G' : 'S', tok);
-    $('pick-dlg').close();
+    dlg.close();
   }
   $('pick-search').addEventListener('input', render);
   $('pick-search').addEventListener('keydown', (e) => {
@@ -153,9 +192,10 @@ export function initPicker({ getRoster, onChoose }) {
       if (!getRoster()) return;
       goalie = isGoalie;
       $('pick-title').textContent = goalie ? 'Choose your goalie' : 'Choose your skater';
+      $('pick-set').textContent = getSet() === 'original' ? 'NHL ’94' : ROSTERS[getSet()].name;
       $('pick-search').value = '';
       render();
-      $('pick-dlg').showModal();
+      dlg.showModal();
       $('pick-search').focus();
     },
   };

@@ -42,16 +42,11 @@
  */
 #include "nhl94_builds.h"
 #include "nhl94_roster_table.h"
-/* Runtime roster (web builds): the tables are empty until read from the ROM;
- * every use goes through these so the first one fills them. */
-#ifdef NHL94_ROSTER_RUNTIME
-void nhl94_roster_ensure(void);
-#define NHL_TEAMS()   (nhl94_roster_ensure(), g_nhl_teams)
-#define NHL_PLAYERS() (nhl94_roster_ensure(), g_nhl_players)
-#else
-#define NHL_TEAMS()   g_nhl_teams
-#define NHL_PLAYERS() g_nhl_players
-#endif
+/* The picker's table: a roster pack's when one is active (nhl94_roster_sets.c),
+ * else the cartridge's (runtime web builds fill it from the ROM on first use). */
+#include "nhl94_roster_sets.h"
+#define NHL_TEAMS()   nhl94_rs_teams()
+#define NHL_PLAYERS() nhl94_rs_players()
 #include "nhl94_seats.h"
 #include "nhl94_mode.h"
 #include "nhl94_ram.h"
@@ -135,7 +130,7 @@ static int pidx(int team, int slot) { return (int)NHL_TEAMS()[team].first + slot
 static int tok_of(int team, int slot) { return team * 32 + slot; }     /* the picker's row id */
 static int is_goalie(const NhlRosterPlayer *p) { return p->flags & 1; }
 
-static uint16_t table_id(void) { return (uint16_t)(g_nhl_table_crc & 0xFFFFu); }
+static uint16_t table_id(void) { return (uint16_t)(nhl94_rs_table_crc() & 0xFFFFu); }
 
 /* ---- the ROM walk (what the latch does; verify_rom checks the table against it) ---- */
 static uint32_t rom_team_base(int team) { return glue_peek32(ROM_TEAMTAB + 4u * (unsigned)team); }
@@ -144,7 +139,7 @@ static uint32_t rom_team_base(int team) { return glue_peek32(ROM_TEAMTAB + 4u * 
  * the record incl. its 8 rating bytes; 0 when there is no such record. */
 static uint32_t rom_record(uint32_t base, int slot, unsigned *total)
 {
-    if (base < ROM_TEAMTAB + 4u * NHL_NTEAMS || base >= 0x100000u || slot < 0 || slot >= 26) return 0;
+    if (!nhl94_rs_team_base_ok(base) || slot < 0 || slot >= 26) return 0;
     uint32_t p = base + rd16(base);
     for (int i = 0;; i++) {
         unsigned ln = rd16(p);
@@ -808,7 +803,7 @@ int nhl94_builds_lobby_query(const char *image, int seat, const char *filter, st
     int team, role, n = 0;
     if (!image_role(image, seat, &team, &role) || !rows || max <= 0) return 0;
     int goalie = role == NHL94_POS_G;
-    for (unsigned i = 0; i < g_nhl_nplayers && n < max; i++) {
+    for (unsigned i = 0, np = nhl94_rs_nplayers(); i < np && n < max; i++) {
         const NhlRosterPlayer *p = &NHL_PLAYERS()[i];
         if (is_goalie(p) != goalie || !nhl94_builds_filter_match(filter, (int)i)) continue;
         const NhlRosterTeam *t = &NHL_TEAMS()[p->team];

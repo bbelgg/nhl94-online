@@ -20,6 +20,8 @@
 /* ---- stubs: a ROM-backed bus, RAM reads 0 ---- */
 static uint8_t t_rom[0x100000];
 M68KState g_cpu;
+uint8_t  g_rom[0x400000], *g_rom_ext;   /* nhl94_roster_sets.c (no pack here) */
+uint32_t g_rom_ext_size;
 uint8_t  glue_peek8(uint32_t a) { return a < 0x100000 ? t_rom[a] : 0; }
 uint16_t glue_peek16(uint32_t a) { return (uint16_t)(glue_peek8(a) << 8 | glue_peek8(a + 1)); }
 uint32_t glue_peek32(uint32_t a) { return (uint32_t)glue_peek16(a) << 16 | glue_peek16(a + 2); }

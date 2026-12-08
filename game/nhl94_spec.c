@@ -19,6 +19,7 @@
  * the generated dispatch table and falls back to the Tier-3 floor.
  */
 #include "game_spec.h"
+#include "nhl94_roster_sets.h"
 #include "genesis_runtime.h"
 #include "genesis_host_mem.h"
 #include "nhl94_view.h"
@@ -124,6 +125,7 @@ static void nhl94_netplay_config_image(char *out, size_t cap)
     size_t l = out ? strnlen(out, cap) : 0;
     if (out && h > 1 && l < cap)
         snprintf(out + l, cap - l, "%snhl94.cpu=%u", l ? ";" : "", h);
+    nhl94_rs_config_image(out, cap);    /* another season's rosters: every peer must have the pack */
     nhl94_seats_config_image(out, cap);
 }
 
@@ -138,6 +140,7 @@ static int nhl94_netplay_config_adopt(const char *line)
         if (v < 1 || v > 8) return 1;                 /* cannot run it: refuse */
         h = (unsigned)v;
     }
+    if (nhl94_rs_adopt(line)) return 1;              /* another roster pack, or none: refuse */
     if (nhl94_seats_adopt(line)) return 1;
     s_headroom_adopted = h == headroom_local() ? 0u : h;   /* our own value: keep following the setting */
     return 0;
@@ -190,7 +193,7 @@ const GameSpec g_game_spec = {
     .dispatch_main_loop_pc  = 0u,
     .call_periodic          = NULL,
 
-    .on_post_reset          = NULL,
+    .on_post_reset          = nhl94_rs_apply,   /* roster pack (nhl94_roster_sets.c) */
     .on_frame_pre           = NULL,
     .on_frame_post          = NULL,
     .on_hblank              = NULL,

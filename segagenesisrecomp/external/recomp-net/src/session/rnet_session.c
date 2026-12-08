@@ -1,6 +1,10 @@
 #include "recomp_net/recomp_net.h"
 #include "recomp_net/startup_profiles.h"
 
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/eventloop.h>
+#endif
+
 #include "ice/rnet_ice_internal.h"
 #include "input/rnet_rings.h"
 #include "platform/rnet_platform.h"
@@ -141,6 +145,47 @@ typedef struct RNetRepairRx
     rnet_u32 done_id, done_total; /* last completed: stale/re-ack filter */
 } RNetRepairRx;
 
+/* Input forwarding, the authority's side (cfg.input_forward; wire v9). Each
+ * guest's INPUT reaches only the authority; this sends every seat's rows on
+ * to the guests in INPUT_FWD:
+ *   - new rows as soon as they arrive (the relay link's message event runs a
+ *     "kick" between frames, which takes in INPUT only -- every other packet
+ *     is held, in order, for the frame's own pump), else on the next pump;
+ *   - every RNET_FWD_FULL_MS the whole window each guest still lacks, from
+ *     the guests' INPUT ack vectors: a datagram the relay shed, a guest that
+ *     fell behind.
+ * A guest's rows reach the others one hop later than through the relay's
+ * fan-out (measured ~2 ms with the kick), for ~1/N of the relay's datagrams. */
+#define RNET_FWD_WINDOW 32u      /* rows per seat in one forward */
+#define RNET_FWD_FULL_MS 50u     /* full-window resend period */
+#define RNET_FWD_HELD_CAP (64u * 1024u)
+#define RNET_FWD_NONE 0xffffffffu
+
+/* Outlives the session while a kick is scheduled (a Node/browser timer cannot
+ * be cancelled from here): destroy clears `s` and the kick frees it. */
+typedef struct RNetFwdKick
+{
+    struct RNetSession *s;
+    int pending;
+} RNetFwdKick;
+
+typedef struct RNetFwd
+{
+    rnet_u32 acks[RNET_MAX_SLOTS][RNET_MAX_SLOTS]; /* guest g's contiguous ack of seat k */
+    rnet_u8 acks_seen[RNET_MAX_SLOTS];
+    rnet_u32 sent_tip[RNET_MAX_SLOTS]; /* newest row of seat k forwarded */
+    rnet_u16 epoch;                    /* input_epoch sent_tip belongs to */
+    rnet_u64 full_ms;
+    rnet_u8 seat_buf[RNET_MAX_SLOTS * RNET_FWD_WINDOW];
+    RNetWireFrame row_buf[RNET_MAX_SLOTS * RNET_FWD_WINDOW];
+    /* Held datagrams, each <u16 len><bytes>: what a kick read but left for
+     * the frame's pump. Linear; reset when drained. */
+    rnet_u8 held[RNET_FWD_HELD_CAP];
+    size_t held_len;
+    RNetFwdKick *kick;
+    RNetInputFwdStats st;
+} RNetFwd;
+
 struct RNetSession
 {
     /* Fixed startup agreement. Reserved RB_SYNC ops are consumed here, never
@@ -180,11 +225,17 @@ struct RNetSession
     rnet_u32 remote_contiguous_ack[RNET_MAX_SLOTS];
     rnet_u32 peer_ack_tick[RNET_MAX_SLOTS];
     rnet_u8 peer_ack_seen[RNET_MAX_SLOTS];
+    /* Input forwarding (cfg.input_forward): the authority's state (NULL on
+     * every other seat) and, on a guest, what arrived. */
+    struct RNetFwd *fwd;
+    rnet_u32 fwd_rx_packets;
+    rnet_u32 fwd_rx_rows;
     rnet_u64 last_hello_ms;
     rnet_u64 last_ready_ms;
     rnet_u64 last_input_ms;
     rnet_u32 last_input_tip;
     int last_input_tip_valid;
+    int last_input_had_tip; /* that send carried the tip's own row */
     int is_sim_authority; /* local_slot == 0 sends START */
     /* 1 when this session owns no seat: it simulates every slot from the
      * wire, contributes no input, and never becomes sim authority. */
@@ -1978,6 +2029,13 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
                 s->obs_seen_valid[pkt->local_slot] = 1;
             }
         }
+        /* Forwarding authority: which rows of every seat this guest holds. */
+        if (s->fwd != NULL && pkt->local_slot > 0 && pkt->local_slot < s->cfg.slot_count &&
+            pkt->local_slot < RNET_MAX_SLOTS && pkt->ack_count == s->cfg.slot_count)
+        {
+            memcpy(s->fwd->acks[pkt->local_slot], pkt->acks, sizeof(rnet_u32) * pkt->ack_count);
+            s->fwd->acks_seen[pkt->local_slot] = 1;
+        }
         if (s->cfg.slot_count > 2 && pkt->local_slot < s->cfg.slot_count &&
             pkt->ack_count == s->cfg.slot_count &&
             rnet_config_slot_occupied(&s->cfg, pkt->local_slot))
@@ -1997,6 +2055,48 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         {
             s->highest_remote_ack = pkt->ack_tick;
             link_rtt_note_ack(s, pkt->local_slot, pkt->ack_tick);
+        }
+        break;
+    case RNET_PKT_INPUT_FWD:
+        /* Every seat's rows, from the authority (wire slot 0) of a forwarding
+         * room. Seat 0's own rows still come in its INPUT. A new row is also
+         * the evidence that its seat is alive (we no longer hear it). */
+        if (!s->cfg.input_forward || s->is_sim_authority || pkt->local_slot != 0 ||
+            pkt->input_epoch != s->input_epoch)
+        {
+            break;
+        }
+        {
+            size_t cur = 0;
+            rnet_u8 seat, cnt, sz;
+            rnet_u32 first;
+            const rnet_u8 *bytes;
+            rnet_u64 now = session_now(s);
+            while (rnet_proto_input_fwd_block(pkt, &cur, &seat, &cnt, &sz, &first, &bytes))
+            {
+                rnet_u32 before;
+                int j;
+                if (seat == 0 || seat >= s->cfg.slot_count || seat == s->cfg.local_slot)
+                    continue;
+                before = s->remote_contiguous_ack[seat];
+                for (j = 0; j < (int)cnt; ++j)
+                {
+                    RNetWireFrame f;
+                    f.tick = first + (rnet_u32)j;
+                    f.size = sz;
+                    memcpy(f.bytes, bytes + (size_t)j * sz, sz);
+                    store_remote_frame(s, seat, &f);
+                    if (s->is_observer && (!s->obs_seen_valid[seat] || f.tick > s->obs_seen_tip[seat]))
+                    {
+                        s->obs_seen_tip[seat] = f.tick;
+                        s->obs_seen_valid[seat] = 1;
+                    }
+                }
+                if (s->remote_contiguous_ack[seat] != before)
+                    s->peer_rx_ms[seat] = now ? now : 1u;
+            }
+            s->fwd_rx_packets++;
+            s->fwd_rx_rows += pkt->fwd_rows;
         }
         break;
     case RNET_PKT_DELAY_SYNC:
@@ -2525,6 +2625,60 @@ static int packet_sender_slot(const RNetDecodedPacket *pkt)
     }
 }
 
+/* One datagram off the wire: 1 when it decodes and is this session's. */
+static int recv_decode(RNetSession *s, const rnet_u8 *buf, int n, RNetDecodedPacket *pkt)
+{
+    return rnet_proto_decode(buf, (size_t)n, s->cfg.protocol_magic, pkt) == 0 &&
+           pkt->session_id == s->cfg.session_id;
+}
+
+/* Handle a decoded datagram: liveness, then the packet itself. */
+static void recv_handle(RNetSession *s, const RNetDecodedPacket *pkt)
+{
+    int from = packet_sender_slot(pkt);
+    rnet_u64 rx_now;
+    /* A seat the table dropped is a ghost: its INPUT rows are still
+     * stored (rows below its drop wire are real, and the authority
+     * re-serves them in its name), but nothing else it says counts and
+     * it does not prove the seat alive. */
+    int ghost = from >= 0 && from != (int)s->wire_slot && occ_absent_latest(s, from);
+    if (ghost && pkt->type != RNET_PKT_INPUT)
+        return;
+    rnet_transport_accept_pending_peer(&s->transport);
+    /* Liveness is the seats' business: a seat whose only peer died
+     * must not be kept "connected" by spectators' traffic (catch-up
+     * requests, their FRAME_COMMITs), and a spectator is alive while
+     * the SEATS are -- not while other spectators are. */
+    rx_now = session_now(s);
+    if (from < (int)s->cfg.slot_count && !ghost)
+        s->last_peer_rx_ms = rx_now;
+    if (from >= 0 && from < RNET_MAX_SLOTS && from != (int)s->wire_slot && !ghost)
+    {
+        s->peer_rx_ms[from] = rx_now ? rx_now : 1u;
+    }
+    s->packets_rx++;
+    handle_decoded(s, pkt);
+}
+
+/* Datagrams a between-frame kick read but did not handle, in arrival order. */
+static void fwd_held_drain(RNetSession *s, RNetDecodedPacket *pkt)
+{
+    size_t at = 0;
+    RNetFwd *f = s->fwd;
+    if (f == NULL || f->held_len == 0u)
+        return;
+    while (at + 2u <= f->held_len)
+    {
+        int n = (int)(f->held[at] | ((unsigned)f->held[at + 1u] << 8));
+        if (recv_decode(s, f->held + at + 2u, n, pkt))
+            recv_handle(s, pkt);
+        at += 2u + (size_t)n;
+        if (s->fwd != f)
+            return; /* cannot happen today; handle_decoded never frees it */
+    }
+    f->held_len = 0u;
+}
+
 static void pump_recv(RNetSession *s)
 {
     rnet_u8 buf[RNET_MAX_PACKET];
@@ -2538,6 +2692,8 @@ static void pump_recv(RNetSession *s)
     if (guard < 64)
         guard = 64;
 
+    /* What a kick left: older than anything still on the wire. */
+    fwd_held_drain(s, &pkt);
     while (guard-- > 0)
     {
         n = rnet_transport_recv(&s->transport, buf, sizeof(buf));
@@ -2545,33 +2701,8 @@ static void pump_recv(RNetSession *s)
         {
             break;
         }
-        if (rnet_proto_decode(buf, (size_t)n, s->cfg.protocol_magic, &pkt) == 0 &&
-            pkt.session_id == s->cfg.session_id)
-        {
-            int from = packet_sender_slot(&pkt);
-            rnet_u64 rx_now;
-            /* A seat the table dropped is a ghost: its INPUT rows are still
-             * stored (rows below its drop wire are real, and the authority
-             * re-serves them in its name), but nothing else it says counts and
-             * it does not prove the seat alive. */
-            int ghost = from >= 0 && from != (int)s->wire_slot && occ_absent_latest(s, from);
-            if (ghost && pkt.type != RNET_PKT_INPUT)
-                continue;
-            rnet_transport_accept_pending_peer(&s->transport);
-            /* Liveness is the seats' business: a seat whose only peer died
-             * must not be kept "connected" by spectators' traffic (catch-up
-             * requests, their FRAME_COMMITs), and a spectator is alive while
-             * the SEATS are -- not while other spectators are. */
-            rx_now = session_now(s);
-            if (from < (int)s->cfg.slot_count && !ghost)
-                s->last_peer_rx_ms = rx_now;
-            if (from >= 0 && from < RNET_MAX_SLOTS && from != (int)s->wire_slot && !ghost)
-            {
-                s->peer_rx_ms[from] = rx_now ? rx_now : 1u;
-            }
-            s->packets_rx++;
-            handle_decoded(s, &pkt);
-        }
+        if (recv_decode(s, buf, n, &pkt))
+            recv_handle(s, &pkt);
     }
 }
 
@@ -4246,6 +4377,10 @@ static int emit_local_rows(RNetSession *s, rnet_u32 lo, rnet_u32 hi)
     return sent;
 }
 
+/* How long a pump waits for the next tip's row to be
+ * sampled before it resends the older rows without it (a seat stalled before
+ * sampling: a hold, a gate). Longer than a frame at 30 fps. */
+#define RNET_TIP_WAIT_MS 50u
 static void send_input_bundle(RNetSession *s)
 {
     int red = (int)s->cfg.bundle_redundancy;
@@ -4253,6 +4388,8 @@ static void send_input_bundle(RNetSession *s)
     rnet_u32 lo;
     rnet_u8 slot;
     int sent_any = 0;
+    int have_tip;
+    RNetInputSample tip_row;
     rnet_u64 now = session_now(s);
 
     /* The one choke point for "a spectator sends no input".
@@ -4276,10 +4413,23 @@ static void send_input_bundle(RNetSession *s)
         return;
     }
     tip = rnet_wire_tick_from_sim(s->sim_tick, s->delay);
+    have_tip = rnet_ring_get(&s->local_ring, tip, &tip_row);
     /* A new future tip is latency-sensitive and sends immediately. Repeated
-     * pumps for the same tip are reliability retransmits, not new data. */
+     * pumps for the same tip are reliability retransmits, not new data --
+     * unless this send is the first to carry the tip's own row. */
     if (s->last_input_tip_valid && s->last_input_tip == tip &&
-        now - s->last_input_ms < 8ULL)
+        (s->last_input_had_tip || !have_tip) && now - s->last_input_ms < 8ULL)
+    {
+        return;
+    }
+    /* The tip moved on (set_sim_tick) and its row is sampled right after this
+     * pump, in the same host iteration (prepare_local_tip, try_admit). Sending
+     * now would only repeat rows that left a frame ago; it also used to count as
+     * the tip's send, so the 8 ms rule above dropped the send that carried the
+     * new row and the row waited a whole frame for the next pump. Wait for the
+     * row; a seat stalled before sampling resends after RNET_TIP_WAIT_MS. */
+    if (!have_tip && s->last_input_tip_valid && s->last_input_had_tip &&
+        (rnet_s32)(tip - s->last_input_tip) > 0 && now - s->last_input_ms < RNET_TIP_WAIT_MS)
     {
         return;
     }
@@ -4314,8 +4464,9 @@ static void send_input_bundle(RNetSession *s)
                 rnet_u32 peer_lo;
                 if (slot == s->cfg.local_slot || !rnet_config_slot_occupied(&s->cfg, slot) ||
                     occ_absent_latest(s, slot) ||
-                    (occ_absent_now(s, slot) && !s->peer_ack_seen[slot]))
-                    continue;
+                    (occ_absent_now(s, slot) && !s->peer_ack_seen[slot]) ||
+                    (s->cfg.input_forward && !s->is_sim_authority && slot != 0))
+                    continue; /* forwarding guest: our rows reach the others through seat 0 */
                 peer_lo = (!s->peer_ack_seen[slot] || s->peer_ack_tick[slot] == 0xffffffffu)
                               ? 0u : s->peer_ack_tick[slot] + 1u;
                 /* Only a peer that has acked at all can be "behind": one never
@@ -4387,14 +4538,15 @@ static void send_input_bundle(RNetSession *s)
     {
         return;
     }
-    if (!s->last_input_tip_valid || s->last_input_tip != tip)
+    if (have_tip && (!s->last_input_tip_valid || s->last_input_tip != tip || !s->last_input_had_tip))
     {
-        /* First send of this tip: the RTT clock starts here. */
+        /* First send of the tip's row: the RTT clock starts here. */
         s->tip_sent_tick[tip % RNET_HISTORY_LENGTH] = tip;
         s->tip_sent_ms[tip % RNET_HISTORY_LENGTH] = now ? now : 1u;
     }
     s->last_input_ms = now;
     s->last_input_tip = tip;
+    s->last_input_had_tip = have_tip;
     s->last_input_tip_valid = 1;
 }
 
@@ -4652,6 +4804,22 @@ RNetSession *rnet_session_create(const RNetConfig *cfg, const RNetHostVTable *ho
     /* An observer is never authority: its local_slot is the sentinel, never
      * 0, so this already answers no -- stated rather than relied upon. */
     s->is_sim_authority = (!s->is_observer && cfg->local_slot == 0) ? 1 : 0;
+    if (cfg->input_forward && s->is_sim_authority)
+    {
+        int k;
+        s->fwd = (RNetFwd *)calloc(1, sizeof(*s->fwd));
+        if (s->fwd != NULL)
+            s->fwd->kick = (RNetFwdKick *)calloc(1, sizeof(*s->fwd->kick));
+        if (s->fwd == NULL || s->fwd->kick == NULL)
+        {
+            free(s->fwd);
+            free(s);
+            return NULL;
+        }
+        s->fwd->kick->s = s;
+        for (k = 0; k < RNET_MAX_SLOTS; ++k)
+            s->fwd->sent_tip[k] = RNET_FWD_NONE;
+    }
     s->rb_peer_slot = -1;
     s->rb_last_from = -1;
     s->state_taken = -1;
@@ -4673,6 +4841,21 @@ void rnet_session_destroy(RNetSession *s)
     if (s == NULL)
     {
         return;
+    }
+    if (s->fwd != NULL)
+    {
+        const RNetInputFwdStats *st = &s->fwd->st;
+        (void)rnet_transport_set_rx_notify(&s->transport, NULL, NULL);
+        if (st->packets)
+            fprintf(stderr, "recomp-net: input forwarding: %u packets, %u rows (%u new), %u kicks, held max %u B\n",
+                    (unsigned)st->packets, (unsigned)st->rows, (unsigned)st->new_rows, (unsigned)st->kicks,
+                    (unsigned)st->held_max);
+        if (s->fwd->kick->pending)
+            s->fwd->kick->s = NULL; /* the scheduled kick frees it */
+        else
+            free(s->fwd->kick);
+        free(s->fwd);
+        s->fwd = NULL;
     }
     state_clear(s);
     repair_free_all(s);
@@ -5154,12 +5337,201 @@ do_fallback:
 }
 #endif
 
+/* ── input forwarding (authority) ─────────────────────────────────────── */
+
+/* The oldest row of `seat` some other present guest still lacks, from the
+ * guests' INPUT ack vectors (a guest not heard yet lacks everything);
+ * RNET_FWD_NONE when there is no other guest to send it to. */
+static rnet_u32 fwd_need(const RNetSession *s, int seat)
+{
+    const RNetFwd *f = s->fwd;
+    rnet_u32 need = RNET_FWD_NONE;
+    int g;
+    for (g = 1; g < (int)s->cfg.slot_count && g < RNET_MAX_SLOTS; ++g)
+    {
+        rnet_u32 a;
+        if (g == seat || !rnet_config_slot_occupied(&s->cfg, (rnet_u8)g) || occ_absent_latest(s, g))
+            continue;
+        a = f->acks_seen[g] ? f->acks[g][seat] : RNET_FWD_NONE;
+        a = (a == RNET_FWD_NONE) ? 0u : a + 1u;
+        if (need == RNET_FWD_NONE || a < need)
+            need = a;
+    }
+    return need;
+}
+
+/* Send what the guests need: rows not forwarded yet, and every
+ * RNET_FWD_FULL_MS the window each guest still lacks. Oldest rows first, at
+ * most RNET_FWD_WINDOW per seat; as many datagrams as that takes. */
+static void fwd_pump(RNetSession *s)
+{
+    RNetFwd *f = s->fwd;
+    rnet_u8 buf[RNET_MAX_PACKET];
+    rnet_u64 now;
+    int full, k, n = 0, off = 0;
+    if (f == NULL || s->phase != RNET_PHASE_RUNNING)
+        return;
+    if (f->epoch != s->input_epoch)
+    {
+        /* hard_resync restarted the ticks: nothing of the new epoch was sent. */
+        for (k = 0; k < RNET_MAX_SLOTS; ++k)
+            f->sent_tip[k] = RNET_FWD_NONE;
+        memset(f->acks_seen, 0, sizeof(f->acks_seen));
+        f->epoch = s->input_epoch;
+    }
+    now = session_now(s);
+    full = now - f->full_ms >= RNET_FWD_FULL_MS;
+    if (full)
+        f->full_ms = now;
+    for (k = 1; k < (int)s->cfg.slot_count && k < RNET_MAX_SLOTS; ++k)
+    {
+        rnet_u32 tip = s->remote_contiguous_ack[k];
+        rnet_u32 need, lo, hi, t;
+        if (tip == RNET_FWD_NONE)
+            continue;
+        need = fwd_need(s, k);
+        if (need == RNET_FWD_NONE || need > tip)
+            continue; /* nobody to send it to, or every other guest has it all */
+        lo = need;
+        if (!full && f->sent_tip[k] != RNET_FWD_NONE && f->sent_tip[k] + 1u > lo)
+            lo = f->sent_tip[k] + 1u;
+        if (lo > tip)
+            continue;
+        hi = (tip - lo >= RNET_FWD_WINDOW) ? lo + RNET_FWD_WINDOW - 1u : tip;
+        for (t = lo; t <= hi; ++t)
+        {
+            RNetInputSample smp;
+            if (!rnet_ring_get(&s->remote_rings[k], t, &smp))
+                continue;
+            f->seat_buf[n] = (rnet_u8)k;
+            f->row_buf[n].tick = t;
+            f->row_buf[n].size = smp.size;
+            memcpy(f->row_buf[n].bytes, smp.bytes, smp.size);
+            ++n;
+        }
+        if (f->sent_tip[k] == RNET_FWD_NONE || hi > f->sent_tip[k])
+        {
+            f->st.new_rows += f->sent_tip[k] == RNET_FWD_NONE ? hi - lo + 1u : hi - f->sent_tip[k];
+            f->sent_tip[k] = hi;
+        }
+    }
+    while (off < n)
+    {
+        int used = 0;
+        int len = rnet_proto_encode_input_fwd(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
+                                              s->wire_slot, s->input_epoch, f->seat_buf + off, f->row_buf + off,
+                                              n - off, &used);
+        if (len <= 0 || used <= 0)
+            break;
+        send_raw(s, buf, len);
+        f->st.packets++;
+        f->st.rows += (rnet_u32)used;
+        off += used;
+    }
+}
+
+/* A kick: take in the INPUT that arrived since the last frame and forward it.
+ * Only INPUT is handled here, between frames -- rows are first-wins data keyed
+ * by tick, read by the next frame like any early arrival; everything else is
+ * held, in order, for the frame's pump (which drains it before the wire). */
+static void fwd_take_inputs(RNetSession *s)
+{
+    RNetFwd *f = s->fwd;
+    rnet_u8 buf[RNET_MAX_PACKET];
+    RNetDecodedPacket pkt;
+    int guard = 32 * (int)s->cfg.slot_count;
+    if (guard < 64)
+        guard = 64;
+    while (guard-- > 0 && f->held_len + 2u + RNET_MAX_PACKET <= sizeof(f->held))
+    {
+        int n = rnet_transport_recv(&s->transport, buf, sizeof(buf));
+        if (n <= 0)
+            break;
+        if (!recv_decode(s, buf, n, &pkt))
+            continue; /* the pump would drop it too */
+        if (pkt.type == RNET_PKT_INPUT)
+        {
+            recv_handle(s, &pkt);
+            continue;
+        }
+        f->held[f->held_len] = (rnet_u8)(n & 0xff);
+        f->held[f->held_len + 1u] = (rnet_u8)(n >> 8);
+        memcpy(f->held + f->held_len + 2u, buf, (size_t)n);
+        f->held_len += 2u + (size_t)n;
+        if (f->held_len > f->st.held_max)
+            f->st.held_max = (rnet_u32)f->held_len;
+    }
+}
+
+void rnet_session_input_fwd_kick(RNetSession *s)
+{
+    if (s == NULL || s->fwd == NULL || s->phase != RNET_PHASE_RUNNING || state_any_active(s))
+        return;
+    s->fwd->st.kicks++;
+    fwd_take_inputs(s);
+    fwd_pump(s);
+}
+
+#if defined(__EMSCRIPTEN__)
+static void fwd_kick_run(void *arg)
+{
+    RNetFwdKick *kick = (RNetFwdKick *)arg;
+    RNetSession *s = kick->s;
+    kick->pending = 0;
+    if (s == NULL)
+    {
+        free(kick); /* the session went while this was scheduled */
+        return;
+    }
+    rnet_session_input_fwd_kick(s);
+}
+
+/* The relay link's message event: one kick per burst (0 ms = after the
+ * messages already queued in this turn of the event loop). */
+static void fwd_on_rx(void *arg)
+{
+    RNetFwdKick *kick = (RNetFwdKick *)arg;
+    if (kick->pending || kick->s == NULL)
+        return;
+    kick->pending = 1;
+    emscripten_set_timeout(fwd_kick_run, 0.0, kick);
+}
+#endif
+
+/* Every pump: the hub copies no guest INPUT to the other guests, and (browser
+ * relay link) arrivals kick a forward between frames. Both are cheap to
+ * repeat and survive a transport restart. */
+static void fwd_link_setup(RNetSession *s)
+{
+    if (s->fwd == NULL)
+        return;
+    rnet_transport_set_input_host_only(&s->transport, 1);
+#if defined(__EMSCRIPTEN__)
+    (void)rnet_transport_set_rx_notify(&s->transport, fwd_on_rx, s->fwd->kick);
+#endif
+}
+
+int rnet_session_input_fwd_stats(const RNetSession *s, RNetInputFwdStats *out)
+{
+    if (out == NULL)
+        return 0;
+    memset(out, 0, sizeof(*out));
+    if (s == NULL || !s->cfg.input_forward)
+        return 0;
+    if (s->fwd != NULL)
+        *out = s->fwd->st;
+    out->rx_packets = s->fwd_rx_packets;
+    out->rx_rows = s->fwd_rx_rows;
+    return 1;
+}
+
 void rnet_session_pump(RNetSession *s)
 {
     if (s == NULL)
     {
         return;
     }
+    fwd_link_setup(s);
     if (s->ice_hub_mask != 0u)
     {
         int i;
@@ -5248,6 +5620,7 @@ void rnet_session_pump(RNetSession *s)
         }
     }
     send_input_bundle(s);
+    fwd_pump(s);
     /* Retransmit pending DELAY_SYNC until both peers apply (UDP). */
     if (s->delay_pending && s->phase == RNET_PHASE_RUNNING)
     {

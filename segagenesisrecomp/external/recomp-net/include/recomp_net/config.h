@@ -83,6 +83,14 @@ typedef struct RNetConfig
      * (rnet_session_set_local_delay). Rows are keyed by the tick that consumes
      * them, so seats with different D interoperate. 0 = adopt the host's. */
     rnet_u8 own_delay;
+    /* Input forwarding (wire v9): the room's authority (seat 0) plays no seat
+     * of its own -- a server-hosted room -- and every seat's rows reach the
+     * guests through it (INPUT_FWD) instead of each guest's INPUT reaching
+     * every other guest. The authority forwards; a guest sends its INPUT to
+     * the authority alone and paces its resends on the authority's acks only;
+     * a LAN hub (and the lobby's relay, for its rooms) copies a guest's INPUT
+     * to nobody else. Every peer of a room must carry the same value. */
+    rnet_u8 input_forward;
 } RNetConfig;
 
 /* How long START waits for rostered spectators once every seat is ready. */
@@ -114,6 +122,8 @@ static inline void rnet_config_init_defaults(RNetConfig *cfg)
     cfg->expected_observers = 0;
     cfg->open_mask = 0;
     cfg->late_join = 0;
+    cfg->own_delay = 0;
+    cfg->input_forward = 0;
 }
 
 /* 1 when this config describes a spectator: no seat, watches every slot. */

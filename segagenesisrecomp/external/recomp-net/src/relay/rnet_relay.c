@@ -41,6 +41,8 @@ struct RNetRelay
     /* Received messages, each stored as <u16 len><src u8><datagram>. */
     rnet_u8 *q;
     size_t q_head, q_tail; /* linear; compacted when the reader catches up */
+    void (*rx_fn)(void *);
+    void *rx_arg;
 };
 
 static EM_BOOL relay_on_open(int type, const EmscriptenWebSocketOpenEvent *e, void *user)
@@ -78,6 +80,8 @@ static EM_BOOL relay_on_message(int type, const EmscriptenWebSocketMessageEvent 
     r->q[r->q_tail + 1u] = (rnet_u8)(n >> 8);
     memcpy(r->q + r->q_tail + 2u, e->data, n);
     r->q_tail += 2u + n;
+    if (r->rx_fn != NULL)
+        r->rx_fn(r->rx_arg);
     return EM_TRUE;
 }
 
@@ -149,6 +153,15 @@ void rnet_relay_close(RNetRelay *r)
 void rnet_relay_pump(RNetRelay *r)
 {
     (void)r; /* the browser moves the bytes; callbacks fill the queue */
+}
+
+int rnet_relay_set_rx_notify(RNetRelay *r, void (*fn)(void *), void *arg)
+{
+    if (r == NULL)
+        return -1;
+    r->rx_fn = fn;
+    r->rx_arg = arg;
+    return 0;
 }
 
 int rnet_relay_send(RNetRelay *r, const void *buf, size_t len)
@@ -463,6 +476,14 @@ static void relay_read(RNetRelay *r)
         }
         r->rx_len += (size_t)n;
     }
+}
+
+int rnet_relay_set_rx_notify(RNetRelay *r, void (*fn)(void *), void *arg)
+{
+    (void)r;
+    (void)fn;
+    (void)arg;
+    return -1; /* polled: the host reads it in its own frame */
 }
 
 void rnet_relay_pump(RNetRelay *r)

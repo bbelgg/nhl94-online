@@ -22,7 +22,9 @@ platform’s secrets injector).
 
 | Variable | Secret? | Purpose |
 |----------|---------|---------|
-| `BIND_ADDR` | No | `host:port` to listen on (e.g. `0.0.0.0:8091`). |
+| `BIND_ADDR` | No | `host:port` to listen on. Default `127.0.0.1:8765` (behind a reverse proxy on the same host); `0.0.0.0:8765` to listen on every interface. |
+| `TRUST_PROXY_HEADER` | No | Take the client address from `X-Forwarded-For` (set it behind a proxy that overwrites the header). Per-address caps below need it there: without it every player is the proxy's loopback address, which the caps skip. |
+| `LOBBY_MAX_CONNS` / `LOBBY_MAX_CONNS_PER_IP` / `LOBBY_MAX_ROOMS_PER_IP` | No | Lobby WebSocket connections in all (default 1000) and per address (8), rooms led from one address (2). 0 = no cap. Loopback addresses are not capped per address. |
 | `DATABASE_URL` | Often | Database connection string; never commit. |
 | `REQUIRE_AUTH` | No | If `1`/`true`, server refuses to start unless JWT signing secrets are set. |
 | `JWT_SECRET_CURRENT` | **Yes** | HMAC key for signing **short-lived** session/player tokens. |

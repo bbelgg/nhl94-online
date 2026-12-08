@@ -1,0 +1,28 @@
+/* test.html: page-specific bits on top of style.css. */
+main p, main ol, main ul { margin: 0; }
+main ol, main ul { padding-left: 20px; display: grid; gap: 4px; }
+.lead { font-size: 15px; }
+h3 { font-size: 14px; margin: 4px 0 0; }
+ul.checks { list-style: none; padding: 0; gap: 6px; }
+ul.checks label.check { align-items: flex-start; gap: 8px; }
+ul.checks input { margin-top: 3px; flex: none; }
+ul.checks label.check:has(input:checked) > span { color: var(--muted); }
+code { font-size: 13px; }
+.test-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.tag { font-size: 12px; color: var(--muted); }
+.tag.yes { color: var(--ok); }
+textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; width: 100%; min-height: 64px; resize: vertical; }
+.send-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.send-row .hint.ok { color: var(--ok); }
+.send-row .hint.err { color: #e5534b; }
+.about { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+.about input { width: 100%; }
+table.net { width: auto; }
+table.net th, table.net td { padding: 4px 10px 4px 0; }
+table.net input { width: 4.5em; padding: 3px 6px; }
+#measure-wrap { overflow-x: auto; }
+table.measure { font-size: 13px; white-space: nowrap; }
+table.measure td, table.measure th { padding: 4px 10px 4px 0; }
+table.measure tr.game td { border-top: 2px solid var(--line); font-weight: 600; padding-top: 8px; }
+table.measure tr.hid td { color: var(--muted); }
+table.measure td.bad { color: var(--warn); }

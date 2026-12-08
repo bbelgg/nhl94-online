@@ -143,6 +143,19 @@ extern "C" {
 #define RNET_PKT_REPAIR_BEGIN 36
 #define RNET_PKT_REPAIR_CHUNK 37
 #define RNET_PKT_REPAIR_ACK 38
+/* Input forwarding (wire v9, RNetConfig.input_forward): in a room whose
+ * authority plays no seat (server-hosted), a guest's INPUT goes to the
+ * authority only and the authority sends every seat's rows on to the guests:
+ *
+ *   INPUT_FWD  authority -> all: body slot(=0) u8, input_epoch u16, blocks u8,
+ *              then per block: seat u8, count u8 (>= 1), size u8
+ *              (<= RNET_INPUT_MAX), first_tick u32, count x size bytes -- the
+ *              rows of `seat` for ticks first_tick .. first_tick+count-1.
+ *
+ * Without it every guest's INPUT is copied to every other guest (O(N^2)
+ * datagrams through the relay); with it each guest sends one and receives
+ * one. A guest may not send it (hub / relay drop it). */
+#define RNET_PKT_INPUT_FWD 39
 #define RNET_REPAIR_MAX (512u * 1024u)
 #define RNET_AUTH_SUB_MAX 64u
 #define RNET_AUTH_SEATS 16u
@@ -221,8 +234,13 @@ typedef struct RNetRbWireFrame
  * room asked for late joins.
  * Version 7 (NHL94 local) adds host-authoritative input timing (AUTH_SEAL /
  * AUTH_ACK, GENESIS_NET_MODE=auth): a v6 peer would run episodes against a
- * v7 authority that never answers them. */
-#define RNET_WIRE_VERSION 8u /* v8: auth SEAL reports slack (lead + H), adaptive H, per-seat delay */
+ * v7 authority that never answers them.
+ * Version 8 (NHL94 local): the auth SEAL reports slack (lead + H), adaptive H,
+ * per-seat delay.
+ * Version 9 (NHL94 local) adds input forwarding (INPUT_FWD): in a forwarding
+ * room the relay no longer copies guest INPUT to other guests, so a v8 guest
+ * would never see the other seats' rows. */
+#define RNET_WIRE_VERSION 9u /* v9: INPUT_FWD (authority forwards every seat's rows) */
 /* RNET_RB_SEAL_ROWS_CHUNK_MAX is public (recomp_net/rollback.h): a host that
  * chunks its own seal rows has to know the bound the send path enforces. */
 
@@ -238,6 +256,19 @@ int rnet_proto_encode_start(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 s
 int rnet_proto_encode_input(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
                             rnet_u16 input_epoch, rnet_u32 ack_tick, const RNetWireFrame *frames,
                             int frame_count);
+/* INPUT_FWD: encodes rows from the front of (seats, frames) -- grouped by
+ * seat, ticks ascending within a seat -- until the next row would not fit in
+ * `cap`; *used says how many. Returns the byte count, -1 if not even one row
+ * fits or the arguments are bad. */
+int rnet_proto_encode_input_fwd(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                rnet_u8 local_slot, rnet_u16 input_epoch, const rnet_u8 *seats,
+                                const RNetWireFrame *frames, int count, int *used);
+/* Walks a decoded INPUT_FWD's blocks: *cursor starts at 0. Returns 1 and the
+ * next block (bytes = count x size row bytes), 0 after the last. */
+struct RNetDecodedPacket;
+int rnet_proto_input_fwd_block(const struct RNetDecodedPacket *pkt, size_t *cursor, rnet_u8 *seat,
+                               rnet_u8 *count, rnet_u8 *size, rnet_u32 *first_tick,
+                               const rnet_u8 **bytes);
 /* Multi-seat INPUT adds an acknowledgment for each source seat after the
  * frames. Two-seat callers keep using encode_input and its original bytes. */
 int rnet_proto_encode_input_acks(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
@@ -462,6 +493,12 @@ typedef struct RNetDecodedPacket
     rnet_u32 rep_offset;
     rnet_u32 rep_holes;
     rnet_u16 rep_size;
+    /* INPUT_FWD: input_epoch, fwd_rows rows in fwd_block_count validated
+     * blocks, kept as sent (walk them with rnet_proto_input_fwd_block). */
+    rnet_u8 fwd_block_count;
+    rnet_u16 fwd_rows;
+    rnet_u16 fwd_len;
+    rnet_u8 fwd_blocks[RNET_MAX_PACKET];
 } RNetDecodedPacket;
 
 /* CRC-32 (IEEE) of a blob, for the repair transfer's end-to-end check. */

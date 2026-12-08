@@ -675,6 +675,28 @@ int rnet_session_take_rb_post(RNetSession *s, rnet_u32 *epoch_id, rnet_u32 *targ
  * only let a stale set win a race against the current one.
  */
 int rnet_session_send_modset(RNetSession *s, const char *text);
+/* Input forwarding (RNetConfig.input_forward, wire v9). Authority: INPUT_FWD
+ * packets sent, rows in them, rows forwarded for the first time, between-frame
+ * kicks, the most bytes a kick held for the frame's pump. Guest: INPUT_FWD
+ * packets and rows received. Returns 1 when the room forwards, else 0 (out
+ * zeroed). */
+typedef struct RNetInputFwdStats
+{
+    rnet_u32 packets;
+    rnet_u32 rows;
+    rnet_u32 new_rows;
+    rnet_u32 kicks;
+    rnet_u32 held_max;
+    rnet_u32 rx_packets;
+    rnet_u32 rx_rows;
+} RNetInputFwdStats;
+int rnet_session_input_fwd_stats(const RNetSession *s, RNetInputFwdStats *out);
+/* Forwarding authority: take in the INPUT that has arrived and forward it
+ * now, between frames (no other packet is handled: those wait for the next
+ * pump). The browser relay link does this by itself on every message; a
+ * polled link (native) forwards once per pump unless the host calls this. */
+void rnet_session_input_fwd_kick(RNetSession *s);
+
 /* Nonzero once a peer's HELLO carried another wire version (RNET_WIRE_VERSION
  * in src/protocol): that peer's version, or -1 for a peer that predates the
  * field. The session never links with it; a host can say why it stalled. */

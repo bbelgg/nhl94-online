@@ -23,7 +23,10 @@ const FILE = join(DIR, 'reports.jsonl');
 const MAX_BODY = 64 * 1024, MAX_FILE = 50 * 1024 * 1024, MAX_ROWS = 400;
 mkdirSync(DIR, { recursive: true });
 
-const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
+// Control characters out (they would reach a terminal when the reports are
+// read); tabs and newlines stay.
+const CTRL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+const str = (v, n) => (typeof v === 'string' ? v.replace(CTRL, '').slice(0, n) : '');
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const flat = (o, maxKeys, valLen) => {
   const out = {};
@@ -31,7 +34,7 @@ const flat = (o, maxKeys, valLen) => {
     for (const [k, v] of Object.entries(o).slice(0, maxKeys)) {
       const key = str(k, 32);
       if (typeof v === 'boolean' || num(v) !== null) out[key] = v;
-      else if (typeof v === 'string') out[key] = v.slice(0, valLen);
+      else if (typeof v === 'string') out[key] = str(v, valLen);
     }
   }
   return out;

@@ -288,7 +288,9 @@ async fn main() -> anyhow::Result<()> {
             config.geoip_db_path.as_deref(),
         )
         .with_require_login(config.discord_required)
-        .with_server_host(config.server_host_available),
+        .with_server_host(config.server_host_available)
+        .with_capacity(recomp_net_server::capacity::CapacityConfig::from_env())
+        .with_limits(config.lobby_limits),
         debug: debug_cli,
     };
 
@@ -304,6 +306,26 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     });
+
+    /* Room upkeep, once a second: the match budget's CPU / memory / relay
+     * sample, and lead requests nobody answered. */
+    {
+        let st = state.clone();
+        let cap = recomp_net_server::capacity::CapacityConfig::from_env();
+        info!(
+            budget_pct = cap.budget_pct, cores = cap.cores, max_running = cap.max_matches,
+            max_server_hosted = cap.max_server_hosted, host_mem_mb = cap.host_mem_mb,
+            "match capacity: CPU and memory budget"
+        );
+        tokio::spawn(async move {
+            let mut sampler = recomp_net_server::capacity::Sampler::default();
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                recomp_net_server::ws_lobby::lobby_tick(&st, &mut sampler).await;
+            }
+        });
+    }
 
     /* The queue driver: lapse dead offers, pair, push status. Spawned only
      * when automatch is actually on -- a 1 Hz task that can never have work
@@ -344,6 +366,7 @@ async fn main() -> anyhow::Result<()> {
         turn_configured,
         automatch = automatch_on,
         allowlist_len = config.game_allowlist.len(),
+        lobby_limits = ?config.lobby_limits,
         debug = debug_cli,
         "starting recomp-net-server"
     );

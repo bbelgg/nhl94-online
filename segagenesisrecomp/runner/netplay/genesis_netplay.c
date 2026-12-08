@@ -733,6 +733,17 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
                      : (!cfg->spectator && cfg->local_slot != 0) ? " -- a guest adopts the host's D" : "");
     }
     rcfg.session_id = cfg->session_id ? cfg->session_id : 1u;
+    /* Input forwarding (wire v9): a server-hosted room's authority plays no
+     * seat and sends every seat's rows on to the guests, and the relay copies
+     * no guest INPUT to the other guests. launch_env.js sets it on every seat
+     * of such a room; the seats must agree. */
+    {
+        const char *fwd = getenv("GENESIS_NET_INPUT_FWD");
+        rcfg.input_forward = (fwd && atoi(fwd) != 0) ? 1 : 0;
+        if (rcfg.input_forward)
+            fprintf(stderr, "genesis_netplay: input forwarding on (%s)\n",
+                    cfg->local_slot == 0 ? "this seat forwards every seat's rows" : "rows arrive through seat 0");
+    }
     eff_occupied = cfg->occupied_mask;
     /* Join in progress needs the rollback host (the occupancy schedule and the
      * barrier live in its driver) and the drop policy's 3+ seats. */

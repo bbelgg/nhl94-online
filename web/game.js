@@ -1,6 +1,7 @@
 // game.js -- starting the game module, the same way on every page.
 //
-//   launchGame({ page, env, rom, ... })   lobby match (app.js) or practice (offline.html)
+//   launchGame({ page, env, rom, ... })   lobby match (app.js) or practice (offline.html);
+//                                         Esc or the Leave button ends it (initLeave)
 //   initMotion(label)                     the Motion setting (this browser's own)
 //
 // The game is the play build (nhl94play.js + .wasm, docs/WEB_BUILD.md): its
@@ -12,6 +13,7 @@
 
 import { writeKeysIni } from './keys.js';
 import { startMeasuring } from './measure.js';
+import { DEV_HOST } from './site.js';
 
 const MOTION_KEY = 'nhl94.motion';
 const MOTIONS = [['off', 'Standard'], ['interp', 'Smooth, 1 frame later'], ['predict', 'Smooth, no delay']];
@@ -36,18 +38,69 @@ function resumeAudio() {
   if (ctx && ctx.state === 'suspended') ctx.resume();
 }
 
+// Leaving a game. The runner ignores Escape in the browser (the page owns
+// leaving: a stopped main loop would only freeze the canvas), so the page does
+// it: Esc or the Leave button asks first, then onLeave() -- by default a fresh
+// page, the only clean reset of the game module. The game keeps running while
+// the question is up (an online match cannot pause), and the question's keys
+// never reach it. leave: { label, question, note(), onLeave() }.
+function initLeave({ label, question, note, onLeave }) {
+  const btn = document.createElement('button');
+  btn.id = 'leave-game';
+  btn.type = 'button';
+  btn.textContent = label;
+  btn.title = `${label} (Esc)`;
+  const dlg = document.createElement('dialog');
+  dlg.id = 'leave-dlg';
+  dlg.innerHTML = '<form method="dialog"><h2></h2><p class="hint"></p>'
+    + '<div class="row"><button value="stay">Keep playing</button><button value="leave"></button></div></form>';
+  dlg.querySelector('h2').textContent = question;
+  dlg.querySelector('button[value=leave]').textContent = label;
+  document.body.append(btn, dlg);
+  const canvas = document.getElementById('canvas');
+  const ask = () => {
+    if (dlg.open) return;
+    const n = note ? note() : '';
+    dlg.querySelector('p').textContent = n;
+    dlg.querySelector('p').hidden = !n;
+    dlg.returnValue = '';
+    dlg.showModal();
+    dlg.querySelector('button[value=stay]').focus();
+  };
+  dlg.addEventListener('close', () => {
+    if (dlg.returnValue === 'leave') { btn.disabled = true; onLeave(); }
+    else canvas.focus();
+  });
+  btn.addEventListener('click', ask);
+  // Fully visible for the first seconds of a game, then faded until the pointer comes near.
+  document.body.classList.add('game-intro');
+  setTimeout(() => document.body.classList.remove('game-intro'), 6000);
+  // Capture on window runs before the game's own key listeners: while the
+  // question is up its keys stay with it, and Esc in the game opens it.
+  addEventListener('keydown', (e) => {
+    if (dlg.open) { e.stopImmediatePropagation(); return; }
+    if (e.code === 'Escape' && !e.repeat) { e.preventDefault(); e.stopImmediatePropagation(); ask(); }
+  }, true);
+  addEventListener('keyup', (e) => { if (dlg.open || e.code === 'Escape') e.stopImmediatePropagation(); }, true);
+}
+
 // page: 'practice' | 'online' (for measure.js). env: the match's settings.
 // prepare(FS): page files to write before main (keys are written here).
 // onStatus(text, isError): loading messages. pacer: the default when the
 // address has no ?pacer= ('raf' stops with a hidden tab; 'auto' keeps ticking,
 // which an online match needs). measure: extra fields for measure.js.
-export function launchGame({ page, env, rom, prepare, onReady, onExit, onStatus = () => {}, pacer = 'raf', measure = {} }) {
-  const q = new URLSearchParams(location.search);
+// leave: the Leave button's words and what leaving does (initLeave); the
+// default quits practice to a fresh page.
+export function launchGame({ page, env, rom, prepare, onReady, onExit, onStatus = () => {}, pacer = 'raf', measure = {},
+                             leave = { label: 'Quit', question: 'Quit the game?', onLeave: () => location.reload() } }) {
+  // Developer knobs from the address only where the page is served locally.
+  const q = new URLSearchParams(DEV_HOST ? location.search : '');
   if (localStorage.getItem('nhl94.hud') === '1') env.GENESIS_HUD = '1';   // F3 in the game, remembered
   if (motion() !== 'off') env.GENESIS_VIEW_INTERP = motion();
   for (const [k, v] of q) if (/^(GENESIS|NHL94|SDL)_/.test(k) && !(k in env)) env[k] = v;   // dev knobs, e.g. ?GENESIS_RB_PROBE=30:8
   for (const ev of ['pointerdown', 'keydown', 'touchend', 'gamepadconnected']) addEventListener(ev, resumeAudio, true);
   const canvas = document.getElementById('canvas');
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   window.nhl94Boot = {
     rom, env, args: ['/rom/NHL94.bin'],
     prepare: (FS) => { writeKeysIni(FS); if (prepare) prepare(FS); },
@@ -64,6 +117,7 @@ export function launchGame({ page, env, rom, prepare, onReady, onExit, onStatus 
     webHostLock: q.get('lock') !== '0',        // dev: ?lock=0, no display lock (lever C)
   };
   startMeasuring(page, env, measure);
+  initLeave(leave);
   document.body.classList.add('playing');
   canvas.focus();
   const s = document.createElement('script');

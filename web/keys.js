@@ -10,9 +10,10 @@
 // Keys are stored as KeyboardEvent.code (the physical key, any layout); SDL's
 // browser backend reports the same physical key as its scancode.
 
+// What the cartridge does with A, B and C (NHL '94, Genesis): offence / defence.
 export const BUTTONS = [
   ['Up', 'Up'], ['Down', 'Down'], ['Left', 'Left'], ['Right', 'Right'],
-  ['A', 'A (pass / check)'], ['B', 'B (shoot / hook)'], ['C', 'C'], ['Start', 'Start'],
+  ['A', 'A (flip pass / hook)'], ['B', 'B (pass / poke check)'], ['C', 'C (shoot / body check)'], ['Start', 'Start'],
 ];
 // The view hotkeys: not controller buttons, never sent to the other players.
 export const HOTKEYS = [
@@ -78,7 +79,7 @@ export const isDefault = (keys) => ALL.every((b) => keys[b] === DEFAULT_KEYS[b])
 
 // Set `values` (Map key -> value) in an ini section, adding the section and any
 // missing keys; every other line stays as it is.
-function setIniKeys(lines, section, values, keep = () => true) {
+export function setIniKeys(lines, section, values, keep = () => true) {
   let start = lines.findIndex((l) => l.trim().toLowerCase() === `[${section}]`);
   if (start < 0) {
     if (lines.length && lines[lines.length - 1] !== '') lines.push('');
@@ -89,7 +90,7 @@ function setIniKeys(lines, section, values, keep = () => true) {
   while (end < lines.length && !/^\s*\[/.test(lines[end])) end++;
   const want = new Map(values);
   for (let i = start + 1; i < end; i++) {
-    const m = /^\s*([A-Za-z_.]+)\s*=\s*(.*?)\s*(;.*)?$/.exec(lines[i]);
+    const m = /^\s*([A-Za-z0-9_.]+)\s*=\s*(.*?)\s*(;.*)?$/.exec(lines[i]);
     if (m && want.has(m[1])) {
       if (keep(m[1], m[2])) lines[i] = `${m[1]} = ${want.get(m[1])}`;
       want.delete(m[1]);
@@ -171,6 +172,22 @@ export function rawPadName(bind) {
   return PAD_NAMES[bind] || bind;
 }
 const hasLayout = (g) => g.mapping === 'standard';
+
+// Three-button layouts: one click puts the game's A, B and C on a pad's three
+// main buttons in any of the six orders, with no button presses (for when
+// pressing to assign does not work). Each pad type names its three buttons as
+// printed on it, with their browser slots (FROM_BROWSER numbering).
+const JOBS = { A: 'flip pass / hook', B: 'pass', C: 'shoot' };   // what the cartridge does with each
+const PAD_TYPES = [
+  { id: 'xbox', name: 'Xbox / PlayStation pad', keys: [['A / Cross', 'button:0'], ['B / Circle', 'button:1'], ['X / Square', 'button:2']], usual: 'BAC', note: 'default' },
+  { id: 'sega-lb', name: 'Sega-style pad, C on LB', keys: [['A', 'button:0'], ['B', 'button:1'], ['C', `button:${SDL_LB}`]], usual: 'ABC', note: 'as on the Genesis' },
+  { id: 'sega-rb', name: 'Sega-style pad, C on RB', keys: [['A', 'button:0'], ['B', 'button:1'], ['C', `button:${SDL_RB}`]], usual: 'ABC', note: 'as on the Genesis' },
+];
+// The game button each of the three pad buttons sends, in all six orders.
+const ORDERS = ['ABC', 'BAC', 'BCA', 'ACB', 'CAB', 'CBA'];
+const layoutBinds = (type, order) => Object.fromEntries(type.keys.map(([, bind], i) => [order[i], bind]));
+const layoutName = (type, order) => type.keys.map(([label], i) => `${label}: ${JOBS[order[i]]}`).join(', ')
+  + (order === type.usual ? ` (${type.note})` : '');
 // Gamepad buttons a page cannot have.
 const PAD_RESERVED = { [`button:${SDL_GUIDE}`]: 'belongs to the system' };
 
@@ -199,8 +216,6 @@ function padHeld(g, bind) {
   const m = /^axis:([0-3]):([+-])$/.exec(bind);
   return !!m && (m[2] === '+' ? g.axes[+m[1]] > 0.5 : g.axes[+m[1]] < -0.5);
 }
-
-function escapeHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
 // Keys the game itself uses (not changeable), with their gamepad buttons.
 const GAME_KEYS = [
@@ -263,15 +278,67 @@ export function initControls(root, onChange = () => {}) {
   // Whether a gamepad is connected: in the section and on its title.
   const padStatus = el('p', 'pad-status');
   padStatus.setAttribute('aria-live', 'polite');
+  // Three-button layout: pad type and order in one list.
+  const layoutRow = el('label', 'pad-layout');
+  const layoutSel = el('select');
+  layoutSel.add(new Option('Your own buttons (set below)', ''));
+  for (const type of PAD_TYPES) {
+    const g = document.createElement('optgroup');
+    g.label = type.name;
+    for (const order of [type.usual, ...ORDERS.filter((o) => o !== type.usual)]) g.append(new Option(layoutName(type, order), `${type.id}:${order}`));
+    layoutSel.append(g);
+  }
+  layoutRow.append(el('span', null, 'Three-button layout'), layoutSel);
+  const currentLayout = () => {
+    for (const type of PAD_TYPES) {
+      for (const order of ORDERS) {
+        const want = layoutBinds(type, order);
+        if (['A', 'B', 'C'].every((b) => pad[b] === want[b])) return `${type.id}:${order}`;
+      }
+    }
+    return '';
+  };
+  layoutSel.addEventListener('change', () => {
+    if (!layoutSel.value) return;
+    const [id, order] = layoutSel.value.split(':');
+    const type = PAD_TYPES.find((t) => t.id === id);
+    const want = layoutBinds(type, order);
+    // A pad button belongs to one game button: any other row using one of these loses it.
+    const used = new Set(Object.values(want));
+    for (const b of ALL) if (!(b in want) && used.has(pad[b])) pad[b] = 'none';
+    Object.assign(pad, want);
+    waiting = null; setup = null;
+    note.textContent = `${type.name}: ${layoutName(type, order)}. It applies from the next game you start.`;
+    changed();
+  });
   const setupBtn = el('button', 'link pad-setup', 'Set up gamepad');
   setupBtn.type = 'button';
   setupBtn.title = 'Press A, B, C, Start and Up on your gamepad, one after the other';
   setupBtn.hidden = true;
+  // What the browser reports from the gamepad right now, raw: for telling a
+  // gamepad the browser cannot read apart from a game that ignores it.
+  const padRaw = el('pre', 'hint pad-raw');
+  padRaw.hidden = true;
+  const updates = new Map();   // gamepad index -> [last timestamp, times it changed]
+  const showRaw = (pads) => {
+    const lines = pads.map((g) => {
+      const u = updates.get(g.index) || [g.timestamp, 0];
+      if (g.timestamp !== u[0]) { u[0] = g.timestamp; u[1]++; }
+      updates.set(g.index, u);
+      const held = [];
+      g.buttons.forEach((b, i) => { if (pressed(b) || (b && b.value > 0.05)) held.push(b.value > 0 && b.value < 1 ? `${i + 1} (${b.value.toFixed(2)})` : String(i + 1)); });
+      return `Gamepad ${g.index + 1}: ${g.id}\n  layout: ${g.mapping || 'none'}, ${g.buttons.length} buttons, ${g.axes.length} axes, `
+        + `updates: ${u[1]}\n  buttons held: ${held.join(', ') || 'none'}\n  axes: ${[...g.axes].map((v) => v.toFixed(2)).join('  ')}`;
+    });
+    const text = lines.length ? 'What the browser reads from the gamepad (press buttons to test):\n' + lines.join('\n') : '';
+    if (padRaw.textContent !== text) padRaw.textContent = text;
+    padRaw.hidden = !text;
+  };
   const badge = el('span', 'pill pad-badge');
   const summary = el('summary', null, 'Controls (keyboard and gamepad) ');
   summary.append(badge);
   const content = el('div', 'controls-body');
-  content.append(padStatus, setupBtn, table, note, foot);
+  content.append(padStatus, padRaw, layoutRow, setupBtn, table, note, foot);
   root.replaceChildren(summary, content);
 
   let padIds = '';
@@ -293,7 +360,9 @@ export function initControls(root, onChange = () => {}) {
         + (pads.length > 1 ? ' The game uses the first one.' : '')
         + (raw ? ' Your browser does not know this gamepad\'s layout, so its buttons are shown by number'
           + ' and A, B and C may start on the wrong ones. Press “Set up gamepad” and then A, B, C, Start'
-          + ' and Up on it.' : '')
+          + ' and Up on it.'
+          : ' The buttons start in Xbox / PlayStation places. If your gamepad has Sega-style A, B and C buttons,'
+          + ' choose it under “Three-button layout”, or press “Set up gamepad” and then A, B, C, Start and Up on it.')
       : (seen ? 'Press any button on your gamepad to connect it.' : 'No gamepad yet. If one is plugged in, press any of its buttons.')
         + ' Browsers keep a gamepad hidden from a page until one of its buttons is pressed, so it cannot show here before that.';
     if (!pads.length && waiting && waiting.kind === 'pad') note.textContent = 'Press a button on the gamepad…';
@@ -327,6 +396,7 @@ export function initControls(root, onChange = () => {}) {
     };
     body.replaceChildren(...BUTTONS.map(row));
     gbody.replaceChildren(ghead, ...HOTKEYS.map(row), ...fixed);
+    layoutSel.value = currentLayout();
     resetKeys.hidden = isDefault(keys);
     resetPad.hidden = isDefaultPad(pad);
     resets.hidden = resetKeys.hidden && resetPad.hidden;
@@ -459,6 +529,7 @@ export function initControls(root, onChange = () => {}) {
     polling = true;
     requestAnimationFrame(function tick() {
       const pads = showPads();
+      showRaw(pads);
       if (waiting && waiting.kind === 'pad') {
         const press = padPress(pads);
         if (press) takePad(press);

@@ -36,13 +36,21 @@ history, so the upstream repositories are the reference for what they contain.
 The site has two pages:
 
 - **The lobby** (`index.html`): pick your ROM once (it is checked and kept in
-  your browser's storage), set your name, then create a room or join one.
+  your browser's storage), set your name, then create a room or join one. A
+  room's **invite link** brings a friend straight into it.
   - Choose your position and your player "build" in the waiting room, then
     press Ready. Any position nobody takes is played by the CPU.
-  - The room creator chooses who runs the match: **this server** (no player is
-    the host, best for big rooms) or **me** (the creator's browser).
+  - The room creator chooses the **rosters** (below) and who runs the match:
+    **this server** (no player is the host, best for big rooms) or **my
+    browser**. The page shows how busy the server is; when it is full, a room
+    can wait or be hosted by its leader's browser.
+  - The room's leader can hand the lead to another player, and the others can
+    ask for it (it passes if the leader does not answer in 30 seconds). The
+    leader can also remove a player from the room.
+  - In a match the room's chat stays beside the game (it can be hidden), and
+    **Esc** or **Leave match** goes back to the lobby.
 - **Practice vs CPU** (`offline.html`): the same game mode on your own, with
-  any position and any player, no room needed.
+  any position, any player and either rosters, no room needed.
 - **Testing** (`test.html`): a checklist for testers. While you play, the page
   keeps the frame timing and sound numbers in your browser; when you send a
   test from this page, they go with your answers.
@@ -50,12 +58,16 @@ The site has two pages:
 Controls: the keyboard or a gamepad, both changeable on the page, including the
 camera and zoom keys. A gamepad shows up after its first button press; for one
 the browser has no layout for (many Sega-style USB pads), **Set up gamepad** asks
-for A, B, C, Start and Up once. F3 shows a small performance and network display.
+for A, B, C, Start and Up once, and **Three-button layout** sets A, B and C to
+Xbox/PlayStation buttons or a Sega-style pad in any order. F3 shows a small performance and network display.
 The desktop builds also take pads SDL has no mapping for, and ship the community
 `gamecontrollerdb.txt` beside the game.
 
-Three settings are worth knowing:
+Four settings are worth knowing:
 
+- **Rosters**: **Original (NHL 94)** (the default) or **Legion of Doom (NHL
+  97)**, the 1996-97 rosters. A room uses one set for everyone; see "Other
+  seasons' rosters" below.
 - **Timing: Smooth play** (the default) gives the game's own code more CPU time,
   so the busy moments where the cartridge drops a frame play smoothly. **Original
   timing** keeps the cartridge's exact behavior. A room uses one setting for
@@ -84,14 +96,35 @@ pick a position and play that skater or goalie all game.
 - Penalty shots and shootouts: the fouled player's human shoots, the goalie's
   human saves.
 - 6v6 (the cartridge) or a 4v4 format (G, C, LW, LD a side).
-- **Builds:** play as any player from the 1994 rosters (skaters and goalies),
+- **Builds:** play as any player from the room's rosters (skaters and goalies),
   with his ratings and name in the game. Several people can pick the same one.
+  Picks are kept per roster set.
 - **Passing:** passes go where you aim, preferring human teammates. Without the
   puck, the pass button calls for a pass from a CPU teammate. Teammates calling
   for the puck show a ring and an icon.
 - **Drop out:** a player who disconnects is replaced by the CPU and the match
   goes on. In the desktop version, new players can also join a running match,
   and players can swap positions in the waiting room.
+
+### Other seasons' rosters
+
+Everyone still runs the original cartridge, but a room can play with another
+season's teams. A **roster pack** holds the 28 teams' players, ratings and
+lines in the cartridge's own format. The game maps it beside the cartridge (at
+`$400000`) and points the cartridge's team list at it before the first
+instruction runs, so the game code is unchanged. Every byte of a pack is checked
+before it is used, and the pack's id is part of the session, so every player and
+the server must load the same one.
+
+- **Legion of Doom (NHL 97)**: the 1996-97 rosters from *NHL 97* (Genesis),
+  converted to NHL 94's layout by `tools/rosters/make_roster_pack.py`: players
+  reordered, at most 15 forwards a team (NHL 94's limit), goalie hand bits
+  flipped, lines renumbered. Colorado plays in Quebec's slot and Phoenix in
+  Winnipeg's, under the old logos. Players with an NHL 94 photo keep it.
+- The site serves the packs to the players (`rosters/<id>.n94r`, named by the
+  file's CRC32); players don't need the other game. **No pack is included
+  here**: a pack holds game data, so build your own from your own copy of the
+  other cartridge. Details: `docs/ROSTER_SETS.md`.
 
 ### Your own screen
 
@@ -114,7 +147,14 @@ pick a position and play that skater or goalie all game.
   ports.
 - **Server-hosted rooms:** the lobby server can run a room's match authority
   itself, as a headless copy of the browser build under Node. Then no player's
-  connection or computer holds the room up.
+  connection or computer holds the room up. The server's copy draws nothing
+  (no camera view, no picture), which cuts its CPU to about a third, and it
+  forwards every player's input to the others, so the relay sends each input
+  once instead of to every player (wire v9).
+- **Match capacity:** the lobby server starts a match only if its CPU and
+  memory budget has room for it (an estimate per room size and host type,
+  checked against the machine's measured load), and shows the players how busy
+  it is.
 - Slow computers present fewer pictures instead of slowing the game down.
 
 ### Smoother play
@@ -201,7 +241,12 @@ determinism check, are in `docs/WEB_BUILD.md`.
   `.js` and `.css` files from `web/`, and the built `nhl94play.js` and
   `nhl94play.wasm`. Serve
   `.wasm` as `application/wasm` and compress it (about 10 MB raw, 1-2 MB
-  compressed). No special headers are needed.
+  compressed). No special headers are needed. The pages have no inline script
+  or style, so a strict Content-Security-Policy works; WebAssembly needs
+  `script-src 'self' 'wasm-unsafe-eval'`.
+- Roster packs, if you offer any, go in `rosters/` beside the pages (only
+  `<id>.n94r` files) and in `rosters/` beside the server-hosted room launcher;
+  `web/launch_env.js` lists the sets the pages offer.
 - Run the lobby server from `server/` and forward the paths `/ws` and `/relay`
   on your site to it (port 8765 by default). The page connects to the same host
   it was loaded from, or to `?lobby=wss://host/ws`.
@@ -245,7 +290,8 @@ The ROM: the USA/EU *NHL Hockey '94* cartridge dump, 1,048,576 bytes, CRC32
 - `game/`: everything NHL 94 specific, written as small C hooks on the original
   code (the generated C is never edited). Positions: `nhl94_seats.c`; builds:
   `nhl94_builds.c`; views and their smoothing: `nhl94_view.c`; name tags:
-  `nhl94_tags.c`; 4v4: `nhl94_format.c`.
+  `nhl94_tags.c`; 4v4: `nhl94_format.c`; roster packs: `nhl94_roster_sets.c`.
+- `tools/rosters/`: the roster pack converter (reads your own cartridges).
 - `web/`: the browser pages (shared parts in `rom.js`, `game.js`, `keys.js`,
   `site.js` and `launch_env.js`), the server-hosted room launcher
   (`web/server/nhl94host.mjs`) and the test report service
@@ -257,7 +303,7 @@ The ROM: the USA/EU *NHL Hockey '94* cartridge dump, 1,048,576 bytes, CRC32
 - `docs/`: design notes. `PLAYER_LOCK.md` (positions, substitutes, penalty
   shots), `BUILDS.md`, `DROPIN.md` (disconnects, late join, Ready/Swap),
   `VIEW_RESEARCH.md` (per-player camera), `WEB_BUILD.md`, `HOST_AUTHORITY_PLAN.md`,
-  `SMOOTH_PLAY_PLAN.md`.
+  `SMOOTH_PLAY_PLAN.md`, `ROSTER_SETS.md`.
 
 ## Credits
 

@@ -487,6 +487,10 @@ As built, 2026-12-06:
   150 -> 270 a minute per seat; with auto D on loopback all seats picked 0, no
   desync, no substitution, rollback depth <= 4. The saving is one tick (16.7 ms) of
   own-input latency. `GENESIS_NET_DELAY` still pins D.
+  2026-12-08: a row now leaves as soon as it is sampled (it used to wait a frame
+  for the next pump), so loopback measures 16-18 ms instead of 33-36 and the
+  cutoffs moved down with it to 29 / 44 / 124 ms, keeping every link's D as
+  before.
 - **Browser audio ring 50 -> 40 ms** (`audio.c`, `cfg.target_ms` on Emscripten). The
   device buffer stays 1024 samples (21 ms): WebAudio's callback runs on the main
   thread with the game, and a smaller one would underrun whenever a tick runs long.

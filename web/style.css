@@ -1,34 +1,64 @@
 :root {
   color-scheme: light dark;
   --bg: #0f1720; --fg: #e8edf2; --muted: #93a1b0; --card: #18222e; --line: #2a3645;
-  --accent: #3d8bfd; --ok: #2ea043; --warn: #d29922;
+  --accent: #5b9cff; --btn: #2f6fd6; --ok: #3fb950; --warn: #d29922; --danger: #e5534b;
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 @media (prefers-color-scheme: light) {
-  :root { --bg: #f4f6f8; --fg: #17202a; --muted: #5b6876; --card: #fff; --line: #d8dee4; }
+  :root { --bg: #f4f6f8; --fg: #17202a; --muted: #56616d; --card: #fff; --line: #d8dee4;
+          --accent: #1f62c9; --ok: #1a7f37; --warn: #9a6700; --danger: #c93c37; }
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--fg); }
-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+a { color: var(--accent); }
+header { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+header nav { font-size: 14px; gap: 8px 16px; }
 h1 { font-size: 20px; margin: 0; }
+h1 a { color: inherit; text-decoration: none; }
 h2 { font-size: 17px; margin: 0; }
 main { max-width: 880px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 12px; }
 .row { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.row.end { justify-content: flex-end; }
+.btns { display: flex; gap: 8px; flex-wrap: wrap; }
 .hint { color: var(--muted); font-size: 13px; margin: 0; }
+details > summary { cursor: pointer; }
 .pill { font-size: 12px; padding: 2px 10px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
 .pill.on { color: var(--ok); border-color: var(--ok); }
+.pill.warn { color: var(--warn); border-color: var(--warn); }
 label { display: grid; gap: 4px; }
 label.check { display: flex; gap: 6px; align-items: center; }
 input, select, button, .button { font: inherit; color: inherit; }
 input, select { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
-button, .button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 7px 14px; cursor: pointer; display: inline-block; }
+/* Buttons: blue for the main action, outlined for the rest, red outline for leaving or removing. */
+button, .button { background: var(--btn); color: #fff; border: 1px solid transparent; border-radius: 6px; padding: 7px 14px; cursor: pointer; display: inline-block; }
+button.secondary { background: none; color: var(--fg); border-color: var(--line); }
+button.secondary:hover:not(:disabled) { border-color: var(--accent); }
+button.danger { background: none; color: var(--danger); border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); }
+dialog button.danger { background: var(--danger); color: #fff; }
 button:disabled { opacity: .45; cursor: default; }
-button.link { background: none; color: var(--accent); padding: 0; }
-.me-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 220px); gap: 12px; }
-.me-row select { width: 100%; text-overflow: ellipsis; }
-.ok { color: var(--ok); } .err { color: #e5534b; }
+button.link { background: none; color: var(--accent); padding: 0; border: 0; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ok { color: var(--ok); } .err { color: var(--danger); } .warn { color: var(--warn); }
+.hint.ok { color: var(--ok); }
+.hint.warn { color: var(--warn); }
+.hint.err { color: var(--danger); }
+#intro p { margin: 0; }
+#intro .dev { border-left: 3px solid var(--warn); padding-left: 10px; }
+.touch-only { display: none; }
+@media (hover: none) and (pointer: coarse) { .touch-only { display: block; } }
+/* One-line messages at the top of the lobby (app.js notice). */
+.notice { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; padding: 10px 14px; border-radius: 8px;
+  border: 1px solid var(--warn); background: color-mix(in srgb, var(--warn) 10%, var(--card)); }
+/* The steps on the lobby page. */
+.step { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 10px; align-items: start; }
+.num { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; font-size: 13px; font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent); }
+h2 .num { margin-right: 6px; vertical-align: 1px; }
+label.name input { max-width: 320px; }
+/* In-page dialogs (site.js showDialog). */
+dialog.site-dlg p { margin: 0; overflow-wrap: anywhere; }
 /* The ROM row (rom.js initRom). */
 .rom-body { display: grid; gap: 12px; }
 .rom-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
@@ -51,7 +81,23 @@ footer { text-align: center; padding: 16px; }
 body.playing header, body.playing footer { display: none; }
 body.playing #canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; aspect-ratio: auto; object-fit: contain; image-rendering: auto; }
 body.playing #game-status { position: fixed; left: 12px; top: 8px; z-index: 1; }
+body.playing #game-status.banner { left: 50%; top: 12px; transform: translateX(-50%); padding: 6px 14px; border-radius: 8px;
+  color: #fff; background: rgba(0, 0, 0, .72); font-size: 14px; max-width: min(90vw, 640px); text-align: center; }
 body.playing #game-view details { display: none; }
+/* Leave / Quit (game.js initLeave): out of the way until the pointer comes near. */
+#leave-game { display: none; }
+body.playing #leave-game { display: block; position: fixed; right: 12px; top: 8px; z-index: 2; opacity: .35; padding: 4px 12px; font-size: 13px; }
+body.playing #leave-game:hover, body.playing #leave-game:focus-visible, body.game-intro #leave-game { opacity: 1; }
+/* The room's chat beside a match (app.js initGameChat); 300px = GAME_CHAT_W. */
+#chat-toggle { display: none; }
+body.playing #chat-toggle { display: block; position: fixed; right: 124px; top: 8px; z-index: 2; opacity: .35; padding: 4px 12px; font-size: 13px; }
+body.playing #chat-toggle:hover, body.playing #chat-toggle:focus-visible, body.game-intro #chat-toggle { opacity: 1; }
+body.playing #chat-toggle.secondary { background: var(--card); }
+body.playing #chat-card { position: fixed; top: 0; right: 0; bottom: 0; width: 300px; z-index: 1; border-radius: 0; border-width: 0 0 0 1px;
+  padding: 44px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
+body.playing #chat-card #chat-log { flex: 1; height: auto; }
+body.playing:not(.chat-hidden) #canvas { width: calc(100vw - 300px); }
+body.playing.chat-hidden #chat-card { display: none; }
 /* Modes help, position select and the player picker (loadout). */
 #modes-help dl { margin: 8px 0 0; }
 #modes-help dt { color: var(--fg); font-weight: 600; margin-top: 6px; }
@@ -59,6 +105,30 @@ body.playing #game-view details { display: none; }
 #seats td select { padding: 3px 6px; }
 #seats td button { padding: 3px 10px; font-size: 13px; }
 #room-view.classic .lockcol { display: none; }
+/* Room control: the leader's seat actions, lead requests, match host. */
+#seats td.act { text-align: right; white-space: nowrap; }
+#seats td.act button { margin-left: 4px; background: none; color: var(--accent); border: 1px solid var(--line); }
+#seats td.act button:hover { border-color: var(--accent); }
+.badge { font-size: 11px; font-weight: 600; padding: 1px 6px; margin-left: 6px; border-radius: 99px; border: 1px solid var(--accent); color: var(--accent); vertical-align: 1px; }
+#lead-box { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+#lead-box.ask { border-color: var(--warn); }
+#host-box select { padding: 3px 6px; }
+#host-status.warn { color: var(--warn); }
+#server-status.ok::before, #server-status.warn::before { content: '●'; margin-right: 6px; }
+.badge.muted { border-color: var(--line); color: var(--muted); font-weight: 500; }
+/* The room: Ready / Start first, then the seats; settings and help folded away. */
+.ready-row { justify-content: flex-start; }
+.ready-row #room-note { flex: 1 1 200px; }
+button.toggle { background: none; color: var(--fg); border-color: var(--btn); padding: 8px 18px; }
+button.toggle[aria-pressed="true"] { background: color-mix(in srgb, var(--ok) 18%, transparent); border-color: var(--ok); color: var(--ok); font-weight: 600; }
+#start { padding: 8px 18px; }
+.room-more { display: grid; gap: 10px; margin-top: 10px; }
+.room-more p { margin: 0; }
+#create-form .options { display: grid; gap: 12px; margin-top: 10px; }
+#create-form details > summary { color: var(--muted); font-size: 14px; }
+.motion-row { margin-top: 12px; max-width: 320px; }
+#host-dlg { width: min(520px, 94vw); }
+#host-dlg ul { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
 #pick-dlg { width: min(620px, 94vw); }
 #pick-list { max-height: 55vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; }
 #pick-list details > summary, #pick-list .team { padding: 6px 10px; font-weight: 600; background: var(--bg); cursor: pointer; }
@@ -98,6 +168,16 @@ button.key-btn.waiting { border-color: var(--accent); color: var(--accent); back
 button.pad-btn { min-width: 9em; }
 table.controls tbody tr.held td:first-child { color: var(--ok); font-weight: 600; }
 table.controls tbody tr.held button.pad-btn { border-color: var(--ok); }
+.pad-layout { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; margin: 8px 0; font-size: 14px; }
+.pad-layout select { max-width: 100%; }
+.pad-raw { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; margin: 6px 0 0; }
 .pad-badge { font-weight: 400; margin-left: 6px; vertical-align: 1px; }
 .pad-status { margin: 0; font-size: 13px; color: var(--muted); padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
 .pad-status.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, var(--line)); }
+/* Narrow screens: the seat table scrolls sideways on its own instead of
+   widening the whole room card past the screen. */
+main > *, .card > * { min-width: 0; }
+@media (max-width: 700px) {
+  #seats { display: block; overflow-x: auto; }
+  #lead-box .btns { flex-wrap: wrap; }
+}

@@ -576,7 +576,10 @@ Implementation notes, so this does not grow a parallel copy of the start path:
   `LobbyListRow` build site, so a future rematch-hold cannot leak one.
 - **`MAX_LOBBIES` is 64 and automatch rooms draw from the same pool.** A
   server that is full of rooms cannot start a pairing; the pair gets
-  `automatch_requeue` with `reason: "lobby_limit"`, not a silent drop.
+  `automatch_requeue` with `reason: "lobby_limit"`, not a silent drop. A
+  pair launches at once, so it also needs room in the match budget
+  (WS_LOBBY.md "Match capacity"); without it the pair is requeued with
+  `reason: "game_limit"`.
 - **Metrics** ([`metrics.rs`](../src/metrics.rs)): queued gauge per
   `(game_name, ruleset_id)`, pairs formed, accept / decline / timeout counts,
   and time-to-pair. Wait time is the number that tells an operator whether the

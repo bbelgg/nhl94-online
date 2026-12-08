@@ -114,7 +114,12 @@ empty for a player who is only browsing. Both are additive: older clients
 ignore them.
 
 Passwords are never listed — only `has_password`.
-`host_endpoint` is the public/STUN UDP address for list latency.
+`host_endpoint` is the public/STUN UDP address for list latency. **Since
+2026-12-08 it (and `lan_endpoints`, and `guest_endpoint` in `created` /
+`joined` / `lobby_update` / `launch`) is empty for every room whose
+`match_caps.relay_via` is `"server"` or `"ice"`** -- every room with caps,
+since the server sets `relay_via` -- because nobody dials it there; only a
+legacy room without caps still shows its addresses.
 `lan_endpoints` is deprecated for privacy: current clients discover same-LAN
 hosts via a local UDP broadcast beacon (`RNETBC1`) keyed by `lobby_id`, and
 omit private IPs from the hub. The field remains accepted/echoed for older
@@ -672,6 +677,67 @@ Same HMAC mint as HTTP (`docs/COTURN.md`). Clients should request after
 
 Either side may send `{ "op": "ping" }`; reply is `{ "op": "pong" }`.
 
+## Limits and abuse protection (2026-12-08)
+
+Every refusal below is `{ "op": "error", "code", "ok": false }` unless said
+otherwise. A well-behaved client meets none of them.
+
+* **Message size**: a lobby WebSocket message or frame is at most 32 KiB; a
+  larger one closes the connection.
+* **Connections**: at most `LOBBY_MAX_CONNS` (1000) in all and
+  `LOBBY_MAX_CONNS_PER_IP` (8) per address. Past either the server sends
+  `code: "server_full"` / `"too_many_connections"` instead of `welcome` and
+  closes. Loopback addresses are not capped per address (behind a reverse
+  proxy set `TRUST_PROXY_HEADER`, or every player is the proxy's address).
+* **Message rate**: per connection 20 messages/s with a burst of 40, not
+  counting `signal` / `probe_signal` / `mod_signal` (their own 60/s cap, which
+  now covers `mod_signal` too). Past it a message is dropped and answered
+  `code: "rate_limited", "request_op"` at most once a second; 200 dropped in a
+  row close the connection. `chat` and `server_chat` together: 1/s, burst 5
+  (`rate_limited`). `desync_report`: burst 3, then one per 30 s, dropped
+  silently.
+* **Slow readers**: a client more than 64 messages behind is disconnected (it
+  has lost messages it may need) and reconnects to a fresh state.
+* **Room list**: pushed to everyone once a second; changes in between are
+  coalesced into one push ~150 ms later.
+* **Rooms**: at most `LOBBY_MAX_ROOMS_PER_IP` (2) rooms led from one address
+  (`create` answers `code: "room_limit"`), besides the global 64
+  (`lobby_limit`). Loopback is not capped.
+* **Passwords**: 5 wrong passwords per connection, and per address, per room
+  per minute; then `join` answers `code: "too_many_attempts"` until the
+  minute is up.
+* **`game_version`** (create / join / list / automatch titles): empty, or at
+  most 48 characters of `[0-9A-Za-z._+-]`; anything else refuses the message
+  with `code: "bad_game_version"`. Id fields (`lobby_id`, `to_player_id`,
+  `asker_player_id`, `match_id`, `mid`/`mids`, `ruleset_id`) longer than 64
+  bytes are treated as absent. `host_bind` / `guest_bind` keep only a numeric
+  port. `set_blocks` drops entries over 64 bytes (and keeps 256).
+  `mod_signal.text` is capped at 4096 bytes like `signal`;
+  `mod_xfer_fail.error` at 200 characters, control/format characters removed.
+* **Names and chat** lose control characters and invisible format characters
+  (bidi overrides and isolates, zero-width spaces and joiners, BOM).
+* **`start`** (by the leader): at most one per room every 10 s
+  (`code: "too_soon"`), and none while the room's match runs on this server's
+  relay or authority (`code: "match_running"`). **`set_match_caps`** is refused
+  with `match_running` then too. An ICE match is never "running" for these:
+  the server cannot see it end.
+* **Relay-carried matches end by themselves**: one with nobody connected to
+  its relay for 60 s stops being `playing` (and stops holding the match
+  budget); a server-hosted one's authority is stopped. Authority logs
+  (`room-*.log` in `NHL94_HOST_LOG_DIR`) keep the newest 50.
+* **Relay tickets** (`{ "op": "relay_ticket" }` after `launch`, answered
+  `{ "op": "relay_ticket", "ok", "ticket", "slot", "session_id", "host" }` or
+  `{ ..., "ok": false, "error" }`): the seat is the one the match was
+  *started* with (`relay_not_requested` unless it started on this server's
+  relay), and a ticket belongs to the player it was minted for. A seat that
+  changed hands gets a new ticket and the previous holder's ends; a
+  server-hosted room's slot 0 is never a player's (`error: "bad_seat"`).
+  `leave`, `kick`, a seat change (`move` / `seat_move` / an accepted swap) end
+  the player's relay tickets and connections; a new `start` ends the previous
+  match's. (A lobby connection that merely drops does not: the relay socket
+  may outlive a lobby reconnect.) Every relay frame must be a whole datagram
+  (14..1200 bytes), from the host too.
+
 ## Related
 
 - Architecture: [HOW_IT_WORKS.md](HOW_IT_WORKS.md)
@@ -754,6 +820,79 @@ room that did not ask.
   during the match. The host-relay decision at `start` also stops refusing a
   room because spectators are seated (`host_relay_spectators`) -- a late
   joiner that never got a seat must not block the next rematch.
+
+### Match capacity (CPU and memory budget)
+
+Rooms are cheap; running matches are not. `MAX_LOBBIES` (64) caps rooms. What
+may *run* is a budget (src/capacity.rs), checked at every `start` against what
+runs now and what the machine measures, never at `create`:
+
+* **Cost model** (percent of one core, fitted to the 2026-12-08 VPS load test):
+  server-hosted `14 + 1.05 n` (the authority plus the forwarded relay),
+  player-hosted on this server's relay (`relay_via: "server"`, every browser
+  room) `1.05 n + 0.105 (n-1)(n-2)` (each guest's input is copied to every
+  other guest), ICE `1`. `n` = players + gallery (a late-join room: every seat
+  and gallery place). Plus a 5% floor for everything else.
+* **Load** = the larger of the model's sum and the measured CPU (Linux
+  `/proc/stat`, rises at once, decays over ~15 s) plus the estimate of matches
+  younger than 60 s (still booting, not measured yet).
+* A start fits if load + its cost <= `MATCH_CPU_BUDGET` (70% of the machine by
+  default), the running count stays under `MATCH_MAX_RUNNING` (12), and for a
+  server-hosted one also under `MATCH_MAX_SERVER_HOSTED` (4) with
+  `MemAvailable` minus 320 MB per young authority >= 320 + 150 MB.
+  On the one-core VPS: two full 6v6 rooms fit, a third does not; four 1v1
+  server-hosted rooms fit. Every number has an env override (capacity.rs
+  `CapacityConfig::from_env`); the startup log prints the budget.
+* A room counts while it is `playing` (set by `start`) **or** its authority
+  process runs **or** anyone is connected to its relay. So a client cannot
+  free its place with `match_state running:false` while its match still
+  relays, and nothing running is ever stopped: the budget only gates starts.
+* Refusals keep the room open. `{ "op": "error", "code": "server_host_busy",
+  "reason", "members", "capacity" }`: the server cannot run this room's
+  authority, but the room would fit hosted by its leader (switch
+  `match_caps.host` to `"player"` and start again). `code: "game_limit"`: nothing
+  fits. `reason` is `cpu`, `memory`, `hosts` or `matches`. Automatch requeues
+  with `reason: "game_limit"`.
+* Every `lobby_list` carries `capacity` (additive, pushed each second):
+  `server_max` / `player_max` (the most members a new server- / leader-hosted
+  match could start with now; 0 = none), `server_why` / `player_why`,
+  `running`, `server_hosted`, `load_pct` (load as a percent of the budget).
+  List rows carry `playing` as before.
+
+### Room leader
+
+The room's creator leads it (`host_player_id`): sets it up, starts, kicks. In
+a room whose match runs on this server's relay or authority (`lead_movable`
+in `lobby_update`; not automatch, not ICE/host-hub rooms) the lead can move:
+
+* `{ "op": "transfer_host", "to_player_id" }` -- the leader hands the room to a
+  member.
+* `{ "op": "lead_request" }` -- any member asks. One request at a time
+  (`lead_pending`); the leader answers `{ "op": "lead_answer", "accept" }`
+  within 30 s, and **no answer passes the lead** to the asker (an away leader
+  cannot hold a room). A declined asker waits 60 s (`lead_retry_later`).
+  `lobby_update.lead_request` = `{ player_id, name, seconds_left }` or null.
+* The lead never moves while a match runs in the leader's own client
+  (player-hosted, `in_match`); a server-hosted match does not care.
+* The leader leaving a waiting room passes it to the asker, else the next
+  seated player (server-hosted rooms did this already, also while playing).
+  Leaving a player-hosted room while its match runs still closes it.
+* `{ "op": "active" }` -- the page says its player did something (sent at most
+  every 15 s on input). It, and the player's own actions (chat, ready, start,
+  kick, ...), reset the idle time; list rows carry `leader_idle_s`.
+* Only a player (not the gallery) may lead. In a player-hosted room the
+  leader runs the match hub at session slot 0, so a new leader is moved into
+  seat 0 (swapped with its occupant, or into the seat the old leader left);
+  the web page swaps the two seats' positions in its caps so nobody's
+  position changes. `start` refuses a relay room whose leader is not in
+  seat 0 (`relay_host_not_seat_0`), and a `relay_via: "server"` room never
+  falls back to ICE.
+* A running match is budgeted as what it was started as: changing its caps
+  does not make it cheaper, and anybody on its relay costs at least the relay.
+* `kick` keeps the removed player out of that room for 2 minutes
+  (`kicked_recently`): its connection, its account when signed in, and its
+  address (a reload is a new connection; this also keeps out others behind
+  the same address for those 2 minutes).
 
 ### Join in progress: guard rails
 

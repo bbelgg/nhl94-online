@@ -73,6 +73,37 @@ fn clamp(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
+/// `clamp` for a one-line field: no control or format characters either, so
+/// a value cannot add lines (or fake headers) to the dump file.
+fn clamp_line(s: &str, max: usize) -> String {
+    crate::names::clean_line(s, max)
+}
+
+impl ChatReport {
+    /// The report as it is stored: every field bounded. The row and the dump
+    /// file are both written from this, never from what the client sent.
+    fn clamped(&self) -> ChatReport {
+        ChatReport {
+            reporter_id: clamp_line(&self.reporter_id, 64),
+            accused_id: clamp_line(&self.accused_id, 64),
+            message_id: clamp_line(&self.message_id, 64),
+            message_text: clamp(&self.message_text, 512),
+            accused_name: clamp_line(&self.accused_name, 64),
+            context: clamp(&self.context, 2048),
+            transcript: clamp(&self.transcript, 8192),
+            message_count: self.message_count.clamp(0, 64),
+            scope: clamp_line(&self.scope, 16),
+            lobby_id: clamp_line(&self.lobby_id, 64),
+            game_name: clamp_line(&self.game_name, 128),
+            game_version: clamp_line(&self.game_version, 64),
+            platform: clamp_line(&self.platform, 32),
+            server: clamp_line(&self.server, 256),
+            reason: normalize_reason(&self.reason),
+            note: clamp_line(&self.note, NOTE_MAX_CHARS),
+        }
+    }
+}
+
 /// How many reports one account may file in an hour.
 ///
 /// Report spam is its own abuse — a group filing in concert can bury a queue
@@ -163,6 +194,7 @@ async fn write_dump(dir: &str, id: &str, r: &ChatReport) -> String {
 }
 
 pub async fn record(pool: &SqlitePool, dump_dir: &str, r: &ChatReport) -> Submitted {
+    let r = &r.clamped();
     if recent_report_count(pool, &r.reporter_id).await >= REPORTS_PER_HOUR {
         warn!(reporter = %r.reporter_id, "chat report rate limit reached");
         return Submitted::RateLimited;
@@ -179,21 +211,21 @@ pub async fn record(pool: &SqlitePool, dump_dir: &str, r: &ChatReport) -> Submit
     .bind(&id)
     .bind(&r.reporter_id)
     .bind(&r.accused_id)
-    .bind(clamp(&r.message_id, 64))
-    .bind(clamp(&r.message_text, 512))
-    .bind(clamp(&r.accused_name, 64))
-    .bind(clamp(&r.context, 2048))
-    .bind(clamp(&r.transcript, 8192))
-    .bind(r.message_count.clamp(0, 64))
-    .bind(clamp(&r.scope, 16))
-    .bind(clamp(&r.lobby_id, 64))
-    .bind(clamp(&r.game_name, 128))
-    .bind(clamp(&r.game_version, 64))
-    .bind(clamp(&r.platform, 32))
-    .bind(clamp(&r.server, 256))
+    .bind(&r.message_id)
+    .bind(&r.message_text)
+    .bind(&r.accused_name)
+    .bind(&r.context)
+    .bind(&r.transcript)
+    .bind(r.message_count)
+    .bind(&r.scope)
+    .bind(&r.lobby_id)
+    .bind(&r.game_name)
+    .bind(&r.game_version)
+    .bind(&r.platform)
+    .bind(&r.server)
     .bind(&dump_path)
-    .bind(normalize_reason(&r.reason))
-    .bind(clamp(&r.note, NOTE_MAX_CHARS))
+    .bind(&r.reason)
+    .bind(&r.note)
     .execute(pool)
     .await;
 

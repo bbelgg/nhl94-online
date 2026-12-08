@@ -53,7 +53,8 @@ is, but no match datagram ever touches this process. Sim authority remains pad
 > credentials are unaffected: TURN is a separate coturn deployment, not this
 > process.
 
-Both surfaces share `BIND_ADDR` (default `0.0.0.0:8765` for MotK local dev).
+Both surfaces share `BIND_ADDR` (default `127.0.0.1:8765`; `.env.example`
+sets `0.0.0.0:8765` for MotK / LAN dev).
 
 ## WebSocket lobby flow (MotK)
 

@@ -239,7 +239,8 @@ int rnet_transport_start_lan_hub(RNetTransport *t, const char *bind_hostport)
  * the body). So the hub must check that name against where the datagram
  * really came from before relaying or delivering it; otherwise one guest can
  * speak as the host or as any other seat. Returns 1 to accept.
- *   - START / DELAY_SYNC carry no seat and are host-only: never from a guest.
+ *   - START / DELAY_SYNC carry no seat and are host-only: never from a guest;
+ *     nor AUTH_SEAL / INPUT_FWD, which only the authority sends.
  *   - Every other type must name `src_slot` (the agent / pinned address).
  *   - The trailing checksum must hold, so line noise cannot claim a seat. */
 static int hub_packet_from(const rnet_u8 *buf, int n, int src_slot)
@@ -258,7 +259,8 @@ static int hub_packet_from(const rnet_u8 *buf, int n, int src_slot)
         return 0;
     }
     pkt_type = (rnet_u16)(buf[4] | ((rnet_u16)buf[5] << 8));
-    if (pkt_type == RNET_PKT_START || pkt_type == RNET_PKT_DELAY_SYNC || pkt_type == RNET_PKT_AUTH_SEAL)
+    if (pkt_type == RNET_PKT_START || pkt_type == RNET_PKT_DELAY_SYNC || pkt_type == RNET_PKT_AUTH_SEAL ||
+        pkt_type == RNET_PKT_INPUT_FWD)
     {
         return 0;
     }
@@ -267,13 +269,16 @@ static int hub_packet_from(const rnet_u8 *buf, int n, int src_slot)
 
 /* Delivered to the hub's own process but relayed to nobody: AUTH_ACK and REPAIR_ACK are for the
  * authority alone, and fanning it out would be the O(N^2) chatter the auth mode
- * exists to remove. */
-static int hub_relays(const rnet_u8 *buf, int n)
+ * exists to remove. Under input forwarding a guest's INPUT is too: the
+ * authority sends every seat's rows on in one INPUT_FWD. */
+static int hub_relays(const RNetTransport *t, const rnet_u8 *buf, int n)
 {
     rnet_u16 pkt_type;
     if (buf == NULL || n < 6)
         return 0;
     pkt_type = (rnet_u16)(buf[4] | ((rnet_u16)buf[5] << 8));
+    if (pkt_type == RNET_PKT_INPUT && t->hub_input_host_only)
+        return 0;
     return pkt_type != RNET_PKT_AUTH_ACK && pkt_type != RNET_PKT_REPAIR_ACK;
 }
 
@@ -317,7 +322,7 @@ static int hub_learn_and_forward(RNetTransport *t, const rnet_u8 *buf, int n, co
         return 0;
     }
 
-    for (i = 0; i < RNET_HUB_MAX_PEERS && hub_relays(buf, n); ++i)
+    for (i = 0; i < RNET_HUB_MAX_PEERS && hub_relays(t, buf, n); ++i)
     {
         if (!t->hub_slot_known[i] || i == slot)
         {
@@ -505,7 +510,7 @@ static int transport_recv_raw(RNetTransport *t, rnet_u8 *buf, size_t cap,
                 }
                 t->hub_slot_known[i] = 1;
                 t->peer_known = 1;
-                for (j = 1; j < RNET_HUB_MAX_PEERS && hub_relays(buf, (int)out_len); ++j)
+                for (j = 1; j < RNET_HUB_MAX_PEERS && hub_relays(t, buf, (int)out_len); ++j)
                 {
                     if (j == i || t->hub_ice_ctx[j] == NULL)
                     {
@@ -653,6 +658,19 @@ int rnet_transport_recv(RNetTransport *t, rnet_u8 *buf, size_t cap)
         transport_note_peer(t, &src, 1);
     }
     return n;
+}
+
+void rnet_transport_set_input_host_only(RNetTransport *t, int on)
+{
+    if (t != NULL)
+        t->hub_input_host_only = on ? 1 : 0;
+}
+
+int rnet_transport_set_rx_notify(RNetTransport *t, void (*fn)(void *), void *arg)
+{
+    if (t == NULL || t->mode != RNET_TRANSPORT_WSRELAY || t->relay == NULL)
+        return -1;
+    return rnet_relay_set_rx_notify(t->relay, fn, arg);
 }
 
 void rnet_transport_accept_pending_peer(RNetTransport *t)

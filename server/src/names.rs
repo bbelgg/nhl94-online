@@ -25,12 +25,51 @@
 pub const NAME_MAX_CHARS: usize = 32;
 pub const NAME_MAX_BYTES: usize = 63; // the 64-byte client field, less its NUL
 
-/// Mechanical hygiene for one name: drop control characters, cap, trim.
-/// `None` when nothing survives.
+/// A character that is never shown as itself: a control character (Cc) or an
+/// invisible format character (Cf: bidi overrides and isolates, zero-width
+/// spaces and joiners, the BOM, ...), which can hide or reorder the text
+/// around it. Stripped from anything one player's client shows another.
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c as u32,
+            0x00AD
+                | 0x0600..=0x0605
+                | 0x061C
+                | 0x06DD
+                | 0x070F
+                | 0x0890..=0x0891
+                | 0x08E2
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x2064
+                | 0x2066..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0001
+                | 0xE0020..=0xE007F
+        )
+}
+
+/// One line of text from a client, as it may be shown to others: hidden
+/// characters dropped, at most `max_chars`, trimmed.
+pub fn clean_line(s: &str, max_chars: usize) -> String {
+    let out: String = s.chars().filter(|c| !is_hidden_char(*c)).take(max_chars).collect();
+    out.trim().to_string()
+}
+
+/// Mechanical hygiene for one name: drop control and format characters, cap,
+/// trim. `None` when nothing survives.
 pub fn sanitize(s: Option<String>) -> Option<String> {
     let s = s?;
     let mut out = String::new();
-    for c in s.chars().filter(|c| !c.is_control()).take(NAME_MAX_CHARS) {
+    for c in s.chars().filter(|c| !is_hidden_char(*c)).take(NAME_MAX_CHARS) {
         if out.len() + c.len_utf8() > NAME_MAX_BYTES {
             break;
         }
@@ -75,6 +114,16 @@ mod tests {
         );
         assert_eq!(sanitize(Some("   ".to_string())), None);
         assert_eq!(sanitize(None), None);
+    }
+
+    #[test]
+    fn hygiene_drops_bidi_overrides_and_zero_width_characters() {
+        assert_eq!(
+            sanitize(Some("Ad\u{202E}min\u{200B}\u{2066}x\u{FEFF}".to_string())).as_deref(),
+            Some("Adminx")
+        );
+        assert_eq!(sanitize(Some("\u{200D}\u{200E}".to_string())), None);
+        assert_eq!(clean_line(" a\u{202E}b\nc ", 240), "abc");
     }
 
     #[test]

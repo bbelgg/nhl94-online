@@ -106,6 +106,14 @@ operator's own cartridge image in a root-only path outside any web root, and set
 `NHL94_HOST_LOG_DIR` for recomp-net-server. Without them the create dialog does
 not offer the choice and every room is player-hosted.
 
+The launcher runs the authority with `NHL94_VIEW=off` and `GENESIS_NO_DRAW=1`:
+nobody sees its picture, so it skips the per-player camera view and drawing
+(about a third of the CPU). Server-hosted rooms set `GENESIS_NET_INPUT_FWD=1` on
+every seat: the authority forwards each guest's input to the others (wire v9),
+and the relay sends a guest's input to the authority only. Rooms on a roster
+pack set (docs/ROSTER_SETS.md) need `rosters/<id>.n94r` beside the launcher or in
+`/opt/nhl94-rosters`.
+
 ### Determinism gate
 
 ```bash
@@ -122,8 +130,10 @@ Last run 2026-12-04 on the synced engine (upstream 7c6ce94): native = wasm =
 
 ## Serving
 
-The site is three static files: `index.html`, `nhl94play.js` and
-`nhl94play.wasm`.
+The site is static files: the pages (`index.html`, `offline.html`,
+`test.html`), their `.js` and `.css` files from `web/`, and the built
+`nhl94play.js` and `nhl94play.wasm` (`deploy_web.sh` stages exactly these).
+Roster packs, if any, are served from `rosters/<id>.n94r` (docs/ROSTER_SETS.md).
 
 - **Never put a ROM on the server.** The page has no code path that fetches one.
   The wasm contains no ROM bytes: none of 243 sampled 64-byte ROM windows occur
@@ -143,13 +153,14 @@ The site is three static files: `index.html`, `nhl94play.js` and
 - Cache: the file names are not content-hashed. Serve them with
   `Cache-Control: no-cache` (revalidate), or put each release under a
   versioned path.
-- The page's script is inline. A Content-Security-Policy therefore needs
-  `script-src 'self' 'unsafe-inline'` (and `'wasm-unsafe-eval'` for
-  WebAssembly), or the script must move to its own file.
+- The pages have no inline script or style, so a strict Content-Security-Policy
+  works: `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`,
+  plus `connect-src` for the lobby's `wss://` address.
 - For local testing, any static server works, for example
   `python3 -m http.server 8094 --bind 127.0.0.1` in `site/`.
 
-Dev knobs (query string, local testing only):
+Dev knobs (query string; the page honours them only when it is served from
+localhost, `site.js` `DEV_HOST`):
 
 - `?pacer=timer` paces from a MessageChannel clock instead of
   requestAnimationFrame. It keeps full speed in a hidden or background tab and

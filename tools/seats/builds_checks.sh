@@ -81,9 +81,13 @@ if [ -n "$PEERS" ]; then bash "$HERE/builds_lobby_test.sh" "$PEERS" 2600 | tail 
 echo "== unit tests"
 F=$(cd "$B" && ninja -t commands NHL94Recomp | grep -m1 nhl94_seats.c | tr ' ' '\n' | grep '^-[ID]' | sed 's/RECOMP_NET=1/RECOMP_NET=0/' | tr '\n' ' ')
 G="$ROOT/game"
-eval cc -w $F -o "$OUT/test_roster_table" "$HERE/test_roster_table.c" $G/nhl94_seats.c $G/nhl94_format.c $G/nhl94_builds.c $B/nhl94_roster/nhl94_roster_table.c $G/nhl94_aim.c \
+eval cc -w $F -o "$OUT/test_roster_table" "$HERE/test_roster_table.c" $G/nhl94_seats.c $G/nhl94_format.c $G/nhl94_builds.c $G/nhl94_roster_sets.c $B/nhl94_roster/nhl94_roster_table.c $G/nhl94_aim.c \
     && "$OUT/test_roster_table" "$ROM" 2>&1 | grep -v "control mode" | tail -4
-eval cc -w $F -o "$OUT/test_format_image" "$HERE/test_format_image.c" $G/nhl94_seats.c $G/nhl94_format.c $G/nhl94_builds.c $B/nhl94_roster/nhl94_roster_table.c $G/nhl94_aim.c \
+eval cc -w $F -o "$OUT/test_format_image" "$HERE/test_format_image.c" $G/nhl94_seats.c $G/nhl94_format.c $G/nhl94_builds.c $G/nhl94_roster_sets.c $B/nhl94_roster/nhl94_roster_table.c $G/nhl94_aim.c \
     && "$OUT/test_format_image" 2>&1 | tail -1
+if [ -n "${ROSTER_PACK:-}" ]; then   # a roster pack (tools/rosters/make_roster_pack.py, docs/ROSTER_SETS.md)
+eval cc -w $F -o "$OUT/test_roster_sets" "$HERE/test_roster_sets.c" $G/nhl94_seats.c $G/nhl94_format.c $G/nhl94_builds.c $G/nhl94_roster_sets.c $B/nhl94_roster/nhl94_roster_table.c $G/nhl94_aim.c \
+    && "$OUT/test_roster_sets" "$ROM" "$ROSTER_PACK" 2>&1 | tail -1
+else echo "(roster pack test skipped: set ROSTER_PACK)"; fi
 cc -I"$G" -o "$OUT/test_tagnames" "$HERE/test_tagnames.c" $G/nhl94_tagnames.c && "$OUT/test_tagnames" | tail -1
 python3 "$ROOT/tools/builds/gen_roster.py" --check --rom "$ROM"

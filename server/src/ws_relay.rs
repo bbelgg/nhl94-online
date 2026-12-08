@@ -13,7 +13,9 @@
 //! Fan-out is the host hub's (recomp-net rnet_transport.c), done here so the
 //! host uploads each datagram once: the host's datagrams go to every other
 //! member; a guest's go to the host and, unless host-only, to the other
-//! guests. Before anything is relayed a guest's datagram must pass the hub's
+//! guests. In a server-hosted room (input forwarding, recomp-net wire v9) a
+//! guest's INPUT is host-only too: the authority sends every seat's rows on in
+//! one INPUT_FWD, so each guest's input is not copied to every other guest. Before anything is relayed a guest's datagram must pass the hub's
 //! admission check: a valid trailing checksum, the seat its body names is the
 //! ticket's seat, and not a type only the host may send.
 //!
@@ -22,7 +24,7 @@
 //! what matters) and nothing on disk.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -54,6 +56,12 @@ const PKT_START: u16 = 3;
 const PKT_DELAY_SYNC: u16 = 5;
 const PKT_AUTH_SEAL: u16 = 34;
 const PKT_AUTH_ACK: u16 = 35;
+const PKT_INPUT: u16 = 4;
+const PKT_INPUT_FWD: u16 = 39;
+
+/// The holder of a server-hosted room's authority ticket (wire slot 0). Never
+/// a lobby player id: those are UUIDs.
+const AUTHORITY: &str = "";
 
 #[derive(Clone, Debug)]
 struct Ticket {
@@ -61,16 +69,29 @@ struct Ticket {
     session_id: u32,
     slot: u8,
     is_host: bool,
+    /// The room forwards input (server-hosted): see `relays_to_guests`.
+    input_fwd: bool,
+    /// The lobby player the ticket was minted for (`AUTHORITY` for the
+    /// server's own authority). A seat that changes hands gets a new ticket.
+    player_id: String,
     expires: Instant,
+}
+
+struct Member {
+    /// Generation, so a reconnect replaces the old connection and the old
+    /// one's exit does not remove the new one.
+    gen: u64,
+    tx: mpsc::Sender<Vec<u8>>,
+    player_id: String,
 }
 
 #[derive(Default)]
 struct Room {
-    /// Connected members by wire slot, with a generation so a reconnect
-    /// replaces the old connection and the old one's exit does not remove the
-    /// new one.
-    members: HashMap<u8, (u64, mpsc::Sender<Vec<u8>>)>,
+    /// Connected members by wire slot.
+    members: HashMap<u8, Member>,
     host_slot: Option<u8>,
+    /// Set by any member's ticket: guest INPUT goes to the host only.
+    input_fwd: bool,
 }
 
 #[derive(Default)]
@@ -89,16 +110,72 @@ pub struct RelayHub {
 }
 
 impl RelayHub {
-    /// Mint (or re-issue) the ticket for one seat of a started match.
-    pub fn mint(&self, lobby_id: &str, session_id: u32, slot: u8, is_host: bool) -> String {
-        let mut g = self.inner.lock().unwrap();
+    /// The state, whatever a panicking holder left behind: one bad frame
+    /// must not take every room's relay (and the lobby tick) down with it.
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mint (or re-issue) a human's ticket for one seat of a started match.
+    /// `input_fwd`: the room's authority forwards every seat's input
+    /// (server-hosted rooms), so a guest's INPUT goes to the host only.
+    ///
+    /// None when the seat is not this player's to have: slot 0 / the host
+    /// role of a server-hosted session (the authority's, `mint_authority`),
+    /// or a seat whose live ticket has the other role. A seat that changed
+    /// hands gets a NEW ticket, and the previous holder's ticket and
+    /// connection for it end.
+    pub fn mint(
+        &self,
+        lobby_id: &str,
+        session_id: u32,
+        slot: u8,
+        is_host: bool,
+        input_fwd: bool,
+        player_id: &str,
+    ) -> Option<String> {
+        if player_id == AUTHORITY || (input_fwd && (slot == 0 || is_host)) {
+            return None;
+        }
+        self.mint_for(lobby_id, session_id, slot, is_host, input_fwd, player_id)
+    }
+
+    /// The ticket of a server-hosted room's authority: wire slot 0, the host.
+    pub fn mint_authority(&self, lobby_id: &str, session_id: u32) -> String {
+        self.mint_for(lobby_id, session_id, 0, true, true, AUTHORITY)
+            .expect("slot 0 of a server-hosted session is only ever the authority's")
+    }
+
+    fn mint_for(
+        &self,
+        lobby_id: &str,
+        session_id: u32,
+        slot: u8,
+        is_host: bool,
+        input_fwd: bool,
+        player_id: &str,
+    ) -> Option<String> {
+        let mut g = self.lock();
         let now = Instant::now();
         g.tickets.retain(|_, t| t.expires > now);
-        /* One live ticket per seat of a session: asking again returns it. */
-        if let Some((tok, _)) = g.tickets.iter().find(|(_, t)| {
-            t.lobby_id == lobby_id && t.session_id == session_id && t.slot == slot
-        }) {
-            return tok.clone();
+        /* One live ticket per seat of a session: its holder asking again gets
+         * it back; anybody else gets the seat only in the same role. */
+        let held = g
+            .tickets
+            .iter()
+            .find(|(_, t)| t.lobby_id == lobby_id && t.session_id == session_id && t.slot == slot)
+            .map(|(tok, t)| (tok.clone(), t.player_id.clone(), t.is_host));
+        if let Some((tok, holder, held_host)) = held {
+            if held_host != is_host || holder == AUTHORITY {
+                return None;
+            }
+            if holder == player_id {
+                return Some(tok);
+            }
+            g.tickets.remove(&tok);
+            if let Some(room) = g.rooms.get_mut(&(lobby_id.to_string(), session_id)) {
+                room.members.retain(|s, m| !(*s == slot && m.player_id == holder));
+            }
         }
         let mut raw = [0u8; 18];
         rand::thread_rng().fill_bytes(&mut raw);
@@ -110,41 +187,64 @@ impl RelayHub {
                 session_id,
                 slot,
                 is_host,
+                input_fwd,
+                player_id: player_id.to_string(),
                 expires: now + TICKET_TTL,
             },
         );
-        tok
+        Some(tok)
     }
 
     /// The lobby is gone: its tickets stop working and its connections close.
     pub fn drop_lobby(&self, lobby_id: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock();
         g.tickets.retain(|_, t| t.lobby_id != lobby_id);
         /* Dropping the senders ends each connection's writer, which closes
          * the socket; the reader then finds the room gone. */
         g.rooms.retain(|(l, _), _| l != lobby_id);
     }
 
-    /// A member left the room: its ticket dies and its connection closes.
-    pub fn drop_member(&self, lobby_id: &str, slot: u8) {
-        let mut g = self.inner.lock().unwrap();
-        g.tickets.retain(|_, t| !(t.lobby_id == lobby_id && t.slot == slot));
+    /// A player left the room, was removed, or changed seats: its tickets
+    /// die and its relay connections close (every session of the room).
+    pub fn drop_player(&self, lobby_id: &str, player_id: &str) {
+        let mut g = self.lock();
+        g.tickets.retain(|_, t| !(t.lobby_id == lobby_id && t.player_id == player_id));
         for ((l, _), room) in g.rooms.iter_mut() {
             if l == lobby_id {
-                room.members.remove(&slot);
+                room.members.retain(|_, m| m.player_id != player_id);
             }
         }
+    }
+
+    /// The room started a new match: the previous sessions' tickets and
+    /// connections end.
+    pub fn retire_sessions(&self, lobby_id: &str, keep_session: u32) {
+        let mut g = self.lock();
+        g.tickets
+            .retain(|_, t| !(t.lobby_id == lobby_id && t.session_id != keep_session));
+        g.rooms.retain(|(l, s), _| !(l == lobby_id && *s != keep_session));
+    }
+
+    /// Connected members per lobby (every session of it), for the lobby's
+    /// match budget: a room counts as running while anybody relays.
+    pub fn members_by_lobby(&self) -> HashMap<String, usize> {
+        let g = self.lock();
+        let mut out: HashMap<String, usize> = HashMap::new();
+        for ((l, _), room) in g.rooms.iter() {
+            *out.entry(l.clone()).or_insert(0) += room.members.len();
+        }
+        out
     }
 
     /// (slot, is_host, session) a live ticket was minted for. Tests only.
     #[cfg(test)]
     pub(crate) fn ticket_info(&self, tok: &str) -> Option<(u8, bool, u32)> {
-        let g = self.inner.lock().unwrap();
+        let g = self.lock();
         g.tickets.get(tok).map(|t| (t.slot, t.is_host, t.session_id))
     }
 
     pub fn stats(&self) -> (u64, u64, usize) {
-        let g = self.inner.lock().unwrap();
+        let g = self.lock();
         (g.relayed, g.rejected, g.rooms.values().map(|r| r.members.len()).sum())
     }
 }
@@ -158,8 +258,10 @@ fn fnv1a(data: &[u8]) -> u32 {
     h
 }
 
+/// The datagram's type; 0 (no type) for anything too short to carry one.
+/// Callers check the length first; this never indexes past the end anyway.
 fn pkt_type(buf: &[u8]) -> u16 {
-    u16::from_le_bytes([buf[4], buf[5]])
+    buf.get(4..6).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
 }
 
 /// The hub's admission check for a guest's datagram (rnet_transport.c
@@ -174,10 +276,19 @@ fn guest_may_send(buf: &[u8], slot: u8) -> bool {
         return false;
     }
     let t = pkt_type(buf);
-    if t == PKT_START || t == PKT_DELAY_SYNC || t == PKT_AUTH_SEAL {
+    if t == PKT_START || t == PKT_DELAY_SYNC || t == PKT_AUTH_SEAL || t == PKT_INPUT_FWD {
         return false;
     }
     buf[HEADER_LEN] == slot
+}
+
+/// Whether a datagram goes to the other guests too, or to the host only. The
+/// host's go to everyone. A guest's AUTH_ACK is for the authority alone; so is
+/// its INPUT in a room that forwards input (the authority's INPUT_FWD carries
+/// every seat's rows: one datagram to each guest instead of every guest's
+/// INPUT to every other guest).
+fn relays_to_guests(from_host: bool, input_fwd: bool, ty: u16) -> bool {
+    from_host || !(ty == PKT_AUTH_ACK || (input_fwd && ty == PKT_INPUT))
 }
 
 #[derive(Deserialize)]
@@ -195,7 +306,7 @@ async fn relay_upgrade(
     State(state): State<AppState>,
 ) -> Response {
     let ticket = {
-        let g = state.ws_relay.inner.lock().unwrap();
+        let g = state.ws_relay.lock();
         g.tickets.get(&q.t).filter(|t| t.expires > Instant::now()).cloned()
     };
     let Some(ticket) = ticket else {
@@ -212,14 +323,20 @@ async fn relay_socket(socket: WebSocket, ticket: Ticket, hub: RelayHub) {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(OUT_QUEUE);
     let key = (ticket.lobby_id.clone(), ticket.session_id);
     let gen = {
-        let mut g = hub.inner.lock().unwrap();
+        let mut g = hub.lock();
         g.next_gen += 1;
         let gen = g.next_gen;
         let room = g.rooms.entry(key.clone()).or_default();
         if ticket.is_host {
             room.host_slot = Some(ticket.slot);
         }
-        room.members.insert(ticket.slot, (gen, tx));
+        if ticket.input_fwd {
+            room.input_fwd = true;
+        }
+        room.members.insert(
+            ticket.slot,
+            Member { gen, tx, player_id: ticket.player_id.clone() },
+        );
         gen
     };
     tracing::info!(
@@ -243,25 +360,27 @@ async fn relay_socket(socket: WebSocket, ticket: Ticket, hub: RelayHub) {
             Message::Close(_) => break,
             _ => continue, /* text, ping, pong: nothing to relay */
         };
-        let mut g = hub.inner.lock().unwrap();
+        let mut g = hub.lock();
         let Some(room) = g.rooms.get(&key) else {
             break; /* the lobby was dropped */
         };
-        if room.members.get(&slot).map(|(g2, _)| *g2) != Some(gen) {
-            break; /* replaced by a newer connection for this seat */
+        if room.members.get(&slot).map(|m| m.gen) != Some(gen) {
+            break; /* replaced by a newer connection, or dropped */
         }
         let from_host = room.host_slot == Some(slot);
-        if !from_host && !guest_may_send(&data, slot) {
-            drop(room);
+        /* Every sender, the host too: nothing below reads a byte of a frame
+         * that is not a whole recomp-net datagram. */
+        let whole = (MIN_PACKET..=MAX_DATAGRAM).contains(&data.len());
+        if !whole || (!from_host && !guest_may_send(&data, slot)) {
             g.rejected += 1;
             continue;
         }
-        let to_guests = from_host || pkt_type(&data) != PKT_AUTH_ACK;
+        let to_guests = relays_to_guests(from_host, room.input_fwd, pkt_type(&data));
         let mut out = Vec::with_capacity(data.len() + 1);
         out.push(slot);
         out.extend_from_slice(&data);
         let mut n = 0u64;
-        for (dst, (_, s)) in room.members.iter() {
+        for (dst, m) in room.members.iter() {
             if *dst == slot {
                 continue;
             }
@@ -270,7 +389,7 @@ async fn relay_socket(socket: WebSocket, ticket: Ticket, hub: RelayHub) {
                 continue;
             }
             /* Full queue: that reader is behind; lose the datagram. */
-            if s.try_send(out.clone()).is_ok() {
+            if m.tx.try_send(out.clone()).is_ok() {
                 n += 1;
             }
         }
@@ -278,9 +397,9 @@ async fn relay_socket(socket: WebSocket, ticket: Ticket, hub: RelayHub) {
     }
 
     {
-        let mut g = hub.inner.lock().unwrap();
+        let mut g = hub.lock();
         if let Some(room) = g.rooms.get_mut(&key) {
-            if room.members.get(&slot).map(|(g2, _)| *g2) == Some(gen) {
+            if room.members.get(&slot).map(|m| m.gen) == Some(gen) {
                 room.members.remove(&slot);
             }
             if room.members.is_empty() {
@@ -313,18 +432,68 @@ mod tests {
         assert!(!guest_may_send(&packet(1, 4), 3), "names another seat");
         assert!(!guest_may_send(&packet(PKT_START, 3), 3), "host-only type");
         assert!(!guest_may_send(&packet(PKT_AUTH_SEAL, 3), 3), "host-only type");
+        assert!(!guest_may_send(&packet(PKT_INPUT_FWD, 3), 3), "host-only type");
         let mut bad = packet(1, 3);
         bad[11] ^= 1;
         assert!(!guest_may_send(&bad, 3), "checksum");
     }
 
     #[test]
+    fn guest_input_routing() {
+        /* Player-hosted room: a guest's INPUT reaches the other guests. */
+        assert!(relays_to_guests(false, false, PKT_INPUT));
+        /* Server-hosted (forwarding): only the host gets it. */
+        assert!(!relays_to_guests(false, true, PKT_INPUT));
+        /* AUTH_ACK is host-only either way; other packets go to everyone. */
+        assert!(!relays_to_guests(false, false, PKT_AUTH_ACK));
+        assert!(relays_to_guests(false, true, 1));
+        /* The host's datagrams always reach every guest. */
+        assert!(relays_to_guests(true, true, PKT_INPUT));
+        assert!(relays_to_guests(true, true, PKT_INPUT_FWD));
+    }
+
+    #[test]
     fn tickets_reissue_and_drop() {
         let h = RelayHub::default();
-        let a = h.mint("L", 9, 2, false);
-        assert_eq!(a, h.mint("L", 9, 2, false));
-        assert_ne!(a, h.mint("L", 9, 3, false));
+        let a = h.mint("L", 9, 2, false, false, "p1").unwrap();
+        assert_eq!(Some(a.clone()), h.mint("L", 9, 2, false, false, "p1"));
+        assert_ne!(Some(a.clone()), h.mint("L", 9, 3, false, false, "p1"));
         h.drop_lobby("L");
-        assert!(h.inner.lock().unwrap().tickets.is_empty());
+        assert!(h.lock().tickets.is_empty());
+    }
+
+    #[test]
+    fn a_seat_that_changes_hands_gets_a_new_ticket() {
+        let h = RelayHub::default();
+        let a = h.mint("L", 9, 2, false, false, "p1").unwrap();
+        let b = h.mint("L", 9, 2, false, false, "p2").unwrap();
+        assert_ne!(a, b);
+        assert!(h.ticket_info(&a).is_none(), "the old holder's ticket died");
+        /* Same seat, other role: refused, not handed over. */
+        assert!(h.mint("L", 9, 2, true, false, "p3").is_none());
+        h.drop_player("L", "p2");
+        assert!(h.ticket_info(&b).is_none());
+    }
+
+    #[test]
+    fn the_authority_seat_is_never_a_humans() {
+        let h = RelayHub::default();
+        let auth = h.mint_authority("L", 9);
+        assert_eq!(h.ticket_info(&auth), Some((0, true, 9)));
+        assert!(h.mint("L", 9, 0, true, true, "p1").is_none());
+        assert!(h.mint("L", 9, 0, false, true, "p1").is_none());
+        assert!(h.mint("L", 9, 3, true, true, "p1").is_none());
+        assert!(h.mint("L", 9, 3, false, true, "").is_none());
+        assert!(h.mint("L", 9, 3, false, true, "p1").is_some());
+        /* A new match ends the old session's tickets. */
+        h.retire_sessions("L", 10);
+        assert!(h.ticket_info(&auth).is_none());
+    }
+
+    #[test]
+    fn a_short_frame_has_no_type_and_does_not_panic() {
+        assert_eq!(pkt_type(&[]), 0);
+        assert_eq!(pkt_type(&[1, 2, 3, 4, 5]), 0);
+        assert!(!guest_may_send(&[1], 1));
     }
 }

@@ -20,6 +20,8 @@
 
 /* ---- stubs for the engine symbols the two files reference ---- */
 M68KState g_cpu;
+uint8_t  g_rom[0x400000], *g_rom_ext;   /* nhl94_roster_sets.c (no pack here) */
+uint32_t g_rom_ext_size;
 uint8_t  glue_peek8(uint32_t a) { (void)a; return 0; }
 uint16_t glue_peek16(uint32_t a) { (void)a; return 0; }
 uint32_t glue_peek32(uint32_t a) { (void)a; return 0; }

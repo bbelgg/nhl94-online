@@ -17,7 +17,9 @@
 // path and never served. The players' browsers use their own.
 //
 // Files: nhl94srv.js + nhl94srv.wasm beside this script (or NHL94_HOST_GAME_DIR),
-// launch_env.js beside it or one directory up (the repo's web/).
+// launch_env.js beside it or one directory up (the repo's web/). A room on a
+// roster pack set (launch_env.js ROSTERS) loads <id>.n94r from rosters/ beside
+// this script or /opt/nhl94-rosters (the directory the site serves them from).
 
 import { readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -50,7 +52,7 @@ const { launch, relay_url: relayUrl, rom, lobby_id: lobbyId, session_id: session
 if (!launch || !relayUrl || !rom) die('the launch request needs launch, relay_url and rom');
 if (!launch.server_host) die('the room is not server-hosted');
 
-const { launchEnv, romProblem } = await loadLaunchEnv();
+const { launchEnv, romProblem, normCaps, ROSTERS, rosterSet, rosterPackFile, rosterPackImage } = await loadLaunchEnv();
 const image = readFileSync(rom);
 const bad = romProblem(image);
 if (bad) die(`${rom} is not the NHL Hockey '94 cartridge image: ${bad}`);
@@ -60,11 +62,28 @@ const game = join(gameDir, 'nhl94srv.js');
 if (!existsSync(game)) die(`${game} is missing (build: gen_ninja.py <NHL94Recomp> server)`);
 
 const env = launchEnv(launch, { slot: 0, relayUrl, sessionId: sessionId ?? launch.session_id });
+// The room's rosters: the same pack every seat's page fetched, checked by its id.
+const rosters = rosterSet(normCaps(launch.match_caps && launch.match_caps.nhl94));
+const packId = ROSTERS[rosters].pack;
+if (packId) {
+  const file = rosterPackFile(packId);
+  const path = [join(HERE, 'rosters', file), join('/opt/nhl94-rosters', file)].find((p) => existsSync(p));
+  if (!path) die(`roster pack ${file} (${ROSTERS[rosters].name}) not found in ${join(HERE, 'rosters')} or /opt/nhl94-rosters`);
+  if (!rosterPackImage(new Uint8Array(readFileSync(path)), packId)) die(`${path} is not the roster pack ${packId}`);
+  env.NHL94_ROSTER_PACK = path;   // NODERAWFS: the game opens the real file
+}
 // Headless: no window, no audio device, no gamepads; paced to the wall clock
 // (web_host.js 'node' pacer), not run as fast as it can.
 env.GENESIS_WASM_HEADLESS = '1';
 env.GENESIS_WASM_PACED = '1';
 env.SDL_AUDIODRIVER = 'dummy';
+// Nobody sees this process's picture: no per-player camera view (each view is
+// extra speculative ticks on a saved copy of the state, thrown away) and no
+// drawing of the live tick (status only, as a rollback replay runs). Neither
+// changes the match: the views never touch it, and every human seat shows a
+// different view while agreeing on it.
+env.NHL94_VIEW = 'off';
+env.GENESIS_NO_DRAW = '1';
 // Settings, SRAM and evidence files go to a scratch dir that dies with the room.
 const userDir = mkdtempSync(join(tmpdir(), 'nhl94host-'));
 env.GENESIS_USER_DIR = userDir;
@@ -74,7 +93,8 @@ for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { log('
 
 const seats = (launch.slots || []).filter((s) => s && s.player_id).length;
 log(`room ${lobbyId} session ${sessionId}: ${seats} human seat(s) of ${launch.max_slots}, `
-  + `wire slots ${env.GENESIS_NET_SLOTS}, ports ${env.GENESIS_NET_SLOT_PORTS}, format ${env.NHL94_FORMAT}, seats ${env.NHL94_SEATS}`);
+  + `wire slots ${env.GENESIS_NET_SLOTS}, ports ${env.GENESIS_NET_SLOT_PORTS}, format ${env.NHL94_FORMAT}, seats ${env.NHL94_SEATS}, `
+  + `rosters ${rosters}`);
 
 setTimeout(() => { log(`stopping: the match ran ${MAX_HOURS} h`); process.exit(0); }, MAX_HOURS * 3600e3).unref();
 

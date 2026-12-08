@@ -2068,6 +2068,21 @@ static void rdb_park_drain(void)
 
 /* ---- host hooks of one live tick (sim_step.h) ---------------------------- */
 
+/* GENESIS_NO_DRAW=1: live ticks render for status only and present nothing,
+ * as a replayed tick does (sprite status is still evaluated, so the game sees
+ * the same flags). For a process whose picture nobody sees: the server-hosted
+ * room's match authority (web/server/nhl94host.mjs). */
+static int host_no_draw(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("GENESIS_NO_DRAW");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        if (v) fprintf(stderr, "host: GENESIS_NO_DRAW: live ticks draw nothing (status only)\n");
+    }
+    return v;
+}
+
 /* Pre-raster, debugger extra frames: the widescreen margin only. */
 static void widescreen_pre_raster(void *ctx)
 {
@@ -4198,6 +4213,9 @@ int main(int argc, char *argv[])
      * The own backend has no clownmdemu instance â€” glue keeps s_emu NULL and
      * routes everything through g_machine. */
     glue_init(rom_raw, rom_raw_len);
+    /* GameSpec.on_post_reset: the ROM is in g_rom and the game fiber has not
+     * run an instruction yet (game_spec.h). */
+    if (g_game_spec.on_post_reset) g_game_spec.on_post_reset();
     /* Include ordinary window closes and script exits, even when the detailed
      * frame timing report is not requested. Telemetry outlives SDL teardown. */
     atexit(report_native_instruction_share);
@@ -5128,8 +5146,10 @@ session_begin:;
           GenesisSimAudio sim_audio = {
               (int16_t *)s_fm_accum,  FM_ACCUM_FRAMES,  &s_fm_count,
               (int16_t *)s_psg_accum, PSG_ACCUM_FRAMES, &s_psg_count };
-          GenesisSimHooks sim_hooks = { live_pre_raster, genesis_indexed_sink_adapter, &s_direct_pixels,
-                                        live_post_drain, NULL, &s_custom_producer };
+          const int no_draw = host_no_draw();
+          GenesisSimHooks sim_hooks = { live_pre_raster, no_draw ? NULL : genesis_indexed_sink_adapter,
+                                        no_draw ? NULL : &s_direct_pixels,
+                                        live_post_drain, NULL, no_draw ? NULL : &s_custom_producer };
           int probing = rb_probe_armed()
 #if GENESIS_HAS_RECOMP_NET
                         && !genesis_netplay_active()
