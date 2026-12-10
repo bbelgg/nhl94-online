@@ -8,6 +8,7 @@
 
 #include "recomp_net/recomp_net.h"
 #include "recomp_net/lobby_client.h"
+#include "recomp_net/dc.h"
 #include "recomp_net/host_ice.h"
 #include "genesis_netplay_rb.h"
 #include "game_spec.h"
@@ -28,6 +29,7 @@ typedef struct GenesisNetplayState {
     RNetSession *session;
     GenesisNetplayConfig cfg;
     uint16_t staged_buttons;
+    uint8_t  staged_x[GENESIS_NETPLAY_EXTRA_MAX];    /* the extra local people's pads (SLOT_PORTS2..4) */
     int      staged_valid;
     int      active;
     int      rollback;           /* 1 once the rollback host took admission */
@@ -41,8 +43,12 @@ typedef struct GenesisNetplayState {
     int      latched_for_tick;
     uint32_t latched_sim_tick;
     uint16_t published[GENESIS_NETPLAY_MAX_SLOTS];   /* by session slot */
+    uint8_t  published_x[GENESIS_NETPLAY_EXTRA_MAX][GENESIS_NETPLAY_MAX_SLOTS];  /* extra pads, by session slot */
+    uint32_t published_tick;     /* the tick those rows are for (debug lines) */
     uint32_t published_absent;   /* seats dropped from this tick (occupancy schedule) */
     uint8_t  slot_port[GENESIS_NETPLAY_MAX_SLOTS];
+    uint8_t  slot_port_x[GENESIS_NETPLAY_EXTRA_MAX][GENESIS_NETPLAY_MAX_SLOTS];  /* valid where extra_mask has the slot */
+    uint32_t extra_mask[GENESIS_NETPLAY_EXTRA_MAX];  /* session slots whose computer has person k+1 */
     uint32_t occupied_mask;
     uint8_t  pad_type[2];
     int      transport;          /* resolved GenesisNetTransport */
@@ -52,6 +58,11 @@ typedef struct GenesisNetplayState {
      * visible input changes the peer has to predict. */
     uint32_t test_period, test_hold;
     uint16_t test_mask;
+    /* GENESIS_NET_TEST_PAD2 / 3 / 4: the same for the extra people's pads. */
+    uint32_t test_x_period[GENESIS_NETPLAY_EXTRA_MAX], test_x_hold[GENESIS_NETPLAY_EXTRA_MAX];
+    uint8_t  test_x_mask[GENESIS_NETPLAY_EXTRA_MAX];
+    /* GENESIS_NET_TEST_BYTE2 / 3 / 4: a raw byte (2 / 3 / 1) of every row sent */
+    uint8_t  test_byte_x[GENESIS_NETPLAY_EXTRA_MAX];
     int      sram_sync_sent, sram_sync_done;
     /* Drop policy (see genesis_netplay.h). */
     int      drop_policy;
@@ -77,6 +88,7 @@ void genesis_netplay_set_sram(uint8_t *sram, uint32_t size) { g_sram = sram; g_s
 int  genesis_netplay_sram_writes_allowed(void) { return !genesis_netplay_active() || genesis_netplay_is_host(); }
 
 static GenesisNetplayState g_np;
+static int s_image_overflow;   /* a seat plan / config image was cut: start refuses */
 static int g_return_to_lobby;
 
 /* Link status bookkeeping (genesis_netplay_link_status); reset per session. */
@@ -122,6 +134,7 @@ void genesis_netplay_config_defaults(GenesisNetplayConfig *cfg)
     strcpy(cfg->bind_hostport, "0.0.0.0:7777");
     for (int i = 0; i < GENESIS_NETPLAY_MAX_SLOTS; i++) {
         cfg->slot_port[i] = (uint8_t)i;
+        for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++) cfg->slot_port_x[k][i] = 255;
         cfg->lobby_seat[i] = -1;
     }
 }
@@ -174,6 +187,8 @@ void genesis_netplay_apply_env(GenesisNetplayConfig *cfg)
         else if (!strcmp(v, "relay")) cfg->transport = GENESIS_NET_TRANSPORT_RELAY;
         else if (!strcmp(v, "ice-hub")) cfg->transport = GENESIS_NET_TRANSPORT_ICE_HUB;
         else if (!strcmp(v, "wsrelay")) cfg->transport = GENESIS_NET_TRANSPORT_WSRELAY;
+        else if (!strcmp(v, "dc")) cfg->transport = GENESIS_NET_TRANSPORT_DC;
+        else if (!strcmp(v, "dchub")) cfg->transport = GENESIS_NET_TRANSPORT_DCHUB;
     }
     if ((v = getenv("GENESIS_NET_RELAY_URL")) && v[0])
         snprintf(cfg->relay_url, sizeof cfg->relay_url, "%s", v);
@@ -192,18 +207,54 @@ void genesis_netplay_apply_env(GenesisNetplayConfig *cfg)
         }
         cfg->slot_port_valid = 1;
     }
+    /* GENESIS_NET_SLOT_PORTS2 / 3 / 4 = "a,b,c,d": session slot i's person 1 / 2 / 3
+     * plays logical player slot_port_x[k][i]; 255 or an empty field = none.
+     * Anything else that is not a number, or more fields than slots, marks the
+     * list bad (start refuses). */
+    for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++) {
+        char name[32];
+        snprintf(name, sizeof name, "GENESIS_NET_SLOT_PORTS%d", k + 2);
+        cfg->slot_port_x_set[k] = cfg->slot_port_x_bad[k] = 0;
+        for (int i = 0; i < GENESIS_NETPLAY_MAX_SLOTS; i++) cfg->slot_port_x[k][i] = 255;
+        if ((v = getenv(name)) && v[0]) {
+            int i = 0;
+            const char *p = v;
+            for (;; i++) {
+                char *end = NULL;
+                long n = 255;
+                if (i >= GENESIS_NETPLAY_MAX_SLOTS) { cfg->slot_port_x_bad[k] = 1; break; }
+                while (*p == ' ') p++;
+                if (*p && *p != ',') {
+                    n = strtol(p, &end, 10);
+                    if (end == p || n < 0 || n > 255) { cfg->slot_port_x_bad[k] = 1; break; }
+                    p = end;
+                    while (*p == ' ') p++;
+                }
+                cfg->slot_port_x[k][i] = (uint8_t)n;
+                if (n != 255) cfg->slot_port_x_set[k]++;
+                if (*p == ',') { p++; continue; }
+                if (*p) cfg->slot_port_x_bad[k] = 1;
+                break;
+            }
+        }
+    }
 }
 
 /* ---- pad blob ---------------------------------------------------------------- */
 
-static void encode_pad(uint16_t buttons, RNetInputSample *out, rnet_u32 tick)
+/* The seat's extra local people (x[k] = person k+1; the caller passes 0 for a
+ * person the seat does not have). Person 1 -> byte 2, person 2 -> byte 3,
+ * person 3 -> byte 1, where person 0 then loses its X/Y/Z/Mode nibble. */
+static int slot_has_extra(int k, int slot);
+static void encode_pad(int slot, uint16_t buttons, const uint8_t *x, RNetInputSample *out, rnet_u32 tick)
 {
     memset(out, 0, sizeof(*out));
     out->tick = tick;
     out->size = GENESIS_NETPLAY_PAD_BYTES;
     out->bytes[0] = (rnet_u8)(buttons & 0xFFu);
-    out->bytes[1] = (rnet_u8)((buttons >> 8) & 0x0Fu);
-    /* [2..3] sync bytes: no Genesis game needs them yet; kept zero. */
+    out->bytes[1] = slot_has_extra(2, slot) ? (rnet_u8)x[2] : (rnet_u8)((buttons >> 8) & 0x0Fu);
+    out->bytes[2] = (rnet_u8)x[0];
+    out->bytes[3] = (rnet_u8)x[1];
     out->valid = 1;
 }
 
@@ -219,41 +270,87 @@ static uint16_t test_pad(uint32_t tick)
     return (tick % g_np.test_period) < g_np.test_hold ? g_np.test_mask : 0;
 }
 
+static uint8_t test_pad_x(int k, uint32_t tick)
+{
+    if (!g_np.test_x_period[k]) return 0;
+    return (tick % g_np.test_x_period[k]) < g_np.test_x_hold[k] ? g_np.test_x_mask[k] : 0;
+}
+
+/* Person k+1 of a seat plays logical player slot_port_x[k][slot]. */
+static int slot_has_extra(int k, int slot)
+{
+    return slot >= 0 && slot < GENESIS_NETPLAY_MAX_SLOTS && (g_np.extra_mask[k] & (1u << slot));
+}
+
 static void host_sample_local(rnet_u32 tick, RNetInputSample *out, void *ctx)
 {
     GenesisNetplayState *st = (GenesisNetplayState *)ctx;
     uint16_t b = st->staged_valid ? st->staged_buttons : 0;
+    uint8_t x[GENESIS_NETPLAY_EXTRA_MAX];
     if (st->test_period) b = test_pad(tick);
-    encode_pad(b, out, tick);
+    /* A person's byte is exactly 0 for a seat without that person. */
+    for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++) {
+        x[k] = st->staged_valid ? st->staged_x[k] : 0;
+        if (st->test_x_period[k]) x[k] = test_pad_x(k, tick);
+        if (!slot_has_extra(k, st->local_slot)) x[k] = 0;
+    }
+    encode_pad(st->local_slot, b, x, out, tick);
+    /* GENESIS_NET_TEST_BYTE2 / 3 / 4=<hex> (validation only): a stray byte 2 / 3 / 1
+     * from a seat that has no such person, as a broken or foreign peer would send. */
+    if (st->test_byte_x[0]) out->bytes[2] = st->test_byte_x[0];
+    if (st->test_byte_x[1]) out->bytes[3] = st->test_byte_x[1];
+    if (st->test_byte_x[2]) out->bytes[1] = st->test_byte_x[2];
 }
 
-static void apply_published(const uint16_t *rows, int slots, uint32_t absent)
+static void apply_published(const uint16_t *rows, const uint8_t (*rows_x)[GENESIS_NETPLAY_MAX_SLOTS],
+                            int slots, uint32_t absent)
 {
     { static int dbg = -1; if (dbg < 0) dbg = getenv("GENESIS_NET_DEBUG_STAGE") != NULL;
       static uint16_t last[GENESIS_NETPLAY_MAX_SLOTS];
-      for (int i = 0; dbg && rows && i < slots && i < GENESIS_NETPLAY_MAX_SLOTS; i++)
-          if (rows[i] != last[i]) { fprintf(stderr, "[publish] sim=%u slot=%d rows=%03x\n",
-                                            (unsigned)genesis_netplay_sim_tick(), i, rows[i]); last[i] = rows[i]; } }
+      static uint8_t last_x[GENESIS_NETPLAY_EXTRA_MAX][GENESIS_NETPLAY_MAX_SLOTS];
+      for (int i = 0; dbg && rows && i < slots && i < GENESIS_NETPLAY_MAX_SLOTS; i++) {
+          uint8_t cur[GENESIS_NETPLAY_EXTRA_MAX];
+          int changed = rows[i] != last[i];
+          for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++) {
+              cur[k] = rows_x && slot_has_extra(k, i) && !(absent & (1u << i)) ? rows_x[k][i] : 0;
+              if (cur[k] != last_x[k][i]) changed = 1;
+          }
+          if (changed) {
+              char more[48] = "";
+              size_t n = 0;
+              for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++)
+                  if (slot_has_extra(k, i))
+                      n += (size_t)snprintf(more + n, sizeof more - n, " rows%d=%02x", k + 2, cur[k]);
+              fprintf(stderr, "[publish] sim=%u slot=%d rows=%03x%s\n",
+                      (unsigned)g_np.published_tick, i, rows[i], more);
+              last[i] = rows[i];
+              for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++) last_x[k][i] = cur[k]; } } }
     memset(g_np.published, 0, sizeof g_np.published);
+    memset(g_np.published_x, 0, sizeof g_np.published_x);
     g_np.published_absent = absent;
-    for (int i = 0; rows && i < slots && i < GENESIS_NETPLAY_MAX_SLOTS; i++)
+    for (int i = 0; rows && i < slots && i < GENESIS_NETPLAY_MAX_SLOTS; i++) {
         g_np.published[i] = rows[i] & GENESIS_NETPLAY_PAD_MASK;
+        for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++)
+            if (rows_x && slot_has_extra(k, i) && !(absent & (1u << i))) g_np.published_x[k][i] = rows_x[k][i];
+    }
 }
 
 /* Delay-sync publish (the rollback host publishes through np_rb_publish). */
 static void host_publish(rnet_u32 tick, const RNetInputSample *by_slot, int slots, void *ctx)
 {
     uint16_t rows[GENESIS_NETPLAY_MAX_SLOTS] = {0};
-    (void)tick; (void)ctx;
+    (void)ctx;
+    g_np.published_tick = tick;
     for (int i = 0; by_slot && i < slots && i < GENESIS_NETPLAY_MAX_SLOTS; i++)
         rows[i] = decode_pad(&by_slot[i]);
-    apply_published(rows, slots, 0);
+    apply_published(rows, NULL, slots, 0);   /* delay-sync: no extra pads (refused at start) */
 }
 
-static void np_rb_publish(uint32_t tick, const uint16_t *rows, int slots, uint32_t absent)
+static void np_rb_publish(uint32_t tick, const uint16_t *rows,
+                          const uint8_t (*rows_x)[GENESIS_NETPLAY_MAX_SLOTS], int slots, uint32_t absent)
 {
-    (void)tick;
-    apply_published(rows, slots, absent);
+    g_np.published_tick = tick;
+    apply_published(rows, rows_x, slots, absent);
 }
 
 /* ---- ICE signalling through the lobby WebSocket ------------------------------- */
@@ -302,6 +399,14 @@ int genesis_netplay_local_player(void)
     return !g_np.spectator && s >= 0 && s < g_np.slot_count && s < GENESIS_NETPLAY_MAX_SLOTS
         ? g_np.slot_port[s] : -1;
 }
+int genesis_netplay_local_player_of(int person)
+{
+    int s = genesis_netplay_local_slot();
+    if (person == 0) return genesis_netplay_local_player();
+    return person > 0 && person <= GENESIS_NETPLAY_EXTRA_MAX && !g_np.spectator && s >= 0 &&
+           s < g_np.slot_count && slot_has_extra(person - 1, s)
+        ? g_np.slot_port_x[person - 1][s] : -1;
+}
 int genesis_netplay_slot_count(void) { return genesis_netplay_active() ? g_np.slot_count : 2; }
 int genesis_netplay_input_player(void) { return genesis_netplay_active() ? g_np.input_player : 0; }
 int genesis_netplay_is_host(void) { return genesis_netplay_active() && g_np.local_slot == 0; }
@@ -326,6 +431,8 @@ const char *genesis_netplay_transport_name(void)
     case GENESIS_NET_TRANSPORT_RELAY: return "relay";
     case GENESIS_NET_TRANSPORT_ICE_HUB: return "ice-hub";
     case GENESIS_NET_TRANSPORT_WSRELAY: return "wsrelay";
+    case GENESIS_NET_TRANSPORT_DC:    return "dc";
+    case GENESIS_NET_TRANSPORT_DCHUB: return "dchub";
     default:                          return "lan";
     }
 }
@@ -407,7 +514,21 @@ void genesis_netplay_sim_input(GenesisSimInput *out)
         if (g_np.published_absent & (1u << s)) continue;
         out->pad[p] = g_np.published[s];
         out->human_mask |= 1u << p;
+        /* The seat's extra people play other logical players, present and
+         * absent with their owner (the same occupied / absent tests above). */
+        for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++)
+            if (slot_has_extra(k, s)) {
+                int px = g_np.slot_port_x[k][s];
+                out->pad[px] = g_np.published_x[k][s];
+                out->human_mask |= 1u << px;
+            }
     }
+    { static int dbg = -1; static uint16_t last = 0xFFFFu;   /* GENESIS_NET_DEBUG_STAGE: who is human, on change */
+      if (dbg < 0) dbg = getenv("GENESIS_NET_DEBUG_STAGE") != NULL;
+      if (dbg && out->human_mask != last) {
+          fprintf(stderr, "[humans] sim=%u human_mask=%03x\n", (unsigned)g_np.published_tick,
+                  (unsigned)out->human_mask);
+          last = (uint16_t)out->human_mask; } }
 }
 
 uint16_t genesis_netplay_published_pad(int player)
@@ -439,6 +560,7 @@ static void np_rollback_try_start(void)
     b.input_delay = &g_np.input_delay;
     b.input_prediction = &g_np.input_prediction;
     b.occupied_mask = g_np.occupied_mask;
+    memcpy(b.extra_mask, g_np.extra_mask, sizeof b.extra_mask);
     b.publish = np_rb_publish;
     b.run_tick = np_rb_run_tick;
     genesis_netplay_rb_bind(&b);
@@ -488,6 +610,11 @@ static int resolve_transport(const GenesisNetplayConfig *cfg, int seats)
         }
         return GENESIS_NET_TRANSPORT_WSRELAY;
     }
+    if (cfg->transport == GENESIS_NET_TRANSPORT_DC || cfg->transport == GENESIS_NET_TRANSPORT_DCHUB) {
+        /* The page's DataChannels (browser only); a spectator has no channel
+         * of its own, the check below refuses it. */
+        return cfg->transport;
+    }
     if (cfg->transport == GENESIS_NET_TRANSPORT_HUB) return GENESIS_NET_TRANSPORT_HUB;
     if (cfg->transport == GENESIS_NET_TRANSPORT_LAN) {
         if (seats > 2) return GENESIS_NET_TRANSPORT_HUB;
@@ -495,6 +622,34 @@ static int resolve_transport(const GenesisNetplayConfig *cfg, int seats)
     }
     /* auto */
     return seats > 2 ? GENESIS_NET_TRANSPORT_HUB : GENESIS_NET_TRANSPORT_LAN;
+}
+
+/* The page's DataChannels (recomp_net/dc.h), no ICE agents involved: the
+ * channels are open before the module starts. Host: a context per wire slot
+ * the page handed over (a guest's channel IS its wire slot). Guest: the one
+ * channel to the host, wire slot 0. A channel that closes later is silence;
+ * the drop rule makes its seat CPU. */
+static int start_dc(RNetSession *session, int is_hub)
+{
+    int slots[RNET_HUB_MAX_PEERS];
+    int n = rnet_dc_open(slots, RNET_HUB_MAX_PEERS);
+    if (n <= 0) {
+        fprintf(stderr, "genesis_netplay: dc: the page handed over no DataChannels (nhl94Boot.direct)\n");
+        return -1;
+    }
+    if (is_hub) {
+        void *ctx[RNET_HUB_MAX_PEERS];
+        memset(ctx, 0, sizeof ctx);
+        for (int i = 0; i < n && i < RNET_HUB_MAX_PEERS; i++)
+            if (slots[i] > 0 && slots[i] < RNET_HUB_MAX_PEERS) ctx[slots[i]] = rnet_dc_link(slots[i]);
+        fprintf(stderr, "genesis_netplay: dc: hub over %d DataChannel(s)\n", n);
+        return rnet_session_start_ext_hub(session, rnet_dc_send, rnet_dc_recv, rnet_dc_backlog, ctx);
+    }
+    if (rnet_dc_link(0) == NULL) {
+        fprintf(stderr, "genesis_netplay: dc: no DataChannel to the host (wire slot 0)\n");
+        return -1;
+    }
+    return rnet_session_start_ext_peer(session, rnet_dc_send, rnet_dc_recv, rnet_dc_backlog, rnet_dc_link(0));
 }
 
 #if defined(RNET_ENABLE_ICE)
@@ -637,6 +792,29 @@ static void arm_test_pad(void)
         fprintf(stderr, "genesis_netplay: TEST PAD period=%u hold=%u mask=%03x "
                         "(validation only)\n", g_np.test_period, g_np.test_hold, g_np.test_mask);
     }
+    for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++) {
+        char name[32];
+        snprintf(name, sizeof name, "GENESIS_NET_TEST_BYTE%d", k + 2);
+        tp = getenv(name);
+        if (tp && tp[0] && !g_np.spectator) {
+            g_np.test_byte_x[k] = (uint8_t)strtoul(tp, NULL, 16);
+            fprintf(stderr, "genesis_netplay: TEST BYTE%d %02x on every row sent (validation only)\n",
+                    k + 2, (unsigned)g_np.test_byte_x[k]);
+        }
+        /* GENESIS_NET_TEST_PAD2 / 3 / 4: the same for the extra people (8 buttons). */
+        snprintf(name, sizeof name, "GENESIS_NET_TEST_PAD%d", k + 2);
+        tp = getenv(name);
+        if (tp && tp[0] && !g_np.spectator) {
+            unsigned a = 0, b = 0, m = 0;
+            int n = sscanf(tp, "%u:%u:%x", &a, &b, &m);
+            g_np.test_x_period[k] = a;
+            g_np.test_x_hold[k] = n >= 2 ? b : (a > 1 ? a / 2 : 1);
+            g_np.test_x_mask[k] = (uint8_t)(n >= 3 ? m : 0x0008u /* RIGHT */);
+            fprintf(stderr, "genesis_netplay: TEST PAD%d period=%u hold=%u mask=%02x "
+                            "(validation only)\n", k + 2, g_np.test_x_period[k], g_np.test_x_hold[k],
+                    g_np.test_x_mask[k]);
+        }
+    }
 }
 
 static void arm_test_leave(void)
@@ -654,6 +832,76 @@ static void arm_test_leave(void)
             fprintf(stderr, "genesis_netplay: TEST LEAVE at sim tick %u (%s) (validation only)\n",
                     (unsigned)g_np.test_leave_tick, g_np.test_leave_crash ? "crash" : "graceful");
     }
+}
+
+/* GENESIS_NET_SLOT_PORTS2..4 sanity: a bad list would seat one logical player
+ * twice or read a pad nobody sends, and a peer whose lists differ is refused
+ * by the sealed seat plan anyway -- so refuse here, loudly, before any
+ * connection. Extra pads exist only in auth mode (the older rollback path
+ * compares sticks with a deadband, which would ignore small changes in a
+ * button byte). A seat with person 3 has person 2, and person 2 has person 1
+ * (no gaps), and no logical player is played twice over all the lists and the
+ * seats' own players. 0 = fine. */
+static int check_slot_ports_x(const GenesisNetplayConfig *cfg, int seats)
+{
+    const char *mode = getenv("GENESIS_NET_MODE");
+    uint32_t used = 0;   /* logical players seated through slot_port / slot_port_x */
+    int any = 0;
+    for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++) {
+        if (cfg->slot_port_x_bad[k]) {
+            fprintf(stderr, "genesis_netplay: GENESIS_NET_SLOT_PORTS%d is not a list of logical "
+                            "players (numbers 0..%d or 255, comma separated, at most %d) -- refusing\n",
+                    k + 2, GENESIS_SIM_MAX_PLAYERS - 1, GENESIS_NETPLAY_MAX_SLOTS);
+            return -1;
+        }
+        any |= cfg->slot_port_x_set[k];
+    }
+    if (!any) return 0;
+    if (!mode || strcmp(mode, "auth")) {
+        fprintf(stderr, "genesis_netplay: GENESIS_NET_SLOT_PORTS2..4 (more local players) need "
+                        "GENESIS_NET_MODE=auth -- refusing\n");
+        return -1;
+    }
+    for (int i = 0; i < seats && i < GENESIS_NETPLAY_MAX_SLOTS; i++) {
+        int human = !cfg->occupied_mask || (cfg->occupied_mask & (1u << i));
+        int p = cfg->slot_port_valid || cfg->slot_port[i] ? cfg->slot_port[i] : i;
+        if (human && p < GENESIS_SIM_MAX_PLAYERS) used |= 1u << p;
+    }
+    for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++)
+        for (int i = 0; i < GENESIS_NETPLAY_MAX_SLOTS; i++) {
+            int px = cfg->slot_port_x[k][i];
+            int p = cfg->slot_port_valid || cfg->slot_port[i] ? cfg->slot_port[i] : i;
+            if (px == 255) continue;
+            if (i >= seats) {
+                fprintf(stderr, "genesis_netplay: GENESIS_NET_SLOT_PORTS%d names slot %d but the match "
+                                "has %d slots -- refusing\n", k + 2, i, seats);
+                return -1;
+            }
+            if (px >= GENESIS_SIM_MAX_PLAYERS) {
+                fprintf(stderr, "genesis_netplay: GENESIS_NET_SLOT_PORTS%d slot %d: logical player %d "
+                                "is out of range (0..%d) -- refusing\n", k + 2, i, px,
+                        GENESIS_SIM_MAX_PLAYERS - 1);
+                return -1;
+            }
+            if ((cfg->occupied_mask && !(cfg->occupied_mask & (1u << i))) || p >= GENESIS_SIM_MAX_PLAYERS) {
+                fprintf(stderr, "genesis_netplay: GENESIS_NET_SLOT_PORTS%d slot %d has no human to own "
+                                "that player -- refusing\n", k + 2, i);
+                return -1;
+            }
+            if (k > 0 && cfg->slot_port_x[k - 1][i] == 255) {
+                fprintf(stderr, "genesis_netplay: GENESIS_NET_SLOT_PORTS%d slot %d has a player but "
+                                "PORTS%d does not (no gaps) -- refusing\n", k + 2, i, k + 1);
+                return -1;
+            }
+            if (used & (1u << px)) {
+                fprintf(stderr, "genesis_netplay: GENESIS_NET_SLOT_PORTS%d slot %d: logical player %d is "
+                                "already played (by a seat's own player, or listed twice) -- refusing\n",
+                        k + 2, i, px);
+                return -1;
+            }
+            used |= 1u << px;
+        }
+    return 0;
 }
 
 int genesis_netplay_start(const GenesisNetplayConfig *cfg)
@@ -678,6 +926,8 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
                 GENESIS_SIM_MAX_PLAYERS);
         return -1;
     }
+    if (s_image_overflow) return -6;
+    if (check_slot_ports_x(cfg, seats) != 0) return -6;
     transport = resolve_transport(cfg, seats);
     if (transport < 0) return -4;
     if (cfg->spectator && transport != GENESIS_NET_TRANSPORT_RELAY &&
@@ -803,6 +1053,10 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
         rc = rnet_session_start_wsrelay(g_np.session, cfg->relay_url,
                                         !cfg->spectator && rcfg.local_slot == 0);
         break;
+    case GENESIS_NET_TRANSPORT_DC:
+    case GENESIS_NET_TRANSPORT_DCHUB:
+        rc = start_dc(g_np.session, transport == GENESIS_NET_TRANSPORT_DCHUB);
+        break;
     case GENESIS_NET_TRANSPORT_HUB:
         rc = (!cfg->spectator && rcfg.local_slot == 0)
                  ? rnet_session_start_lan_hub(g_np.session, cfg->bind_hostport)
@@ -816,6 +1070,7 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
         fprintf(stderr, "genesis_netplay: transport %s failed to start\n",
                 genesis_netplay_transport_name());
         rnet_session_destroy(g_np.session);
+        rnet_dc_close();
         memset(&g_np, 0, sizeof g_np);
         return -3;
     }
@@ -841,6 +1096,11 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
     { const char *ls = getenv("GENESIS_NET_LATE_SEAT"); if (ls && ls[0]) g_np.late_want = atoi(ls); }
     for (int i = 0; i < GENESIS_NETPLAY_MAX_SLOTS; i++)
         g_np.slot_port[i] = cfg->slot_port_valid || cfg->slot_port[i] ? cfg->slot_port[i] : (uint8_t)i;
+    for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++)
+        for (int i = 0; cfg->slot_port_x_set[k] && i < seats; i++) {
+            g_np.slot_port_x[k][i] = cfg->slot_port_x[k][i];
+            if (cfg->slot_port_x[k][i] < GENESIS_SIM_MAX_PLAYERS) g_np.extra_mask[k] |= 1u << i;
+        }
     arm_test_pad();
 
     np_rollback_try_start();
@@ -850,10 +1110,21 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
     if (g_np.late_join && g_np.local_slot == 0 && !g_np.spectator && g_game_spec.netplay_seat_label) {
         uint32_t ok = 0;
         char lab[64];
-        for (int k = 1; k < g_np.slot_count && k < GENESIS_NETPLAY_MAX_SLOTS; k++)
-            if (g_game_spec.netplay_seat_label(genesis_netplay_session_config()->game, g_np.slot_port[k],
+        for (int k = 1; k < g_np.slot_count && k < GENESIS_NETPLAY_MAX_SLOTS; k++) {
+            /* A logical player played by a seat's extra person is not free:
+             * its own wire slot (never occupied) is not there to claim. Nor is the
+             * seat of a computer that had extra people and left: a newcomer
+             * sends one pad, and those players would be humans nobody plays. */
+            int taken = 0;
+            for (int x = 0; x < GENESIS_NETPLAY_EXTRA_MAX; x++) {
+                taken |= slot_has_extra(x, k);
+                for (int j = 0; j < g_np.slot_count && j < GENESIS_NETPLAY_MAX_SLOTS; j++)
+                    if (slot_has_extra(x, j) && g_np.slot_port_x[x][j] == g_np.slot_port[k]) taken = 1;
+            }
+            if (!taken && g_game_spec.netplay_seat_label(genesis_netplay_session_config()->game, g_np.slot_port[k],
                                                lab, sizeof lab) == 1)   /* 2 = label, no role */
                 ok |= 1u << k;
+        }
         rnet_session_set_claimable_mask(g_np.session, ok);
         fprintf(stderr, "genesis_netplay: join in progress: claimable seats %x (seats with a role)\n",
                 (unsigned)ok);
@@ -886,18 +1157,25 @@ int genesis_netplay_start(const GenesisNetplayConfig *cfg)
 
     {
         char ports[3 * GENESIS_NETPLAY_MAX_SLOTS + 1];
-        size_t pn = 0;
-        ports[0] = 0;
+        char ports2[GENESIS_NETPLAY_EXTRA_MAX * (4 * GENESIS_NETPLAY_MAX_SLOTS + 8)];
+        size_t pn = 0, pn2 = 0;
+        ports[0] = ports2[0] = 0;
         for (int i = 0; i < g_np.slot_count && i < GENESIS_NETPLAY_MAX_SLOTS; i++)
             pn += (size_t)snprintf(ports + pn, sizeof ports - pn, "%s%u", i ? "," : "",
                                    (unsigned)g_np.slot_port[i]);
+        for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++)
+            for (int i = 0; g_np.extra_mask[k] && i < g_np.slot_count && i < GENESIS_NETPLAY_MAX_SLOTS; i++) {
+                if (!i) pn2 += (size_t)snprintf(ports2 + pn2, sizeof ports2 - pn2, " ports%d=", k + 2);
+                pn2 += (size_t)snprintf(ports2 + pn2, sizeof ports2 - pn2, "%s%u", i ? "," : "",
+                                        (unsigned)(slot_has_extra(k, i) ? g_np.slot_port_x[k][i] : 255u));
+            }
         fprintf(stderr, "genesis_netplay: started transport=%s slot=%d slots=%d input=%d "
-                        "session=%u delay=%u prediction=%d mode=%s occupied=%x ports=%s "
+                        "session=%u delay=%u prediction=%d mode=%s occupied=%x ports=%s%s "
                         "bind=%s peer=%s force_turn=%d%s\n",
                 genesis_netplay_transport_name(), g_np.local_slot, g_np.slot_count,
                 g_np.input_player, (unsigned)rcfg.session_id, (unsigned)rcfg.input_delay,
                 g_np.input_prediction, g_np.rollback ? "rollback" : "delay",
-                (unsigned)g_np.occupied_mask, ports, cfg->bind_hostport, cfg->peer_hostport,
+                (unsigned)g_np.occupied_mask, ports, ports2, cfg->bind_hostport, cfg->peer_hostport,
                 cfg->force_turn ? 1 : 0, g_np.spectator ? " SPECTATOR" : "");
     }
     return 0;
@@ -1045,6 +1323,8 @@ void genesis_netplay_shutdown(void)
     if (g_np.session) {
         (void)rnet_session_send_bye(g_np.session);
         rnet_session_destroy(g_np.session);
+        if (g_np.transport == GENESIS_NET_TRANSPORT_DC || g_np.transport == GENESIS_NET_TRANSPORT_DCHUB)
+            rnet_dc_close();
         rnet_lobby_set_match_running(0);
     }
     {
@@ -1066,21 +1346,30 @@ int genesis_netplay_needs_local_sample(void)
     return !g_np.latched_for_tick || g_np.latched_sim_tick != tick;
 }
 
-void genesis_netplay_stage_local(uint16_t buttons)
+void genesis_netplay_stage_local(uint16_t buttons, const uint16_t extra[GENESIS_NETPLAY_EXTRA_MAX])
 {
     uint32_t tick;
+    uint8_t x[GENESIS_NETPLAY_EXTRA_MAX];
     if (!genesis_netplay_active()) return;
     buttons &= GENESIS_NETPLAY_PAD_MASK;
+    /* One byte each, the 8 standard buttons; only a seat with that person
+     * sends one (host_sample_local also forces 0 otherwise). */
+    for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++)
+        x[k] = extra && slot_has_extra(k, g_np.local_slot) ? (uint8_t)(extra[k] & 0xFFu) : 0u;
     { static uint16_t last; if (getenv("GENESIS_NET_DEBUG_STAGE") && buttons != last) {
-        fprintf(stderr, "[stage] sim=%u buttons=%03x\n", (unsigned)genesis_netplay_sim_tick(), buttons); last = buttons; } }
+        fprintf(stderr, "[stage] sim=%u buttons=%03x buttons2=%02x buttons3=%02x buttons4=%02x\n",
+                (unsigned)genesis_netplay_sim_tick(), buttons, (unsigned)x[0], (unsigned)x[1],
+                (unsigned)x[2]); last = buttons; } }
     if (g_np.rollback) {
         g_np.staged_buttons = buttons;
+        memcpy(g_np.staged_x, x, sizeof x);
         g_np.staged_valid = 1;
         return;
     }
     tick = rnet_session_sim_tick(g_np.session);
     if (g_np.latched_for_tick && g_np.latched_sim_tick == tick) return;
     g_np.staged_buttons = buttons;
+    memcpy(g_np.staged_x, x, sizeof x);
     g_np.staged_valid = 1;
     g_np.latched_for_tick = 1;
     g_np.latched_sim_tick = tick;
@@ -1394,6 +1683,21 @@ int genesis_netplay_humans_present(void)
     return n;
 }
 
+/* A match hosted in a browser: the lobby connection is the page's own websocket
+ * (web/app.js), not rnet_lobby's, so the page answers whether it is open
+ * (Module.nhl94LinkOk). It is the same evidence as rnet_lobby_connected() for a
+ * native host: a guest gone silent while it is open is that guest's loss, played
+ * on by the CPU, not this host's link dying. No page (headless authority, native)
+ * = no evidence. */
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+EM_JS(int, web_page_link_ok, (void), {
+    try { return Module['nhl94LinkOk'] && Module['nhl94LinkOk']() ? 1 : 0; } catch (e) { return 0; }
+});
+#else
+static int web_page_link_ok(void) { return 0; }
+#endif
+
 int genesis_netplay_match_should_end(const char **why)
 {
     if (why) *why = NULL;
@@ -1432,7 +1736,7 @@ int genesis_netplay_match_should_end(const char **why)
          * to the CPU like any other seat, and the match goes on (below) instead
          * of ending "Lost the connection to every player". No lobby (LAN) or a
          * dead websocket = no evidence = the old rule. */
-        const int link_ok = rnet_lobby_connected();
+        const int link_ok = rnet_lobby_connected() || web_page_link_ok();
         rnet_session_set_link_ok(g_np.session, link_ok);
         /* peer_gone on the host under the policy: the occupancy table is full
          * and a departed seat could not be recorded (recomp-net): the legacy
@@ -1465,6 +1769,9 @@ int genesis_netplay_match_should_end(const char **why)
 
 /* ---- config seal + identity -------------------------------------------------------- */
 
+/* The image travels in the mod-set handshake, whose text is capped at
+ * RNET_MODSET_TEXT_MAX (1024): the biggest image (13 slots with ports2..4, a full
+ * game line and knobs) is about 700 bytes; config_seal checks it anyway. */
 static char s_config_image[1024];
 static GenesisSessionConfig s_local_cfg, s_session_cfg;
 static int s_session_cfg_adopted;
@@ -1499,11 +1806,17 @@ const GenesisSessionConfig *genesis_netplay_local_session_config(void) { return 
  * now (a guest left, a seat moved). Folded into the sealed image, so a peer
  * whose plan differs fails the content identity and refuses the match instead
  * of replaying a different one (recomp-net judges the host's IDENT). */
-static char s_seat_plan[160];
+/* 13 slots, worst case: "slots=13 ports=" + 13 x 3 chars + " occ=%x open=%x" is
+ * at most 93 bytes, each of " ports2=" .. " ports4=" with 13 x 4 chars 60 more
+ * (about 270 in all); sized with room to spare and checked below -- a cut
+ * image would be a silent hazard (two peers with different plans cut at the
+ * same place would seal alike). */
+static char s_seat_plan[320];
 void genesis_netplay_set_seat_plan(const GenesisNetplayConfig *cfg)
 {
     int n;
     s_seat_plan[0] = 0;
+    s_image_overflow = 0;
     if (!cfg || !cfg->enabled) return;
     n = snprintf(s_seat_plan, sizeof s_seat_plan, "slots=%d ports=",
                  cfg->slot_count > 0 ? cfg->slot_count : 2);
@@ -1513,8 +1826,27 @@ void genesis_netplay_set_seat_plan(const GenesisNetplayConfig *cfg)
                       (unsigned)(cfg->slot_port_valid || cfg->slot_port[i] ? cfg->slot_port[i]
                                                                           : (uint8_t)i));
     if (n > 0 && (size_t)n < sizeof s_seat_plan)
-        snprintf(s_seat_plan + n, sizeof s_seat_plan - (size_t)n, " occ=%x open=%x",
-                 (unsigned)cfg->occupied_mask, (unsigned)cfg->open_mask);
+        n += snprintf(s_seat_plan + n, sizeof s_seat_plan - (size_t)n, " occ=%x open=%x",
+                      (unsigned)cfg->occupied_mask, (unsigned)cfg->open_mask);
+    /* Extra local people, each list only when some slot has one: ordinary rooms
+     * (and rooms with only ports2) keep their image byte for byte. A peer that
+     * does not know the key (an older build) or has another list fails the
+     * content identity and refuses. */
+    for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++)
+        if (cfg->slot_port_x_set[k] && n > 0 && (size_t)n < sizeof s_seat_plan) {
+            n += snprintf(s_seat_plan + n, sizeof s_seat_plan - (size_t)n, " ports%d=", k + 2);
+            for (int i = 0; i < cfg->slot_count && i < GENESIS_NETPLAY_MAX_SLOTS && n > 0 &&
+                            (size_t)n < sizeof s_seat_plan; i++)
+                n += snprintf(s_seat_plan + n, sizeof s_seat_plan - (size_t)n, "%s%u", i ? "," : "",
+                              (unsigned)cfg->slot_port_x[k][i]);
+        }
+    if (n < 0 || (size_t)n >= sizeof s_seat_plan) {
+        /* Cannot happen at 13 slots; if it ever does, a cut plan must not be
+         * sealed as if whole: genesis_netplay_start refuses. */
+        s_image_overflow = 1;
+        fprintf(stderr, "genesis_netplay: the seat plan does not fit its buffer -- refusing the "
+                        "match\n");
+    }
 }
 
 void genesis_netplay_config_seal(void)
@@ -1522,11 +1854,18 @@ void genesis_netplay_config_seal(void)
     const GenesisSessionConfig *c = &s_session_cfg;
     g_np.pad_type[0] = c->pad_type[0] ? 1 : 0;
     g_np.pad_type[1] = c->pad_type[1] ? 1 : 0;
-    snprintf(s_config_image, sizeof s_config_image,
+    int image_len = snprintf(s_config_image, sizeof s_config_image,
              "genesis-config/3\npad=%u,%u\nws=%u cells=%u\nvideo=%s\ngame=%s\nknobs=%s\nseats=%s\n",
              (unsigned)g_np.pad_type[0], (unsigned)g_np.pad_type[1],
              (unsigned)(c->ws_on ? 1 : 0), (unsigned)(c->ws_on ? c->ws_cells : 0),
              c->video[0] ? c->video : "off", c->game, s_engine_knobs, s_seat_plan);
+    if (image_len < 0 || (size_t)image_len >= sizeof s_config_image) {
+        /* A cut image would be sealed as if whole (and cut the same way on every
+         * peer): genesis_netplay_start refuses. */
+        s_image_overflow = 1;
+        fprintf(stderr, "genesis_netplay: the session config image does not fit (%d bytes) -- "
+                        "refusing the match\n", image_len);
+    }
     genesis_netplay_rb_set_config_image(s_config_image);
     fprintf(stderr, "genesis_netplay: session config (%s):\n%s",
             s_session_cfg_adopted ? "adopted from the host" : "local", s_config_image);

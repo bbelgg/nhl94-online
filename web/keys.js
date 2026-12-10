@@ -7,6 +7,11 @@
 // camera and zoom hotkeys go into nhl94-control.ini [control] camera_key /
 // camera_pad / zoom_key / zoom_pad (game/nhl94_view.c).
 //
+// One to four people at one computer (docs/LOCAL_PLAYERS_PLAN.md,
+// LOCAL_PLAYERS_4_PLAN.md): each person's device, keys and gamepad buttons go into
+// [input.p1]..[input.p4] (the camera / zoom hotkeys are player 1's), and
+// initPlayers shows one card per person: keyboard or gamepad, layout, buttons, test.
+//
 // Keys are stored as KeyboardEvent.code (the physical key, any layout); SDL's
 // browser backend reports the same physical key as its scancode.
 
@@ -25,6 +30,16 @@ export const DEFAULT_KEYS = {
   Up: 'ArrowUp', Down: 'ArrowDown', Left: 'ArrowLeft', Right: 'ArrowRight',
   A: 'KeyZ', B: 'KeyX', C: 'KeyC', Start: 'Enter', Camera: 'KeyG', Zoom: 'KeyF',
 };
+
+// Player 2's keys: the engine's own P2 set (runner/input_map.c).
+export const DEFAULT_KEYS2 = {
+  Up: 'KeyI', Down: 'KeyK', Left: 'KeyJ', Right: 'KeyL', A: 'KeyN', B: 'KeyM', C: 'Comma', Start: 'ShiftRight',
+};
+const BUTTONS2 = BUTTONS.map(([b]) => b);
+export const PEOPLE_MAX = 4;
+// Keys a player 2 button falls back to when its own are taken, in this order.
+const SPARE_KEYS = ['KeyT', 'KeyY', 'KeyU', 'KeyO', 'KeyP', 'KeyH', 'Numpad8', 'Numpad5', 'Numpad4', 'Numpad6',
+  'Numpad0', 'Numpad1', 'Numpad2', 'Numpad3', 'Period', 'Slash', 'Semicolon', 'Quote'];
 
 // Keys the game uses for itself: never a controller button.
 const RESERVED = { Escape: 'leaves the game' };
@@ -51,7 +66,7 @@ const NAMES = {
   ControlRight: 'Right Ctrl', AltLeft: 'Left Alt', AltRight: 'Right Alt', MetaLeft: 'Left ⌘/Win',
   MetaRight: 'Right ⌘/Win', NumpadEnter: 'Num Enter', CapsLock: 'Caps Lock', Minus: '-', Equal: '=',
   BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';', Quote: "'", Backquote: '`',
-  Comma: ',', Period: '.', Slash: '/', IntlBackslash: '<', PageUp: 'Page Up', PageDown: 'Page Down',
+  Comma: ',', Period: '.', Slash: '/', IntlBackslash: '<', PageUp: 'Page Up', PageDown: 'Page Down', none: '–',
 };
 export function keyName(code) {
   if (NAMES[code]) return NAMES[code];
@@ -77,6 +92,29 @@ export function loadKeys() {
 function saveKeys(keys) { localStorage.setItem(STORE, JSON.stringify(keys)); }
 export const isDefault = (keys) => ALL.every((b) => keys[b] === DEFAULT_KEYS[b]);
 
+// Player 2's keys. No key has two jobs across player 1, player 2 and the
+// hotkeys: player 1's keys win, and a player 2 button whose key is taken
+// (a saved one, an older page's, or its default) falls back to its default,
+// then to a free spare key, then to none.
+const STORE2 = 'nhl94.keys.p2';
+export function resolveKeys2(want, keys1) {
+  const used = new Set(ALL.map((b) => keys1[b]));
+  const ok = (k) => SCANCODE[k] && !RESERVED[k] && !used.has(k);
+  const out = {};
+  for (const b of BUTTONS2) {
+    const k = [want[b], DEFAULT_KEYS2[b], ...SPARE_KEYS].find(ok) || 'none';
+    out[b] = k;
+    used.add(k);
+  }
+  return out;
+}
+export function loadKeys2(keys1 = loadKeys()) {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(STORE2) || '{}') || {}; } catch (e) { saved = {}; }
+  return resolveKeys2(saved, keys1);
+}
+function saveKeys2(keys) { localStorage.setItem(STORE2, JSON.stringify(keys)); }
+
 // Set `values` (Map key -> value) in an ini section, adding the section and any
 // missing keys; every other line stays as it is.
 export function setIniKeys(lines, section, values, keep = () => true) {
@@ -99,38 +137,53 @@ export function setIniKeys(lines, section, values, keep = () => true) {
   lines.splice(start + 1, 0, ...[...want].map(([k, v]) => `${k} = ${v}`));
 }
 
-// nhl94Boot.prepare(FS): put the keys and gamepad buttons into
-// /persist/settings.ini [input.p1] and the camera / zoom hotkeys into
+// nhl94Boot.prepare(FS): put each person's device, keys and gamepad buttons into
+// /persist/settings.ini [input.p1]..[input.p4] and the camera / zoom hotkeys into
 // /persist/nhl94-control.ini [control], leaving every other line (and the
 // game's other settings) as it is.
-export function writeKeysIni(FS, keys = loadKeys(), pad = loadPad()) {
+// people: one { device, keys, pad } per person playing at this computer (what
+// initPlayers().launch() gives): device 1 keyboard / 2 gamepad / 3 both / 0 none,
+// keys: that person's key set (null = no keys), pad: their gamepad buttons.
+// Without it: one person, player 1 on keyboard and gamepad. The people who are
+// not playing get device 0, since settings.ini persists between games.
+export function writeKeysIni(FS, people = null) {
   const path = '/persist/settings.ini';
   let lines = [];
   try { lines = FS.readFile(path, { encoding: 'utf8' }).split('\n'); } catch (e) { lines = []; }
-  setIniKeys(lines, 'input.p1', [
-    ...BUTTONS.map(([b]) => [`key.${b}`, String(SCANCODE[keys[b]])]),
-    ...BUTTONS.map(([b]) => [`pad.${b}`, pad[b]]),
-  ]);
+  const keys = loadKeys();
+  if (!people) people = [{ device: 3, keys, pad: loadPad(0) }];
+  for (let i = 0; i < PEOPLE_MAX; i++) {
+    const p = people[i];
+    setIniKeys(lines, `input.p${i + 1}`, p ? [
+      ['device', String(p.device)],
+      ...BUTTONS.map(([b]) => [`key.${b}`, String((p.keys && SCANCODE[p.keys[b]]) || 0)]),
+      ...BUTTONS.map(([b]) => [`pad.${b}`, p.pad[b]]),
+    ] : [['device', '0']]);
+  }
+  // The pad buttons the game reads from the people who use a gamepad.
+  const used = new Set(people.filter((p) => p.device & 2).flatMap((p) => BUTTONS.map(([b]) => p.pad[b])));
   // The shoulders are the practice game's quicksave (LB) and quickload (RB):
   // a shoulder that is now a game button loses its state shortcut, and gets it
   // back once it is free again (a shortcut set elsewhere is left alone).
-  const used = new Set(BUTTONS.map(([b]) => pad[b]));
   const states = [['save', SDL_LB], ['load', SDL_RB]];
   setIniKeys(lines, 'controller.states',
     states.map(([k, btn]) => [k, used.has(`button:${btn}`) ? 'none' : 'original']),
     (k, v) => { const btn = k === 'save' ? SDL_LB : SDL_RB; return used.has(`button:${btn}`) ? v === 'original' : v === 'none'; });
   FS.writeFile(path, lines.join('\n').replace(/\n*$/, '\n'));
 
+  // The game polls the hotkey buttons on every gamepad: one that is a game button
+  // for somebody playing is off (its key still works).
+  const hot = people[0].pad;
+  const hotPad = (b) => (used.has(hot[b] || DEFAULT_PAD[b]) ? 'none' : hot[b] || DEFAULT_PAD[b]);
   const cpath = '/persist/nhl94-control.ini';
   let clines = [];
   try { clines = FS.readFile(cpath, { encoding: 'utf8' }).split('\n'); } catch (e) { clines = []; }
   setIniKeys(clines, 'control', [
-    ['camera_key', String(SCANCODE[keys.Camera])], ['camera_pad', pad.Camera],
-    ['zoom_key', String(SCANCODE[keys.Zoom])], ['zoom_pad', pad.Zoom],
+    ['camera_key', String(SCANCODE[keys.Camera])], ['camera_pad', hotPad('Camera')],
+    ['zoom_key', String(SCANCODE[keys.Zoom])], ['zoom_pad', hotPad('Zoom')],
   ]);
   FS.writeFile(cpath, clines.join('\n').replace(/\n*$/, '\n'));
 }
-
 // ---- Gamepad ----------------------------------------------------------------
 // Bindings are the game's own strings: "button:N" (SDL_GameControllerButton)
 // or "axis:N:+" / "axis:N:-" (SDL_GameControllerAxis).
@@ -191,19 +244,42 @@ const layoutName = (type, order) => type.keys.map(([label], i) => `${label}: ${J
 // Gamepad buttons a page cannot have.
 const PAD_RESERVED = { [`button:${SDL_GUIDE}`]: 'belongs to the system' };
 
-const PAD_STORE = 'nhl94.pad';
-export function loadPad() {
-  let saved = {};
-  try { saved = JSON.parse(localStorage.getItem(PAD_STORE) || '{}') || {}; } catch (e) { saved = {}; }
-  const out = { ...DEFAULT_PAD };
-  for (const b of ALL) if (PAD_NAMES[saved[b]] && !PAD_RESERVED[saved[b]]) out[b] = saved[b];
+
+// Each person's gamepad buttons (players 1-4, the same defaults). Only player 1
+// has the camera / zoom hotkeys.
+const PAD_STORES = ['nhl94.pad', 'nhl94.pad.p2', 'nhl94.pad.p3', 'nhl94.pad.p4'];
+const padNames = (i) => (i === 0 ? ALL : BUTTONS2);
+function padFromSaved(saved, names) {
+  const out = {};
+  for (const b of names) out[b] = PAD_NAMES[saved[b]] && !PAD_RESERVED[saved[b]] ? saved[b] : DEFAULT_PAD[b];
   const seen = new Set();
-  for (const b of ALL) { if (out[b] !== 'none' && seen.has(out[b])) out[b] = 'none'; seen.add(out[b]); }
+  for (const b of names) { if (out[b] !== 'none' && seen.has(out[b])) out[b] = 'none'; seen.add(out[b]); }
   return out;
 }
-function savePad(pad) { localStorage.setItem(PAD_STORE, JSON.stringify(pad)); }
-const isDefaultPad = (pad) => ALL.every((b) => pad[b] === DEFAULT_PAD[b]);
-
+const readJson = (store) => {
+  try { return JSON.parse(localStorage.getItem(store) || '{}') || {}; } catch (e) { return {}; }
+};
+export const loadPad = (i = 0) => padFromSaved(readJson(PAD_STORES[i]), padNames(i));
+export const loadPad2 = () => loadPad(1);
+const padStored = (i) => localStorage.getItem(PAD_STORES[i]) !== null;
+const savePad = (i, pad) => localStorage.setItem(PAD_STORES[i], JSON.stringify(pad));
+const isDefaultPad = (pad, names = ALL) => names.every((b) => pad[b] === DEFAULT_PAD[b]);
+// The layout last used on each gamepad model (Gamepad.id): a person with no
+// saved buttons of their own starts with it. One small store, newest last.
+const MODEL_STORE = 'nhl94.padModels';
+const MODELS_MAX = 12;
+const loadModels = () => {
+  const saved = readJson(MODEL_STORE), out = {};
+  for (const [id, p] of Object.entries(saved)) if (p && typeof p === 'object') out[id] = padFromSaved(p, BUTTONS2);
+  return out;
+};
+function saveModel(id, pad) {
+  const models = loadModels();
+  delete models[id];
+  models[id] = Object.fromEntries(BUTTONS2.map((b) => [b, pad[b]]));
+  for (const old of Object.keys(models).slice(0, -MODELS_MAX)) delete models[old];
+  localStorage.setItem(MODEL_STORE, JSON.stringify(models));
+}
 // The connected gamepads (the browser shows one only after a button press).
 const connectedPads = () => [...(navigator.getGamepads ? navigator.getGamepads() : [])].filter((g) => g && g.connected);
 // "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e ...)" -> "Xbox Wireless Controller"
@@ -230,97 +306,135 @@ const el = (tag, cls, text) => {
   return e;
 };
 
-// The controls section, the same on the lobby and the practice page: one table
-// of the game's buttons with their keyboard key and gamepad button (click one,
-// then press the new key or gamepad button), whether a gamepad is connected,
-// then the keys the game uses itself. `root` is the page's empty
-// <details class="card">: it gets its title and the content.
-// onChange(keys, pad) runs after every change.
-export function initControls(root, onChange = () => {}) {
-  let keys = loadKeys();
-  let pad = loadPad();
-  let waiting = null;          // { kind: 'key' | 'pad', button } being rebound
-  let setup = null;            // the buttons still to press in "Set up gamepad"
-  let rawPad = false;          // the game's gamepad has no standard layout
-  const nameOf = (bind) => (rawPad ? rawPadName(bind) : padName(bind));
-  let padBase = null;          // the gamepad buttons / axes held when that started
-  const table = el('table', 'controls');
-  const head = el('tr');
-  for (const h of ['Button', 'Keyboard', 'Gamepad']) head.append(el('th', null, h));
-  table.createTHead().append(head);
-  const body = table.createTBody();
-  // The view hotkeys (changeable), then the keys the game uses itself, in the same columns.
-  const gbody = table.createTBody();
-  gbody.className = 'game-keys';
-  const ghead = el('tr');
-  const gth = el('th', null, 'In the game (only on your screen)');
-  gth.colSpan = 3;
-  ghead.append(gth);
-  const fixed = GAME_KEYS.map(([key, what, padBtn]) => {
-    const tr = el('tr');
-    const k = el('td'); k.append(el('kbd', null, key));
-    tr.append(el('td', null, what), k, el('td', 'pad', padBtn || '–'));
-    return tr;
-  });
-  const note = el('p', 'controls-note');
-  note.setAttribute('role', 'status');
-  const resetKeys = el('button', 'link', 'Reset keys');
-  const resetPad = el('button', 'link', 'Reset gamepad');
-  resetKeys.type = resetPad.type = 'button';
-  const resets = el('span', 'controls-resets');
-  resets.append(resetKeys, resetPad);
-  const foot = el('div', 'controls-foot');
-  foot.append(el('p', 'hint', 'Click a key or gamepad button to change it, then press the new one (for the gamepad, '
-    + 'Delete leaves it without a button). The keyboard and the gamepad work at the same time, so anything your '
-    + 'gamepad has no button for stays on its key. The left stick always moves too. Your controls stay in this '
-    + 'browser and apply from the next game you start.'), resets);
+// ---- Who plays, with what ----------------------------------------------------
+// One card per person at this computer (one to four, the same on the lobby and the
+// practice page): the person's controller, a ready-made layout, custom keys and
+// gamepad buttons, and a live test. A gamepad is stored by its id and browser
+// index and matched again on reload (same index and id first, then the same id).
+// Two people never get the same pad, and at most two share the keyboard: the first
+// keyboard person uses the player 1 key set, the second the player 2 set. Until
+// someone chooses, the defaults follow the pads connected: the people who find no
+// pad use the keyboard (two at most), the rest get the pads in order.
+// One person is the plain case: keyboard and any gamepad together (device 3).
+const DEV_STORE = 'nhl94.devices';
+const sortedPads = () => connectedPads().sort((a, b) => a.index - b.index);
+const padDesc = (g) => `Gamepad ${g.index + 1}: ${padLabel(g)}`;
+const STICK = { Up: (g) => g.axes[1] < -0.5, Down: (g) => g.axes[1] > 0.5, Left: (g) => g.axes[0] < -0.5, Right: (g) => g.axes[0] > 0.5 };
+const sameBinds = (a, b) => BUTTONS2.every((x) => a[x] === b[x]);
 
-  // Whether a gamepad is connected: in the section and on its title.
-  const padStatus = el('p', 'pad-status');
-  padStatus.setAttribute('aria-live', 'polite');
-  // Three-button layout: pad type and order in one list.
-  const layoutRow = el('label', 'pad-layout');
-  const layoutSel = el('select');
-  layoutSel.add(new Option('Your own buttons (set below)', ''));
-  for (const type of PAD_TYPES) {
-    const g = document.createElement('optgroup');
-    g.label = type.name;
-    for (const order of [type.usual, ...ORDERS.filter((o) => o !== type.usual)]) g.append(new Option(layoutName(type, order), `${type.id}:${order}`));
-    layoutSel.append(g);
-  }
-  layoutRow.append(el('span', null, 'Three-button layout'), layoutSel);
-  const currentLayout = () => {
-    for (const type of PAD_TYPES) {
-      for (const order of ORDERS) {
-        const want = layoutBinds(type, order);
-        if (['A', 'B', 'C'].every((b) => pad[b] === want[b])) return `${type.id}:${order}`;
+// root: the page's empty <details class="card">: it gets its title and the content.
+// names: the people's names for the cards. onChange() runs after every change
+// (and when a gamepad comes or goes). setPeople(people[1..4], { rich }) says who plays:
+// each person is a name or { name, sub (the seat or position, under the name), lobby (their
+// lobby name, when it says more than the name), action: { label, title, act, onClick }
+// (a button in the card's corner, e.g. Remove) }. rich: the panel has more than the
+// controls (a head box, extras): it opens when that begins and is titled Players.
+// extras: one element per person, put in that person's card (the practice page's
+// position and "plays as"; the page shows and hides it). head: an element at the top
+// of the panel (the room's "add local player" box).
+// launch() -> { devices: per person (settings.ini device: 1 keyboard, 2 gamepad,
+// 3 both for one person, 0 no controller), pads: "1,0,-,2" (GENESIS_LOCAL_PADS),
+// fellBack: [bool] (a chosen pad that is not connected), missing: [bool] (no
+// controller at all), people: [{ device, keys, pad }] for writeKeysIni }.
+// A person's colour (the star and name tag in the game): the dot on their card and rows.
+export const personDot = (i) => {
+  const d = el('span', `pdot pc${i + 1}`);
+  d.setAttribute('aria-hidden', 'true');
+  return d;
+};
+// "Player 3 has no controller — the CPU plays that position." (one line near Play / Ready).
+export function noControllerLine(names, missing, lock) {
+  const none = names.filter((_, i) => missing[i]);
+  if (!none.length) return '';
+  return `${none.join(' and ')} ${none.length > 1 ? 'have' : 'has'} no controller — `
+    + (lock ? (none.length > 1 ? 'the CPU plays those positions.' : 'the CPU plays that position.') : 'the game starts without them.');
+}
+export function initPlayers(root, { names: first = ['Player 1'], onChange = () => {}, extras = [], head = null } = {}) {
+  let n = 1;
+  let names = [];
+  let infos = [];   // per person: { sub, lobby, action }
+  let rich = false;
+  let keys = loadKeys();
+  let keys2 = loadKeys2(keys);
+  const padB = [0, 1, 2, 3].map(loadPad);       // each person's gamepad buttons
+  const padSaved = [0, 1, 2, 3].map(padStored); // false: still the model's layout, not their own choice
+  let models = loadModels();
+  const saved = readJson(DEV_STORE);
+  const okDev = (d) => d === null || (d && typeof d.id === 'string' && Number.isInteger(d.index));
+  let auto = saved.auto !== false || !Array.isArray(saved.d) || !saved.d.every(okDev);
+  const chosen = [null, null, null, null];
+  if (!auto) saved.d.slice(0, PEOPLE_MAX).forEach((d, i) => { chosen[i] = d ? { id: d.id, index: d.index } : null; });
+  let joining = null;           // { next, before, base }: "press a button on each gamepad"
+  let waiting = null;           // { person, set, kind: 'key' | 'pad', button } being rebound
+  let setup = null;             // the buttons still to press in "Set up gamepad"
+  let padBase = null;           // the gamepad buttons / axes held when rebinding started
+  const rawPad = [false, false, false, false];   // that person's gamepad has no standard layout
+  const nameOf = (i, bind) => (rawPad[i] ? rawPadName(bind) : padName(bind));
+  const saveDev = () => localStorage.setItem(DEV_STORE, JSON.stringify({ auto, d: chosen }));
+  const keyObj = (s) => (s === 0 ? keys : keys2);
+
+  // Each person's controller now. pad: the gamepad (null = none), missing: the
+  // chosen one that is not connected; set: the key set (0 or 1, -1 none).
+  function assign() {
+    const pads = sortedPads();
+    const out = [];
+    if (n === 1) return [{ pad: null, device: 3, set: 0 }];
+    const kb = Math.min(2, Math.max(0, n - pads.length));
+    if (auto) {
+      for (let i = 0; i < n; i++) out.push({ pad: i < kb ? null : pads[i - kb] || null });
+    } else {
+      // Everybody's own pad first (same index and id), then another of the same model.
+      const taken = new Set(), got = [];
+      for (let i = 0; i < n; i++) {
+        const c = chosen[i];
+        const g = c && pads.find((x) => x.index === c.index && x.id === c.id);
+        if (g) taken.add(g.index);
+        got.push(g || null);
+      }
+      for (let i = 0; i < n; i++) {
+        const c = chosen[i];
+        if (c && !got[i]) { got[i] = pads.find((x) => x.id === c.id && !taken.has(x.index)) || null; if (got[i]) taken.add(got[i].index); }
+        out.push(got[i] ? { pad: got[i] } : c ? { pad: null, missing: c } : { pad: null });
       }
     }
-    return '';
+    let k = 0;
+    for (const r of out) {
+      r.device = r.pad ? 2 : k < 2 ? 1 : 0;
+      r.set = r.device === 1 ? k++ : -1;
+    }
+    return out;
+  }
+  // The gamepads a person's setting up and test listen to: with one person, any.
+  const padsFor = (i, r) => (n === 1 ? connectedPads() : r[i] && r[i].pad ? [r[i].pad] : []);
+  const fix = () => {   // freeze what is shown into `chosen` when someone decides
+    if (n === 1) return;
+    assign().forEach((e, i) => { chosen[i] = e.pad ? { id: e.pad.id, index: e.pad.index } : e.missing || null; });
   };
-  layoutSel.addEventListener('change', () => {
-    if (!layoutSel.value) return;
-    const [id, order] = layoutSel.value.split(':');
-    const type = PAD_TYPES.find((t) => t.id === id);
-    const want = layoutBinds(type, order);
-    // A pad button belongs to one game button: any other row using one of these loses it.
-    const used = new Set(Object.values(want));
-    for (const b of ALL) if (!(b in want) && used.has(pad[b])) pad[b] = 'none';
-    Object.assign(pad, want);
-    waiting = null; setup = null;
-    note.textContent = `${type.name}: ${layoutName(type, order)}. It applies from the next game you start.`;
-    changed();
-  });
-  const setupBtn = el('button', 'link pad-setup', 'Set up gamepad');
-  setupBtn.type = 'button';
-  setupBtn.title = 'Press A, B, C, Start and Up on your gamepad, one after the other';
-  setupBtn.hidden = true;
-  // What the browser reports from the gamepad right now, raw: for telling a
+  // A person with no buttons of their own starts with the layout last used on their
+  // pad's model, once per pad model (what others change later is not theirs).
+  const adopted = [null, null, null, null];
+  function adopt(r) {
+    for (let i = 0; i < n; i++) {
+      const g = padsFor(i, r)[0];
+      if (padSaved[i] || !g || adopted[i] === g.id) continue;
+      adopted[i] = g.id;
+      if (models[g.id]) padB[i] = padFromSaved({ ...padB[i], ...models[g.id] }, padNames(i));
+    }
+  }
+
+  // ---- Elements ----
+  const padStatus = el('p', 'pad-status');
+  padStatus.setAttribute('aria-live', 'polite');
+  // What the browser reports from the gamepads right now, raw: for telling a
   // gamepad the browser cannot read apart from a game that ignores it.
   const padRaw = el('pre', 'hint pad-raw');
-  padRaw.hidden = true;
+  const rawBox = el('details', 'card-custom');
+  rawBox.append(el('summary', null, 'Gamepad not working? See what the browser reads'), padRaw);
+  rawBox.hidden = true;
   const updates = new Map();   // gamepad index -> [last timestamp, times it changed]
   const showRaw = (pads) => {
+    rawBox.hidden = !pads.length;
+    if (!rawBox.open) return;
     const lines = pads.map((g) => {
       const u = updates.get(g.index) || [g.timestamp, 0];
       if (g.timestamp !== u[0]) { u[0] = g.timestamp; u[1]++; }
@@ -330,87 +444,369 @@ export function initControls(root, onChange = () => {}) {
       return `Gamepad ${g.index + 1}: ${g.id}\n  layout: ${g.mapping || 'none'}, ${g.buttons.length} buttons, ${g.axes.length} axes, `
         + `updates: ${u[1]}\n  buttons held: ${held.join(', ') || 'none'}\n  axes: ${[...g.axes].map((v) => v.toFixed(2)).join('  ')}`;
     });
-    const text = lines.length ? 'What the browser reads from the gamepad (press buttons to test):\n' + lines.join('\n') : '';
+    const text = lines.join('\n');
     if (padRaw.textContent !== text) padRaw.textContent = text;
-    padRaw.hidden = !text;
   };
   const badge = el('span', 'pill pad-badge');
-  const summary = el('summary', null, 'Controls (keyboard and gamepad) ');
-  summary.append(badge);
+  const summary = el('summary');
+  const summaryText = el('span', null, 'Controls (keyboard and gamepad)');
+  summary.append(summaryText, badge);
+
+  // Several people: join by pressing, the way to swap, and who has no controller.
+  const joinBtn = el('button', 'secondary', 'Press a button on each gamepad');
+  joinBtn.type = 'button';
+  joinBtn.title = 'The first gamepad you press goes to the first person, the next to the second, and so on';
+  joinBtn.addEventListener('click', () => (joining ? stopJoin() : startJoin()));
+  const swapBtn = el('button', 'secondary', 'Swap');
+  swapBtn.type = 'button';
+  swapBtn.title = 'Swap the two controllers';
+  swapBtn.addEventListener('click', () => {
+    fix(); auto = false;
+    [chosen[0], chosen[1]] = [chosen[1], chosen[0]];
+    saveDev(); render(); notify();
+  });
+  const joinNote = el('p', 'hint');
+  joinNote.setAttribute('role', 'status');
+  const joinBox = el('div', 'join-box');
+  joinBox.append(joinBtn, swapBtn, joinNote);
+  // Who is missing a controller is said once per person, in their card (and by the page near Play / Ready).
+  const colourNote = el('p', 'hint', 'Each colour is that person’s star and name tag in the game.');
+
+  const grid = el('div', 'player-grid');
+  const cards = [0, 1, 2, 3].map((i) => makeCard(i));
+  grid.append(...cards.map((c) => c.box));
+  // One compact help: the gamepad status and how changing buttons works.
+  const helpBox = el('details', 'card-custom help-box');
+  helpBox.append(el('summary', null, 'Help with gamepads and keys'), padStatus,
+    el('p', 'hint controls-hint', 'Click a key or gamepad button to change it, then press the new one (for the gamepad, '
+      + 'Delete leaves it without a button). With one person the keyboard and the gamepad work at the same time, so anything '
+      + 'your gamepad has no button for stays on its key. The left stick always moves too. Controls stay in this '
+      + 'browser and apply from the next game you start.'));
   const content = el('div', 'controls-body');
-  content.append(padStatus, padRaw, layoutRow, setupBtn, table, note, foot);
+  content.append(...(head ? [head] : []), joinBox, colourNote, grid, rawBox, helpBox);
   root.replaceChildren(summary, content);
 
-  let padIds = '';
-  const showPads = () => {
-    const pads = connectedPads();
-    const ids = pads.map((g) => g.index + g.id).join('|');
-    if (ids === padIds && badge.textContent) return pads;
-    padIds = ids;
-    const raw = pads.length > 0 && !hasLayout(pads[0]);
-    if (raw !== rawPad) { rawPad = raw; render(); }
-    setupBtn.hidden = !pads.length;
-    if (pads.length) localStorage.setItem(PAD_SEEN, '1');
-    const seen = localStorage.getItem(PAD_SEEN);
-    badge.classList.toggle('on', pads.length > 0);
-    badge.textContent = pads.length ? 'Gamepad connected' : seen ? 'Gamepad: press a button' : 'No gamepad';
-    padStatus.classList.toggle('on', pads.length > 0);
-    padStatus.textContent = pads.length
-      ? `Gamepad connected: ${pads.map(padLabel).join(', ')}.`
-        + (pads.length > 1 ? ' The game uses the first one.' : '')
-        + (raw ? ' Your browser does not know this gamepad\'s layout, so its buttons are shown by number'
-          + ' and A, B and C may start on the wrong ones. Press “Set up gamepad” and then A, B, C, Start'
-          + ' and Up on it.'
-          : ' The buttons start in Xbox / PlayStation places. If your gamepad has Sega-style A, B and C buttons,'
-          + ' choose it under “Three-button layout”, or press “Set up gamepad” and then A, B, C, Start and Up on it.')
-      : (seen ? 'Press any button on your gamepad to connect it.' : 'No gamepad yet. If one is plugged in, press any of its buttons.')
-        + ' Browsers keep a gamepad hidden from a page until one of its buttons is pressed, so it cannot show here before that.';
-    if (!pads.length && waiting && waiting.kind === 'pad') note.textContent = 'Press a button on the gamepad…';
-    return pads;
-  };
+  function makeCard(i) {
+    const c = { i, rows: new Map(), btns: new Map() };
+    c.box = el('section', `player-card pc${i + 1}`);
+    // The header: the person's colour, "Player 2", where they play, and a corner action (Remove).
+    c.dot = personDot(i);
+    c.title = el('h3');
+    c.sub = el('span', 'hint psub');
+    c.lobby = el('span', 'hint plobby');
+    c.act = el('button', 'secondary');
+    c.act.type = 'button';
+    c.top = el('div', 'card-head');
+    const who = el('div', 'card-who');
+    who.append(c.title, c.sub, c.lobby);
+    c.top.append(c.dot, who, c.act);
+    c.sel = el('select');
+    c.sel.addEventListener('change', () => setDevice(i, c.sel.value));
+    c.selKey = null;   // null: no options built yet
+    c.devNote = el('span', 'hint');
+    c.dev = el('label', 'fld');   // the controller, beside the layout
+    c.dev.append(el('span', null, 'Controller'), c.sel, c.devNote);
+    c.msg = el('p', 'hint warn');
+    c.msg.setAttribute('role', 'status');
+    // Three-button layout: pad type and order in one list.
+    c.layoutSel = el('select');
+    c.layoutSel.add(new Option('Your own buttons (set below)', ''));
+    for (const type of PAD_TYPES) {
+      const g = document.createElement('optgroup');
+      g.label = type.name;
+      for (const order of [type.usual, ...ORDERS.filter((o) => o !== type.usual)]) g.append(new Option(layoutName(type, order), `${type.id}:${order}`));
+      c.layoutSel.append(g);
+    }
+    c.layoutSel.addEventListener('change', () => {
+      if (!c.layoutSel.value) return;
+      const [id, order] = c.layoutSel.value.split(':');
+      const type = PAD_TYPES.find((t) => t.id === id);
+      const want = layoutBinds(type, order);
+      // A pad button belongs to one game button: any other row using one of these loses it.
+      const used = new Set(Object.values(want));
+      for (const b of padNames(i)) if (!(b in want) && used.has(padB[i][b])) padB[i][b] = 'none';
+      Object.assign(padB[i], want);
+      waiting = null; setup = null;
+      setNote(i, `${type.name}: ${layoutName(type, order)}. It applies from the next game you start.`);
+      changed(i);
+    });
+    c.layoutRow = el('label', 'fld pad-layout');
+    c.layoutRow.append(el('span', null, 'Three-button layout'), c.layoutSel);
+    c.devRow = el('div', 'dev-row');
+    c.devRow.append(c.dev, c.layoutRow);
+    c.setupBtn = el('button', 'link pad-setup', 'Set up gamepad');
+    c.setupBtn.type = 'button';
+    c.setupBtn.title = 'Press A, B, C, Start and Up on your gamepad, one after the other';
+    c.setupBtn.addEventListener('click', () => { setup = SETUP.slice(1); start({ person: i, kind: 'pad', button: SETUP[0] }); });
+    c.live = el('p', 'pad-live');
+    c.live.setAttribute('aria-hidden', 'true');   // a test for the eyes: not read out on every press
+    // The buttons: a table, folded away for several people (a card then stays short).
+    c.table = el('table', 'controls');
+    c.head = el('thead');
+    c.body = el('tbody');
+    c.gbody = el('tbody');
+    c.gbody.className = 'game-keys';
+    c.table.append(c.head, c.body, c.gbody);
+    c.custom = el('details', 'card-custom');
+    c.custom.open = true;   // one person is where it starts: the table is the card (setPeople folds it for several)
+    c.custom.append(el('summary', null, 'Custom buttons'), c.table);
+    c.note = el('p', 'controls-note');
+    c.note.setAttribute('role', 'status');
+    c.resetKeys = el('button', 'link', 'Reset keys');
+    c.resetPad = el('button', 'link', 'Reset gamepad');
+    c.copyBtn = el('button', 'link', 'Copy layout to everyone');
+    for (const b of [c.resetKeys, c.resetPad, c.copyBtn]) b.type = 'button';
+    c.resetKeys.onclick = () => {
+      const s = waiting ? waiting.set : curSet(i);
+      if (s === 1) keys2 = resolveKeys2(DEFAULT_KEYS2, keys); else keys = { ...DEFAULT_KEYS };
+      waiting = null; setNote(i, ''); changed();
+    };
+    c.resetPad.onclick = () => { padB[i] = padFromSaved({}, padNames(i)); waiting = null; setNote(i, ''); changed(i); };
+    c.copyBtn.onclick = () => {
+      for (let j = 0; j < PEOPLE_MAX; j++) {
+        if (j === i) continue;
+        for (const [b] of BUTTONS) padB[j][b] = padB[i][b];
+        padB[j] = padFromSaved(padB[j], padNames(j));
+        padSaved[j] = true; savePad(j, padB[j]);
+      }
+      setNote(i, 'Everyone has this layout now. It applies from the next game you start.');
+      changed(i);
+    };
+    c.foot = el('div', 'controls-resets');
+    c.foot.append(c.resetKeys, c.resetPad, c.copyBtn);
+    c.box.append(c.top, ...(extras[i] ? [extras[i]] : []), c.devRow, c.msg, c.setupBtn, c.live, c.custom, c.note, c.foot);
+    return c;
+  }
+  const setNote = (i, text) => { cards[i].note.textContent = text; };
+  const curSet = (i) => assign()[i].set;
+  const notify = () => onChange();
 
-  const rows = new Map();      // button -> its <tr>
-  const render = () => {
-    rows.clear();
+  // ---- Showing ----
+  function currentLayout(i) {
+    for (const type of PAD_TYPES) {
+      for (const order of ORDERS) {
+        const want = layoutBinds(type, order);
+        if (['A', 'B', 'C'].every((b) => padB[i][b] === want[b])) return `${type.id}:${order}`;
+      }
+    }
+    return '';
+  }
+  function renderTable(c, showKeys, showPad, set) {
+    const i = c.i;
+    c.rows.clear();
+    c.btns.clear();
     const row = ([b, label]) => {
-      const kw = waiting && waiting.kind === 'key' && waiting.button === b;
-      const pw = waiting && waiting.kind === 'pad' && waiting.button === b;
-      const kbtn = el('button', 'key-btn', kw ? 'Press a key…' : keyName(keys[b]));
-      kbtn.type = 'button';
-      kbtn.dataset.button = b;
-      kbtn.title = `Change the key for ${label}`;
-      kbtn.classList.toggle('waiting', kw);
-      kbtn.onclick = () => start(kw ? null : { kind: 'key', button: b });
-      const pbtn = el('button', 'key-btn pad-btn', pw ? 'Press a button…' : nameOf(pad[b]));
-      pbtn.type = 'button';
-      pbtn.dataset.padButton = b;
-      pbtn.title = `Change the gamepad button for ${label}`;
-      pbtn.classList.toggle('waiting', pw);
-      pbtn.onclick = () => start(pw ? null : { kind: 'pad', button: b });
+      const kw = waiting && waiting.person === i && waiting.kind === 'key' && waiting.button === b;
+      const pw = waiting && waiting.person === i && waiting.kind === 'pad' && waiting.button === b;
       const tr = el('tr');
-      const k = el('td'); k.append(kbtn);
-      const p = el('td'); p.append(pbtn);
-      tr.append(el('td', null, label), k, p);
-      rows.set(b, tr);
+      tr.append(el('td', null, label));
+      if (showKeys) {
+        const kbtn = el('button', 'key-btn', kw ? 'Press a key…' : keyName(keyObj(set)[b]));
+        kbtn.type = 'button';
+        kbtn.dataset.person = String(i);
+        kbtn.dataset.button = b;
+        kbtn.title = `Change the key for ${label}`;
+        kbtn.classList.toggle('waiting', kw);
+        kbtn.onclick = () => start(kw ? null : { person: i, set, kind: 'key', button: b });
+        const k = el('td'); k.append(kbtn);
+        tr.append(k);
+        c.btns.set(`${i}:key:${b}`, kbtn);
+      }
+      if (showPad) {
+        const pbtn = el('button', 'key-btn pad-btn', pw ? 'Press a button…' : nameOf(i, padB[i][b]));
+        pbtn.type = 'button';
+        pbtn.dataset.person = String(i);
+        pbtn.dataset.padButton = b;
+        pbtn.title = `Change the gamepad button for ${label}`;
+        pbtn.classList.toggle('waiting', pw);
+        pbtn.onclick = () => start(pw ? null : { person: i, kind: 'pad', button: b });
+        const p = el('td'); p.append(pbtn);
+        tr.append(p);
+        c.btns.set(`${i}:pad:${b}`, pbtn);
+      }
+      c.rows.set(b, tr);
       return tr;
     };
-    body.replaceChildren(...BUTTONS.map(row));
-    gbody.replaceChildren(ghead, ...HOTKEYS.map(row), ...fixed);
-    layoutSel.value = currentLayout();
-    resetKeys.hidden = isDefault(keys);
-    resetPad.hidden = isDefaultPad(pad);
-    resets.hidden = resetKeys.hidden && resetPad.hidden;
-  };
-  const changed = () => { saveKeys(keys); savePad(pad); render(); onChange(keys, pad); };
+    const head = el('tr');
+    for (const h of ['Button', showKeys && 'Keyboard', showPad && 'Gamepad']) if (h) head.append(el('th', null, h));
+    c.head.replaceChildren(head);
+    c.body.replaceChildren(...BUTTONS.map(row));
+    // Player 1's view hotkeys (changeable), then the keys the game uses itself, in the same columns.
+    const ghead = el('tr');
+    const gth = el('th', null, 'In the game (only on your screen)');
+    gth.colSpan = 3;
+    ghead.append(gth);
+    const fixed = GAME_KEYS.map(([key, what, padBtn]) => {
+      const tr = el('tr');
+      const k = el('td'); k.append(el('kbd', null, key));
+      tr.append(el('td', null, what));
+      if (showKeys) tr.append(k);
+      if (showPad) tr.append(el('td', 'pad', padBtn || '–'));
+      return tr;
+    });
+    c.gbody.replaceChildren(ghead, ...(i === 0 ? HOTKEYS.map(row) : []), ...(i === 0 ? fixed : []));
+    c.gbody.hidden = i !== 0;
+  }
 
+  function renderCard(c, r, pads, all) {
+    const i = c.i, multi = n > 1;
+    const showKeys = !multi || r.set >= 0, showPad = !multi || !!r.pad;
+    const info = infos[i] || {};
+    // The header is for several people (one person is just "Controls"): colour, name, seat, corner action.
+    c.top.hidden = !multi;
+    c.title.hidden = !multi;
+    c.title.textContent = names[i];
+    c.sub.textContent = info.sub || '';
+    c.sub.hidden = !info.sub;
+    c.lobby.textContent = info.lobby || '';
+    c.lobby.hidden = !info.lobby;
+    const act = info.action;
+    c.act.hidden = !act;
+    if (act) {
+      c.act.textContent = act.label;
+      c.act.title = act.title || '';
+      c.act.setAttribute('aria-label', act.title || act.label);
+      c.act.dataset.act = act.act || '';
+      c.act.onclick = act.onClick;
+    }
+    c.box.classList.toggle('solo', !multi);
+    c.box.classList.toggle('multi', multi);
+    c.custom.classList.toggle('solo', !multi);
+    c.dev.hidden = !multi;
+    if (multi) {
+      const others = all.filter((x, k) => k !== i && x.device === 1).length;
+      const key = pads.map((g) => g.index + g.id).join('|') + (r.missing ? 'm' + r.missing.index + r.missing.id : '')
+        + (others >= 2 ? 'f' : '') + (r.device === 0 ? 'n' : '');
+      if (c.selKey !== key) {   // rebuild the options only when the pads changed, so an open list stays
+        c.selKey = key;
+        c.sel.replaceChildren();
+        const kbOpt = new Option('Keyboard', 'kb');
+        if (others >= 2 && r.device !== 1) kbOpt.disabled = true;
+        c.sel.add(kbOpt);
+        for (const g of pads) c.sel.add(new Option(padDesc(g), String(g.index)));
+        if (r.missing) c.sel.add(new Option(`${padLabel(r.missing)} (not connected)`, 'missing'));
+        if (r.device === 0) c.sel.add(new Option('No controller', 'none'));
+      }
+      c.sel.value = r.pad ? String(r.pad.index) : r.missing ? 'missing' : r.device === 0 ? 'none' : 'kb';
+      c.sel.setAttribute('aria-label', `${names[i]}: keyboard or gamepad`);
+      c.devNote.textContent = r.set >= 0 ? `keys: set ${r.set + 1}` : '';
+      // Said here once per person; the page adds one short line near Play / Ready.
+      c.msg.textContent = r.device === 0
+        ? `No controller${r.missing ? ' (its gamepad is not connected)' : ''}. Connect a gamepad and press a button on it.`
+        : r.missing ? 'The chosen gamepad is not connected: press a button on it. Until then this person plays on the keyboard.' : '';
+    } else {
+      c.msg.textContent = '';
+    }
+    c.msg.hidden = !c.msg.textContent;
+    c.layoutSel.setAttribute('aria-label', `${names[i]}: three-button layout`);
+    c.layoutRow.hidden = !showPad;
+    c.layoutSel.value = currentLayout(i);
+    c.setupBtn.hidden = !(multi ? r.pad : pads.length);
+    c.live.hidden = !showPad || !(multi ? r.pad : pads.length);
+    c.custom.hidden = !showKeys && !showPad;
+    renderTable(c, showKeys, showPad, Math.max(0, r.set));
+    c.resetKeys.hidden = !showKeys || (r.set === 1 ? BUTTONS2.every((b) => keys2[b] === DEFAULT_KEYS2[b]) : isDefault(keys));
+    c.resetPad.hidden = !showPad || isDefaultPad(padB[i], padNames(i));
+    c.copyBtn.hidden = !multi || !showPad;
+    c.foot.hidden = c.resetKeys.hidden && c.resetPad.hidden && c.copyBtn.hidden;
+  }
+
+  const focusKey = () => {
+    const a = typeof document !== 'undefined' ? document.activeElement : null;
+    const d = a && a.dataset;
+    return d && d.person !== undefined ? `${d.person}:${d.button !== undefined ? 'key:' + d.button : 'pad:' + d.padButton}` : '';
+  };
+  function render() {
+    const r = assign(), pads = sortedPads();
+    adopt(r);
+    const f = focusKey();
+    const multi = n > 1;
+    joinBox.hidden = !multi;
+    colourNote.hidden = !multi;
+    summaryText.textContent = multi || rich || (head && !head.hidden) ? 'Players and controls' : 'Controls (keyboard and gamepad)';
+    joinBtn.textContent = joining ? 'Stop (Esc)' : 'Press a button on each gamepad';
+    joinBtn.setAttribute('aria-pressed', String(!!joining));
+    swapBtn.hidden = n !== 2;
+    swapBtn.disabled = !!r[1] && r[0].pad === r[1].pad && !r[0].missing && !r[1].missing;
+    cards.forEach((c, i) => {
+      c.box.hidden = i >= n;
+      if (i < n) renderCard(c, r[i], pads, r);
+    });
+    if (f) { for (const c of cards) { const b = c.btns.get(f); if (b && b.focus) b.focus(); } }
+  }
+
+  // ---- Choosing ----
+  function setDevice(i, val) {
+    if (val === 'missing' || val === 'none') { render(); return; }
+    const r = assign();
+    if (val === 'kb' && r.filter((x, k) => k !== i && x.device === 1).length >= 2) { render(); return; }   // two share the keyboard at most
+    fix(); auto = false;
+    const was = chosen[i];
+    const g = val === 'kb' ? null : sortedPads().find((x) => String(x.index) === val);
+    const now = g ? { id: g.id, index: g.index } : null;
+    // Somebody else playing had that pad: they take the one this person gave up.
+    const j = now ? chosen.findIndex((x, k) => k < n && k !== i && x && x.index === now.index) : -1;
+    if (j >= 0) chosen[j] = was;
+    chosen[i] = now;
+    saveDev(); render(); notify();
+  }
+  // "Press a button on each gamepad": the first button that goes down on a pad not
+  // yet taken goes to the first person, the next pad to the next person.
+  function startJoin() {
+    fix(); auto = false;
+    joining = { next: 0, before: chosen.slice(), base: null };
+    chosen.fill(null);   // also people not playing now: their old pad is free to join
+    joinNote.textContent = `${names[0]}: press a button on your gamepad (Esc stops).`;
+    waiting = null; setup = null;
+    render(); poll();
+  }
+  function stopJoin() {
+    const j = joining;
+    joining = null;
+    if (!j.next) { chosen.splice(0, PEOPLE_MAX, ...j.before); joinNote.textContent = 'No gamepad was pressed. Nothing changed.'; }
+    else joinNote.textContent = j.next < n ? `Done. ${names.slice(j.next, n).join(', ')} ${n - j.next > 1 ? 'have' : 'has'} no gamepad.` : 'Everyone has a gamepad.';
+    saveDev(); render(); notify();
+  }
+  function joinPress(pads) {
+    const now = new Map(pads.map((g) => [g.index, g.buttons.map(pressed)]));
+    if (!joining.base) joining.base = now;
+    for (const g of pads) {
+      const was = joining.base.get(g.index), cur = now.get(g.index);
+      if (!was) { joining.base.set(g.index, cur); continue; }
+      const down = cur.some((v, k) => v && !was[k]);
+      cur.forEach((v, k) => { if (!v) was[k] = false; });
+      if (!down || chosen.some((c) => c && c.index === g.index)) continue;
+      const who = joining.next++;
+      chosen[who] = { id: g.id, index: g.index };
+      joining.base = now;
+      joinNote.textContent = who + 1 < n ? `${names[who]}: ${padLabel(g)}. ${names[who + 1]}: press a button on your gamepad (Esc stops).`
+        : `${names[who]}: ${padLabel(g)}.`;
+      if (joining.next >= n) { stopJoin(); joinNote.textContent = `${names[who]}: ${padLabel(g)}. Everyone has a gamepad.`; } else { saveDev(); render(); notify(); }
+      return;
+    }
+  }
+
+  // ---- Changing buttons ----
+  function changed(i) {
+    keys2 = resolveKeys2(keys2, keys);   // player 1's keys win
+    saveKeys(keys); saveKeys2(keys2);
+    if (i != null) {
+      padSaved[i] = true;
+      savePad(i, padB[i]);
+      const g = padsFor(i, assign())[0];
+      if (g) { saveModel(g.id, padB[i]); models = loadModels(); }
+    }
+    render(); notify();
+  }
   function start(w) {
     waiting = w;
     padBase = null;
-    if (!w) { setup = null; note.textContent = ''; }
-    else if (w.kind === 'key') note.textContent = 'Press the new key (Esc cancels).';
-    else if (setup) note.textContent = setupPrompt(w.button);
-    else note.textContent = (connectedPads().length ? 'Press the new gamepad button' : 'Press a button on the gamepad…')
-      + ' (Delete: no button, Esc cancels).';
+    for (let i = 0; i < PEOPLE_MAX; i++) setNote(i, '');
+    if (!w) setup = null;
+    else if (w.kind === 'key') setNote(w.person, 'Press the new key (Esc cancels).');
+    else if (setup) setNote(w.person, setupPrompt(w.button));
+    else setNote(w.person, (padsFor(w.person, assign()).length ? 'Press the new gamepad button' : 'Press a button on the gamepad…')
+      + ' (Delete: no button, Esc cancels).');
     render();
     poll();
   }
@@ -426,41 +822,50 @@ export function initControls(root, onChange = () => {}) {
       + ' d-pad: use the left stick or the arrow keys (Esc stops).';
     return `Set-up: press ${b} on your gamepad (${SETUP.indexOf(b) + 1} of 4, Esc stops).`;
   };
-  setupBtn.onclick = () => { setup = SETUP.slice(1); start({ kind: 'pad', button: SETUP[0] }); };
-  function nextSetup() {
+  function nextSetup(person) {
     if (!setup) return;
-    if (!setup.length) { setup = null; note.textContent = 'Gamepad set up.'; return; }
-    start({ kind: 'pad', button: setup.shift() });
+    if (!setup.length) { setup = null; setNote(person, 'Gamepad set up.'); return; }
+    start({ person, kind: 'pad', button: setup.shift() });
   }
 
   addEventListener('keydown', (e) => {
+    if (joining && e.code === 'Escape') { e.preventDefault(); e.stopPropagation(); stopJoin(); return; }
     const clear = e.code === 'Delete' || e.code === 'Backspace';
     if (!waiting || (waiting.kind !== 'key' && e.code !== 'Escape' && !clear)) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.code === 'Escape') { start(null); return; }
+    const { person: p, button: b } = waiting;
     if (waiting.kind === 'pad') {        // Delete / Backspace: this one has no gamepad button
-      pad[waiting.button] = 'none';
-      note.textContent = `${waiting.button} has no gamepad button now; its key still works.`;
+      padB[p][b] = 'none';
+      setNote(p, `${b} has no gamepad button now; its key still works.`);
       waiting = null;
-      changed();
-      nextSetup();
+      changed(p);
+      nextSetup(p);
       return;
     }
-    const b = waiting.button;
-    if (RESERVED[e.code]) { note.textContent = `${keyName(e.code)} ${RESERVED[e.code]} in the game. Choose another key.`; return; }
-    if (!SCANCODE[e.code]) { note.textContent = `${e.code || 'That key'} cannot be used. Choose another key.`; return; }
-    // A key belongs to one button: the button that had it gets this button's old key.
-    const other = ALL.find((x) => x !== b && keys[x] === e.code);
-    if (other) keys[other] = keys[b];
-    keys[b] = e.code;
+    const s = waiting.set;
+    if (RESERVED[e.code]) { setNote(p, `${keyName(e.code)} ${RESERVED[e.code]} in the game. Choose another key.`); return; }
+    if (!SCANCODE[e.code]) { setNote(p, `${e.code || 'That key'} cannot be used. Choose another key.`); return; }
+    // A key belongs to one button, across both key sets and the hotkeys: the
+    // button that had it gets this button's old key.
+    const mk = keyObj(s);
+    let other = null;
+    for (const x of ALL) if (!(s === 0 && x === b) && keys[x] === e.code) other = { s: 0, x };
+    for (const x of BUTTONS2) if (!(s === 1 && x === b) && keys2[x] === e.code) other = { s: 1, x };
+    const ok = other && keyObj(other.s);
+    if (other) ok[other.x] = mk[b];
+    mk[b] = e.code;
     waiting = null;
-    note.textContent = other ? `${keyName(e.code)} moved from ${other} to ${b}; ${other} is now ${keyName(keys[other])}.` : '';
+    const job = (set, x) => (n > 1 ? `${x} of keys set ${set + 1}` : x);
+    // Nobody has asked for a second set: its keys move without a word.
+    setNote(p, other && (other.s === 0 || n > 1) ? `${keyName(e.code)} moved from ${job(other.s, other.x)} to ${job(s, b)}; `
+      + `${job(other.s, other.x)} is now ${keyName(ok[other.x])}.` : '');
     changed();
   }, true);
 
   // A gamepad press while rebinding: the first button (or right stick / trigger
-  // direction) that goes down after rebinding started, on any gamepad.
+  // direction) that goes down after rebinding started, on that person's gamepad.
   const padPress = (pads) => {
     const held = (g) => ({
       buttons: g.buttons.map(pressed),
@@ -484,45 +889,78 @@ export function initControls(root, onChange = () => {}) {
     return null;
   };
   const takePad = (press) => {
-    const b = waiting.button;
+    const { person: p, button: b } = waiting;
+    const pad = padB[p];
     let bind = null;
     if (setup && b === 'Up' && press.axis != null) {
       // A d-pad that is the left stick moves like it already.
       if (press.axis <= 1) {
         waiting = null; setup = null; render();
-        note.textContent = press.axis === 1 && press.dir < 0
+        setNote(p, press.axis === 1 && press.dir < 0
           ? 'Gamepad set up. The d-pad moves your skater like a left stick.'
-          : 'Gamepad set up. Its d-pad seems turned on its side: check Up, Down, Left and Right in a game.';
+          : 'Gamepad set up. Its d-pad seems turned on its side: check Up, Down, Left and Right in a game.');
         return;
       }
       if (press.axis > 3) {
         waiting = null; setup = null; render();
-        note.textContent = `Gamepad set up, but the game cannot read this d-pad in the browser (it is axis ${press.axis + 1}).`
-          + ' Use the left stick or the arrow keys to move.';
+        setNote(p, `Gamepad set up, but the game cannot read this d-pad in the browser (it is axis ${press.axis + 1}).`
+          + ' Use the left stick or the arrow keys to move.');
         return;
       }
       setup = ['Down', 'Left', 'Right'];
     }
     if (setup && b === 'Up' && press.button != null) setup = ['Down', 'Left', 'Right'];
     if (press.button != null) bind = FROM_BROWSER[press.button] || null;
-    else if (press.axis <= 1) { note.textContent = 'The left stick always moves your skater. Press a button instead.'; return; }
+    else if (press.axis <= 1) { setNote(p, 'The left stick always moves your skater. Press a button instead.'); return; }
     else if (press.axis <= 3) bind = `axis:${press.axis}:${press.dir > 0 ? '+' : '-'}`;
-    if (!bind || !PAD_NAMES[bind]) { note.textContent = 'The game cannot read that button. Choose another one.'; return; }
-    if (PAD_RESERVED[bind]) { note.textContent = `${nameOf(bind)} ${PAD_RESERVED[bind]} in the game. Choose another button.`; return; }
+    if (!bind || !PAD_NAMES[bind]) { setNote(p, 'The game cannot read that button. Choose another one.'); return; }
+    if (PAD_RESERVED[bind]) { setNote(p, `${nameOf(p, bind)} ${PAD_RESERVED[bind]} in the game. Choose another button.`); return; }
     // A gamepad button belongs to one game button too: swap, like the keys.
-    const other = ALL.find((x) => x !== b && pad[x] === bind);
+    const other = padNames(p).find((x) => x !== b && pad[x] === bind);
     if (other) pad[other] = pad[b];
     pad[b] = bind;
     waiting = null;
-    note.textContent = other ? `${nameOf(bind)} moved from ${other} to ${b}; ${other} is now `
-      + (pad[other] === 'none' ? 'without a gamepad button.' : `${nameOf(pad[other])}.`) : '';
-    changed();
-    nextSetup();
+    setNote(p, other ? `${nameOf(p, bind)} moved from ${other} to ${b}; ${other} is now `
+      + (pad[other] === 'none' ? 'without a gamepad button.' : `${nameOf(p, pad[other])}.`) : '');
+    changed(p);
+    nextSetup(p);
   };
 
-  // While the section is open (or a gamepad button is being changed): keep the
-  // gamepad status current, light the rows whose buttons are held, and take
-  // the new button when rebinding.
+  // Whether a gamepad is connected: in the section and on its title.
+  let padIds = '';
+  const showPads = () => {
+    const pads = connectedPads();
+    const r = assign();
+    const raws = cards.map((c, i) => i < n && !!padsFor(i, r)[0] && !hasLayout(padsFor(i, r)[0]));
+    const ids = pads.map((g) => g.index + g.id).join('|') + `|${n}|${raws.join()}`;
+    if (ids === padIds && badge.textContent) return pads;
+    padIds = ids;
+    const rawChanged = raws.some((v, i) => v !== rawPad[i]);
+    raws.forEach((v, i) => { rawPad[i] = v; });
+    if (rawChanged) render();
+    const raw = rawPad.some(Boolean);
+    if (pads.length) localStorage.setItem(PAD_SEEN, '1');
+    const seen = localStorage.getItem(PAD_SEEN);
+    badge.classList.toggle('on', pads.length > 0);
+    badge.textContent = pads.length ? 'Gamepad connected' : seen ? 'Gamepad: press a button' : 'No gamepad';
+    padStatus.classList.toggle('on', pads.length > 0);
+    padStatus.textContent = pads.length
+      ? `Gamepad connected: ${pads.map(padLabel).join(', ')}.`
+        + (pads.length > 1 && n === 1 ? ' The game uses the first one.' : '')
+        + (raw ? ' Your browser does not know a gamepad\'s layout, so its buttons are shown by number'
+          + ' and A, B and C may start on the wrong ones. Press “Set up gamepad” and then A, B, C, Start'
+          + ' and Up on it.'
+          : ' The buttons start in Xbox / PlayStation places. If a gamepad has Sega-style A, B and C buttons,'
+          + ' choose it under “Three-button layout”, or press “Set up gamepad” and then A, B, C, Start and Up on it.')
+      : (seen ? 'Press any button on your gamepad to connect it.' : 'No gamepad yet. If one is plugged in, press any of its buttons.')
+        + ' Browsers keep a gamepad hidden from a page until one of its buttons is pressed, so it cannot show here before that.';
+    if (!pads.length && waiting && waiting.kind === 'pad') setNote(waiting.person, 'Press a button on the gamepad…');
+    return pads;
+  };
+
+  // While the section is open (or a gamepad button is being changed, or people are
+  // joining): keep the gamepad status current, light what each pad holds, and take
+  // the new button when rebinding. One frame at a time, and only while shown.
   let polling = false;
   function poll() {
     if (polling) return;
@@ -530,27 +968,59 @@ export function initControls(root, onChange = () => {}) {
     requestAnimationFrame(function tick() {
       const pads = showPads();
       showRaw(pads);
+      const r = assign();
+      if (joining) joinPress(sortedPads());
       if (waiting && waiting.kind === 'pad') {
-        const press = padPress(pads);
+        const press = padPress(padsFor(waiting.person, r));
         if (press) takePad(press);
       }
-      // (the left stick always moves too, like in the game)
-      const stick = { Up: (g) => g.axes[1] < -0.5, Down: (g) => g.axes[1] > 0.5, Left: (g) => g.axes[0] < -0.5, Right: (g) => g.axes[0] > 0.5 };
-      for (const [b, tr] of rows) {
-        tr.classList.toggle('held', pads.some((g) => padHeld(g, pad[b]) || (stick[b] && stick[b](g))));
+      for (let i = 0; i < n; i++) {
+        const c = cards[i], gs = padsFor(i, r);
+        const held = BUTTONS.map(([b]) => b).filter((b) => gs.some((g) => padHeld(g, padB[i][b]) || (STICK[b] && STICK[b](g))));
+        // (the left stick always moves too, like in the game)
+        for (const [b, tr] of c.rows) tr.classList.toggle('held', gs.some((g) => padHeld(g, padB[i][b]) || (STICK[b] && STICK[b](g))));
+        const text = held.length ? `Pressing: ${held.join(', ')}` : 'Press a button to test this gamepad.';
+        if (c.live.textContent !== text) c.live.textContent = text;
       }
-      if (root.open || (waiting && waiting.kind === 'pad')) requestAnimationFrame(tick);
+      if (root.open || joining || (waiting && waiting.kind === 'pad')) requestAnimationFrame(tick);
       else polling = false;
     });
   }
   root.addEventListener('toggle', () => { if (root.open) poll(); });
-  addEventListener('gamepadconnected', () => { showPads(); poll(); });
-  addEventListener('gamepaddisconnected', () => showPads());
+  addEventListener('gamepadconnected', () => { showPads(); render(); notify(); poll(); });
+  addEventListener('gamepaddisconnected', () => { showPads(); render(); notify(); });
 
-  resetKeys.onclick = () => { keys = { ...DEFAULT_KEYS }; waiting = null; note.textContent = ''; changed(); };
-  resetPad.onclick = () => { pad = { ...DEFAULT_PAD }; waiting = null; note.textContent = ''; changed(); };
-  render();
-  showPads();
+  let wanted = false;   // the panel has more than the controls (several people, or the page says so)
+  function setPeople(list, { rich: page = false } = {}) {
+    const next = Math.min(PEOPLE_MAX, Math.max(1, list.length));
+    const info = [0, 1, 2, 3].map((i) => (list[i] != null && typeof list[i] === 'object' ? list[i] : { name: list[i] }));
+    names = info.map((p, i) => (p.name != null && String(p.name)) || `Player ${i + 1}`);
+    infos = info;
+    if (next !== n) {
+      n = next;
+      if (joining) { if (!joining.next) chosen.splice(0, PEOPLE_MAX, ...joining.before); joining = null; joinNote.textContent = ''; }
+      waiting = null; setup = null; padIds = '';
+      cards.forEach((c) => { c.custom.open = n === 1; });   // one person: the table is the card
+    }
+    rich = page || n > 1;
+    if (rich && !wanted) root.open = true;   // opens when it starts to have more in it, not on every change
+    wanted = rich;
+    render(); showPads();
+  }
+  setPeople(first);
   if (root.open) poll();
-  return { get keys() { return keys; }, get pad() { return pad; } };
+  return {
+    setPeople,
+    launch() {
+      const r = assign(), pads = sortedPads();
+      adopt(r);
+      return {
+        devices: r.map((x) => x.device),
+        pads: r.map((x) => (x.pad ? String(pads.findIndex((g) => g.index === x.pad.index)) : '-')).join(','),
+        fellBack: r.map((x) => !!x.missing),
+        missing: r.map((x) => x.device === 0),
+        people: r.map((x, i) => ({ device: x.device, keys: x.set >= 0 ? keyObj(x.set) : null, pad: padB[i] })),
+      };
+    },
+  };
 }

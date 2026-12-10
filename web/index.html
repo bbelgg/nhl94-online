@@ -12,10 +12,37 @@
 <main id="lobby-view">
   <section class="card" id="intro">
     <p><strong>NHL ’94, the 1993 Sega Genesis hockey classic, online in your browser.</strong> Create a room,
-      send the link to a friend, and play 1 vs 1, or team up to 6 vs 6 with everyone on their own position.
-      No install, no sign-up.</p>
-    <p class="hint dev">This is a development server with limited capacity. You are welcome to play, but it may be
-      updated or restarted without notice.</p>
+      send the link to a friend, and play 1 vs 1 or 2 vs 2 the way it was played on one console, or team up to 6 vs 6
+      with everyone on their own position. No install, no sign-up.</p>
+    <details class="hint" id="whats-new"><summary>What’s new</summary>
+      <ul>
+        <li><strong>Up to four people on one computer.</strong> In any room with more than two seats, use
+          “Add local player” to seat more people at your computer (up to three), each on a gamepad or the keyboard.
+          In Classic they can sit on either team; in 4 vs 4 and 6 vs 6 each has a position of their own, and two or
+          more people at one computer share one view of the ice that follows the puck. Everyone steers by the
+          screen, whichever team they play for, and each person’s name tag has the colour of their star. A match
+          still needs two computers: alone in a room, “Play on this computer” opens the same teams in Practice,
+          which now takes up to four people too.</li>
+        <li><strong>Smaller name tags.</strong> The player names above the skaters take less of the ice.</li>
+        <li><strong>Leaving a match.</strong> When a match your browser hosts loses a player, the CPU takes over
+          their player and the match goes on. When a match ends (for example the host left), you’re taken back to
+          the lobby with a note saying why.</li>
+        <li><strong>One Classic room.</strong> 1 vs 1 and 2 vs 2 are now one Classic mode with 4 seats (or 2 for a
+          closed 1 vs 1). When your browser hosts a Classic room, you can take any seat, not just the first.</li>
+        <li><strong>Four-player Classic.</strong> The cartridge’s own four-player game: two per team, each player runs the
+          skater nearest the puck. Take a seat to pick your team; the CPU plays any empty seat, so 2 vs CPU and
+          2 vs 1 work too, and a friend can join mid-match at the next whistle.</li>
+        <li><strong>Direct connections (beta).</strong> In rooms a player’s browser hosts, the browsers can connect
+          to each other directly instead of going through the server.</li>
+        <li><strong>Legion of Doom rosters.</strong> Rooms and practice can use the 1996–97 rosters (from NHL ’97)
+          instead of the original ones.</li>
+      </ul>
+    </details>
+    <p class="hint dev">This is a development server in Helsinki, Finland, with limited capacity. You are welcome to
+      play, but it may be updated or restarted without notice.</p>
+    <p class="hint">Letting the server host the match is the fairest choice: everyone’s
+      ping is about the same. When a player’s browser hosts, the others’ connections go through Finland to that
+      browser, unless direct connections are on.</p>
     <p class="hint touch-only">Playing needs a keyboard or a gamepad: phones and tablets can’t play yet.</p>
   </section>
 
@@ -41,6 +68,14 @@
   </section>
 
   <details class="card" id="controls"></details>
+  <details class="card" id="display-opts"><summary>Display options</summary>
+    <label id="motion-row" class="motion-row"></label>
+  </details>
+
+  <div id="local-box" class="local-head" hidden>
+    <p id="local-text" class="hint"></p>
+    <div><button id="add-local" type="button" class="secondary">Add local player</button></div>
+  </div>
 
   <dialog id="create-dlg">
     <form method="dialog" id="create-form">
@@ -48,9 +83,14 @@
       <label>Name <input name="title" maxlength="40" required></label>
       <label>Mode
         <select name="mode">
-          <option value="1v1" selected>1 vs 1 – each player runs a whole team</option>
+          <option value="classic" selected>Classic – you run the whole team</option>
           <option value="4v4">4 vs 4 – one position each, CPU fills the rest</option>
           <option value="6v6">6 vs 6 – one position each, CPU fills the rest</option>
+        </select></label>
+      <label id="cseats-row">Seats
+        <select name="cseats">
+          <option value="4" selected>4 – up to two per side, CPU fills empty seats</option>
+          <option value="2">2 – a closed 1 vs 1</option>
         </select></label>
       <p id="mode-help" class="hint"></p>
       <label>Rosters <select name="rosters"></select></label>
@@ -74,8 +114,16 @@
                 <option value="server" selected>This server (recommended)</option>
                 <option value="player">My browser</option>
               </select></label>
-            <p class="hint">Hosted by the server, the match goes on if anyone leaves. Hosted by your browser,
-              closing your tab ends it for everyone.</p>
+            <p class="hint">Hosted by the server, the match goes on whoever leaves (the CPU takes over their
+              player), and everyone’s ping is about the same (the server is in Finland). Hosted by your browser, the
+              match goes on if a guest leaves, but closing your tab ends it for everyone, and the others’ connections
+              go through Finland to your browser, which favors you.</p>
+          </div>
+          <div id="p2p-row">
+            <label class="check"><input type="checkbox" name="p2p"> Direct connections (beta)</label>
+            <p class="hint">For matches hosted by your browser. Gives a lower ping when the players are near
+              each other. Players in the room can see each other’s IP address. If a direct connection does not
+              work, the match goes through the server instead.</p>
           </div>
         </div>
       </details>
@@ -92,13 +140,17 @@
       <span class="btns"><button id="invite" type="button" class="secondary">Copy invite link</button><button id="leave" class="danger">Leave room</button></span>
     </div>
     <p id="room-format" class="hint"></p>
+    <p id="room-seats" class="hint"></p>
+    <p id="p2p-status" class="hint" hidden></p>
     <div class="row ready-row">
       <button id="ready" type="button" class="toggle" aria-pressed="false">I’m ready</button>
       <button id="start" hidden disabled>Start match</button>
+      <button id="play-here" type="button" hidden>Play on this computer</button>
       <p id="room-note" class="hint" role="status"></p>
     </div>
     <div id="lead-box" class="row" hidden><span id="lead-text"></span><span id="lead-btns" class="btns"></span></div>
     <table id="seats"><thead><tr><th>Seat</th><th>Position</th><th>Player</th><th class="lockcol">Plays as</th><th>Ready</th><th></th></tr></thead><tbody></tbody></table>
+    <p id="local-warn" class="hint warn" role="status" hidden></p>
     <details class="hint" id="room-more"><summary>Room settings and how it works</summary>
       <div class="room-more">
         <p id="room-help"></p>
@@ -113,6 +165,13 @@
           <span id="host-text"></span>
         </div>
         <p id="host-note"></p>
+        <div id="p2p-box" class="row">
+          <label id="p2p-pick" class="check"><input type="checkbox" id="p2p-sel"> Direct connections (beta)</label>
+          <span id="p2p-text"></span>
+        </div>
+        <p id="p2p-help" class="hint">Direct connections: each player connects straight to the host’s browser, so the ping is
+          lower when the players are near each other. Players in the room can see each other’s IP address. If
+          someone can’t connect, the match goes through the server instead.</p>
       </div>
     </details>
   </section>

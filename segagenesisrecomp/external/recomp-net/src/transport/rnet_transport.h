@@ -32,6 +32,9 @@ struct RNetTransport
     int (*ice_send)(void *ice_ctx, const rnet_u8 *buf, size_t len);
     int (*ice_recv)(void *ice_ctx, rnet_u8 *buf, size_t cap, size_t *out_len);
     void *ice_ctx;
+    /* Optional (external carriers, e.g. browser DataChannels): bytes accepted
+     * by ice_send for one context but not yet on the wire. NULL = unknown. */
+    size_t (*ice_backlog)(void *ice_ctx);
     /* RNET_TRANSPORT_ICE_HUB: one agent per guest seat. ice_send/ice_recv are
      * shared; the per-seat context is hub_ice_ctx[slot] (NULL = no agent). */
     void *hub_ice_ctx[RNET_HUB_MAX_PEERS]; /* by wire slot: seats and spectators */
@@ -57,6 +60,19 @@ int rnet_transport_start_ice_hub(RNetTransport *t,
                                  int (*send_fn)(void *, const rnet_u8 *, size_t),
                                  int (*recv_fn)(void *, rnet_u8 *, size_t, size_t *),
                                  void *const ctx[RNET_HUB_MAX_PEERS]);
+/* External carrier (no libjuice): the same hub, plus an optional per-context
+ * backlog query that rnet_transport_tx_backlog reports (largest over the
+ * contexts). `backlog` may be NULL. */
+int rnet_transport_start_ext_hub(RNetTransport *t,
+                                 int (*send_fn)(void *, const rnet_u8 *, size_t),
+                                 int (*recv_fn)(void *, rnet_u8 *, size_t, size_t *),
+                                 size_t (*backlog)(void *),
+                                 void *const ctx[RNET_HUB_MAX_PEERS]);
+/* External carrier, guest side: one send/recv pair on one context. */
+int rnet_transport_start_ext_peer(RNetTransport *t,
+                                  int (*send_fn)(void *, const rnet_u8 *, size_t),
+                                  int (*recv_fn)(void *, rnet_u8 *, size_t, size_t *),
+                                  size_t (*backlog)(void *), void *ctx);
 /* Bind-only LAN hub for host-as-relay (multi-seat fan-out). */
 int rnet_transport_start_lan_hub(RNetTransport *t, const char *bind_hostport);
 /* Join in progress (host side): move a hub identity (`from` -> `to`: a
@@ -68,8 +84,9 @@ int rnet_transport_hub_add_ctx(RNetTransport *t, int slot, void *ctx);
  * relays nothing itself; it still checks who a guest's datagram speaks for. */
 int rnet_transport_start_wsrelay(RNetTransport *t, const char *url, int is_host);
 int rnet_transport_send(RNetTransport *t, const rnet_u8 *buf, size_t len);
-/* Bytes accepted by send but still waiting for the wire (relay only; 0 for
- * datagram modes, whose kernel/ICE queues are not ours to see). */
+/* Bytes accepted by send but still waiting for the wire (relay, or an
+ * external carrier with a backlog hook; 0 for datagram modes, whose
+ * kernel/ICE queues are not ours to see). */
 size_t rnet_transport_tx_backlog(const RNetTransport *t);
 /* Returns bytes read, 0 if would-block/empty, -1 on hard error. */
 int rnet_transport_recv(RNetTransport *t, rnet_u8 *buf, size_t cap);

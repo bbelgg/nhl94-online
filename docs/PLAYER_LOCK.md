@@ -41,6 +41,10 @@ through `GameSpec.load_settings`. Every change is applied and saved at once,
 because the lobby captures the room's session image when the room is
 created, before PLAY. Defaults: Classic, 6v6; seats home:C, away:C, none, none.
 
+**Classic, 4 pads** (`classic4`) is a third Mode: the cartridge's own
+four-player control with up to two humans a team, no seat list and none of
+the hooks below; see docs/CLASSIC_2V2_PLAN.md.
+
 **Precedence** (logged as `nhl94_seats: control mode ... (source: ...)`):
 `NHL94_SEATS` environment (when set; `off` = Classic) > `--seats <list>` >
 launcher setting > Classic. Online the HOST's choice is the session's: the
@@ -325,7 +329,7 @@ is calling for the puck. Presentation only (`game/nhl94_tags.c`).
   (`genesis_sim_tick_count() >> 3`, read-only); QUEUED is steady and filled at half
   alpha. Bubble: 11 px wide, after the name box (before it when there is no room /
   the off-screen arrow is on that side), reserved in `placed[]`. An off-screen human gets the
-  bubble at his edge tag and no ring. `!` is a local glyph (the 5x7 font has none).
+  bubble at his edge tag and no ring. Tags use their own compact 4x5 capital font (a letter every 5 pixels), a third smaller than the 5x7 caption font; several tags pushed past one edge stack in rows inward.
 - **Settings**: launcher Mods > Control mode > **Call icon** (On/Off, default On, right
   after Name tags), `callicon = on|off` in `nhl94-control.ini`, `NHL94_CALLICON=0|1|all`
   overrides. It needs name tags on. Adding the option shifted the launcher option indices:
@@ -355,6 +359,14 @@ defaults (F10 / Back+L3 open the runtime menu, shoulders are quicksave/load
 and Y/Z). The toggle is polled in `view_prepare`, a host static, never an
 input and never on the wire. `NHL94_VIEW_FOLLOW=puck` starts in puck mode.
 
+**Shared view.** With two or more people at this computer
+(docs/LOCAL_PLAYERS_4_PLAN.md) the one view follows the puck, and person 1's team
+attacks up in every period. Zoom works as below; the camera toggle does nothing. Every
+local person gets the filled name tag, an arrow at the edge when off screen, and a star
+marker. People on the other team have their d-pad turned 180 degrees as this computer
+reads it, only while it steers a skater, so pressing up always moves up the screen. The
+simulation and other computers' views do not change.
+
 **Framing.** The camera keeps your player in the lower part of the view (20 %
 of its height below the centre; goalies 33 %). It leans toward the puck
 (45 %; goalies 30 %, only up to their own blue line), leads your skating
@@ -377,7 +389,7 @@ recommended)** or 2x. In game, keyboard **F** or a controller's
 
 The clock and score boxes stay in the picture's bottom corners. Off-screen
 arrows are not drawn while zoomed, because your own player is always in
-view. `NHL94_VIEW_ZOOM=1|1.25|1.5|2` overrides the setting (test view lists
+view (except in the shared view). `NHL94_VIEW_ZOOM=1|1.25|1.5|2` overrides the setting (test view lists
 and spectators default to 1x unless it is set or changed in game).
 
 Zoom is display only. Each player picks their own; it is not in the session

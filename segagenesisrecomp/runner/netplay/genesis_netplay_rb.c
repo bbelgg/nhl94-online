@@ -48,6 +48,7 @@ static struct {
     RbeSnapRing  *snaps;
     uint32_t      snap_depth;
     uint16_t      rows[RB_MAX_SLOTS];
+    uint8_t       rows_x[GENESIS_NETPLAY_EXTRA_MAX][GENESIS_NETPLAY_MAX_SLOTS];   /* extra pads, by session slot */
     int           in_resim;
     const char   *config_image;
     uint32_t      replayed_ticks;
@@ -254,22 +255,32 @@ static int h_snap_adopt(void *c, uint32_t t, uint32_t exec, const void *data, si
 
 static uint32_t s_last_tick;   /* the tick last published (live or replay) */
 
+static int rb_has_x(int k, int slot);
+static uint8_t rb_x_get(const RNetRbFrame *f, int k);
+
 static void h_publish(void *ctx, uint32_t tick, const RNetRbFrame *rows, int slots, int replay)
 {
     (void)ctx; (void)replay;
     s_last_tick = tick;
     uint32_t absent = 0;
     for (int i = 0; i < RB_MAX_SLOTS; i++) g_rb.rows[i] = 0;
+    memset(g_rb.rows_x, 0, sizeof g_rb.rows_x);
     for (int i = 0; i < slots && i < RB_MAX_SLOTS; i++) {
         /* A dropped seat's row carries RNET_RB_ROW_ABSENT (h_decode); the pad
          * itself is zero. The flag goes to the sim as a cleared human_mask bit. */
         g_rb.rows[i] = (uint16_t)(rows[i].buttons & RB_PAD_MASK);
+        /* The extra people's pads ride in stick_x / stick_y / rx (signed: through
+         * uint8_t). Only a seat that has that person may carry one. */
+        for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX && i < GENESIS_NETPLAY_MAX_SLOTS; k++)
+            if (rb_has_x(k, i)) g_rb.rows_x[k][i] = rb_x_get(&rows[i], k);
         if (rows[i].buttons & RNET_RB_ROW_ABSENT) {
             absent |= 1u << i;
             g_rb.rows[i] = 0;
+            for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX && i < GENESIS_NETPLAY_MAX_SLOTS; k++)
+                g_rb.rows_x[k][i] = 0;
         }
     }
-    if (g_rb.b.publish) g_rb.b.publish(tick, g_rb.rows, slots, absent);
+    if (g_rb.b.publish) g_rb.b.publish(tick, g_rb.rows, g_rb.rows_x, slots, absent);
 }
 
 #include <SDL2/SDL.h>
@@ -384,25 +395,75 @@ static void h_digest_parts(void *ctx, RNetRbDigestParts *out)
 
 /* ---- pads ------------------------------------------------------------------------- */
 
+/* The extra people's pads (SLOT_PORTS2..4) ride in RNetRbFrame.stick_x /
+ * stick_y / rx = person 1 / 2 / 3 = row bytes 2 / 3 / 1, only for a seat that
+ * has that person; anything there for another seat, or on an absent row, is
+ * dropped here and in h_sanitize so every peer reads the same row. The
+ * sticks are signed bytes: 0x80 (Start) is stored as -128 and read back
+ * through uint8_t. A seat with a person 3 has no X/Y/Z/Mode for person 0:
+ * byte 1 is rx, and `buttons` is byte 0 alone. */
+static int rb_has_x(int k, int slot)
+{
+    return slot >= 0 && slot < 32 && (g_rb.b.extra_mask[k] & (1u << slot));
+}
+
+static uint8_t rb_x_get(const RNetRbFrame *f, int k)
+{
+    return k == 0 ? (uint8_t)f->stick_x : k == 1 ? (uint8_t)f->stick_y : f->rx;
+}
+
+/* A person this seat does not have reads as 0. */
+static void rb_x_set(RNetRbFrame *f, int slot, int k, uint8_t v)
+{
+    if (!rb_has_x(k, slot)) v = 0;
+    if (k == 0) f->stick_x = (int8_t)v;
+    else if (k == 1) f->stick_y = (int8_t)v;
+    else f->rx = v;
+}
+
 static void h_decode(void *ctx, int slot, const RNetInputSample *in, RNetRbFrame *out)
 {
-    (void)ctx; (void)slot;
+    static const int byte_of[GENESIS_NETPLAY_EXTRA_MAX] = { 2, 3, 1 };
+    (void)ctx;
     out->buttons = (uint16_t)((in->bytes[0] | ((uint16_t)in->bytes[1] << 8)) & RB_PAD_MASK);
+    if (rb_has_x(2, slot)) out->buttons &= 0x00FFu;
+    out->stick_x = out->stick_y = 0;
+    out->rx = 0;
+    for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++) {
+        int b = byte_of[k];
+        /* byte 1's low nibble is person 0's X/Y/Z/Mode, not a stray */
+        unsigned raw = in->size > b ? in->bytes[b] & (k == 2 && !rb_has_x(2, slot) ? 0xF0u : 0xFFu) : 0;
+        if (in->size > b) rb_x_set(out, slot, k, in->bytes[b]);
+        if (raw && !rb_has_x(k, slot) && !in->absent) {
+            static int dbg = -1, said[RB_MAX_SLOTS][GENESIS_NETPLAY_EXTRA_MAX];
+            if (dbg < 0) dbg = getenv("GENESIS_NET_DEBUG_STAGE") != NULL;
+            if (dbg && slot >= 0 && slot < RB_MAX_SLOTS && !said[slot][k]++)
+                fprintf(stderr, "[stray] slot=%d byte%d=%02x dropped (no person %d there)\n", slot, b,
+                        (unsigned)in->bytes[b], k + 1);
+        }
+    }
     /* A seat the occupancy schedule dropped (recomp-net OCC_EVENT): the row is
      * zero, flagged, so it differs from every human row and the sim sees it. */
-    if (in->absent) out->buttons = (uint16_t)(RNET_RB_ROW_ABSENT);
-    out->stick_x = 0;
-    out->stick_y = 0;
+    if (in->absent) {
+        out->buttons = (uint16_t)(RNET_RB_ROW_ABSENT);
+        out->stick_x = out->stick_y = 0;
+        out->rx = 0;
+    }
     out->analog = 0;
 }
 
 static void h_sanitize(void *ctx, int slot, RNetRbFrame *f)
 {
-    (void)ctx; (void)slot;
+    (void)ctx;
     if (f->buttons == RB_PSX_NEUTRAL) f->buttons = 0;   /* foreign neutral -> ours */
-    f->buttons &= (uint16_t)(RB_PAD_MASK | RNET_RB_ROW_ABSENT);   /* keeps the dropped-seat flag */
-    f->stick_x = 0;
-    f->stick_y = 0;
+    f->buttons &= (uint16_t)((rb_has_x(2, slot) ? 0x00FFu : RB_PAD_MASK) | RNET_RB_ROW_ABSENT);   /* keeps the dropped-seat flag */
+    if (f->buttons & RNET_RB_ROW_ABSENT) {
+        f->stick_x = f->stick_y = 0;
+        f->rx = 0;
+    } else {
+        /* keeps the extra pads of the people this seat has */
+        for (int k = 0; k < GENESIS_NETPLAY_EXTRA_MAX; k++) rb_x_set(f, slot, k, rb_x_get(f, k));
+    }
     f->analog = 0;
 }
 
@@ -549,6 +610,11 @@ int genesis_netplay_rb_start(void)
             /* A substituted row keeps the d-pad, releases A/B/C/START/XYZ/MODE:
              * repeating a press would repeat a shot, pass or check. */
             cfg.auth_hold_mask = 0x000Fu;
+            /* ...and so do the extra pads (stick_x / stick_y / rx): their d-pad
+             * is held, their buttons released, exactly as for the first. */
+            cfg.auth_hold_stick_x_mask = 0x0Fu;
+            cfg.auth_hold_stick_y_mask = 0x0Fu;
+            cfg.auth_hold_rx_mask = 0x0Fu;
             /* Per-seat input delay: picked from this seat's link unless
              * GENESIS_NET_DELAY pins it. */
             {

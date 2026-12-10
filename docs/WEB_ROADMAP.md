@@ -7,8 +7,11 @@ the authority-sealed netcode (wire v9, [HOST_AUTHORITY_PLAN.md](HOST_AUTHORITY_P
 WASM build with the game fiber under Asyncify ([WEB_BUILD.md](WEB_BUILD.md)), rooms over the lobby
 server's WebSocket relay behind TLS, server-hosted rooms (a headless authority per room, with a CPU
 and memory budget for running matches), smooth play ([SMOOTH_PLAY_PLAN.md](SMOOTH_PLAY_PLAN.md)),
-and roster sets ([ROSTER_SETS.md](ROSTER_SETS.md)). Not done: WebRTC between players (every room
-goes through the relay) and a threaded build. The rest of this file is the original plan.
+and roster sets ([ROSTER_SETS.md](ROSTER_SETS.md)). Since then (2026-12-09/10): direct WebRTC
+connections in player-hosted rooms ([W2_DIRECT_PLAN.md](W2_DIRECT_PLAN.md), beta), Classic 2 vs 2
+([CLASSIC_2V2_PLAN.md](CLASSIC_2V2_PLAN.md)) and up to four people per computer
+([LOCAL_PLAYERS_4_PLAN.md](LOCAL_PLAYERS_4_PLAN.md)). Not done: a threaded build.
+The rest of this file is the original plan.
 
 **Goal:** open a link, pick your ROM once, join a room, and play everything the desktop build
 plays today. That includes Position lock 4v4 and 6v6 with up to 12 humans and CPU fill. No login.

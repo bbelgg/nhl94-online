@@ -106,6 +106,14 @@
  * keyboard G or a controller's left-stick click (L3, without Back) switches
  * every view between following its player and following the puck (the
  * orientation stays the team's). NHL94_VIEW_FOLLOW=puck starts in puck mode.
+ *
+ * SHARED VIEW (docs/LOCAL_PLAYERS_4_PLAN.md). With two or more people at this
+ * computer (genesis_local_people) the one view is shared: it follows the puck
+ * with person 0's team always attacking up, at the usual zoom (the zoom hotkey
+ * works, the camera hotkey does nothing). The game's pad stars (PadControlBits
+ * / PadControlBits34: four pad objects, one nibble each) go under every local
+ * person's player; the other team's d-pad is turned in nhl94_seats.c
+ * (nhl94_local_pad_filter). One person: nothing here changes.
  */
 #include "nhl94_view.h"
 #include "nhl94_ram.h"
@@ -119,6 +127,7 @@
 
 #include "genesis_runtime.h"
 #include "multiview.h"
+#include "local_people.h"
 #include "nhl94_seats.h"
 #include "nhl94_tags.h"
 #include "video/genesis_dac.h"
@@ -208,7 +217,7 @@ static uint32_t  s_round_tick;   /* tick the round's picture belongs to (multivi
 /* What apply_view put in the clone, re-applied every time the game reaches
  * setvideo again inside the same view's speculative ticks (see hook). */
 static int       s_app_hpos, s_app_vpos, s_app_flip;
-static uint16_t  s_app_pcb;
+static uint16_t  s_app_pcb, s_app_pcb34;
 static int       s_trace = -1;
 static int       s_lookahead = 16;
 static int       s_dma_redraw;
@@ -232,6 +241,7 @@ static int       s_zoom_setting;  /* launcher "View zoom", quarter steps; 0 = de
 static int       s_extra_rows;    /* zoom: extra rows per side (B2) */
 static int       s_seatview;     /* the one view follows this process's seat */
 static int       s_follow_puck;  /* host toggle: views follow the puck */
+static int       s_shared;       /* two or more people here, the one seat view is shared (this frame) */
 static uint16_t  s_revtbl[0x400];
 static int       s_revtbl_ok;
 
@@ -242,6 +252,9 @@ static const ViewCfg s_default_cfg[] = {
     { 0, NHL94_POS_C, 0 }, { 1, NHL94_POS_C, 0 },
     { 0, NHL94_POS_RD, 0 }, { 1, NHL94_POS_RD, 0 },
 };
+
+/* Views follow the puck: the host toggle, or always in the shared view. */
+static int follow_puck(void) { return s_follow_puck || s_shared; }
 
 static int parse_role(const char *s, size_t n)
 {
@@ -364,7 +377,7 @@ static void load_config(void)
         fprintf(stderr, "nhl94_view: views off (NHL94_VIEW=off)\n");
     else if (s_seatview)
         fprintf(stderr, "nhl94_view: 1 view: own seat (local seat %d), toggle player/puck: G or L3\n",
-                nhl94_seats_local_seat());
+                nhl94_view_local_seat());
     else if (!s_listed && !getenv("GENESIS_VIEWS"))
         /* Nothing asked for views: the default list below is only what
          * GENESIS_VIEWS=n would show. Don't print it as if it were on. */
@@ -382,7 +395,7 @@ static void load_config(void)
         char lbl[32];
         snprintf(lbl, sizeof lbl, "%s %s", s_cfg[i].team ? "AWAY" : "HOME",
                  s_cfg[i].role == ROLE_PUCK ? "PUCK" : s_role_names[s_cfg[i].role]);
-        genesis_multiview_set_label(i, lbl);
+        genesis_multiview_set_label(i, s_seatview && s_cfg[i].role == ROLE_PUCK ? "" : lbl);
     }
 }
 
@@ -400,25 +413,103 @@ int nhl94_view_default_count(void)
     return s_listed ? s_ncfg : 0;
 }
 
+/* 1 while the seat view is the shared one: two or more people at this computer
+ * and the view is on (not NHL94_VIEW=off, no explicit list, not Classic). Also
+ * asked by the pad filter (nhl94_seats.c). */
+int nhl94_view_shared(void)
+{
+    load_config();
+    return s_seatview && nhl94_seats_count() > 0 && genesis_multiview_enabled() &&
+           genesis_local_people(NULL) >= 2;
+}
+
+/* The seat person 0 (the computer's owner) plays: what this process presents.
+ * Offline with several people (GENESIS_LOCAL_PORTS) it is theirs, else the
+ * single local seat (netplay local player / NHL94_LOCAL_SEAT). */
+int nhl94_view_local_seat(void)
+{
+    int pl[GENESIS_LOCAL_PEOPLE_MAX];
+    if (genesis_local_people(pl) >= 2) return pl[0];
+    return nhl94_seats_local_seat();
+}
+
+/* Every seat a person at this computer plays, bit k = seat k (name tags). One
+ * person: the local seat; none (a spectator): 0. */
+unsigned nhl94_view_local_mask(void)
+{
+    int pl[GENESIS_LOCAL_PEOPLE_MAX];
+    int n = genesis_local_people(pl);
+    unsigned m = 0;
+    if (n < 2) {
+        int s = nhl94_seats_local_seat();
+        return s >= 0 && s < NHL94_SEATS_MAX ? 1u << s : 0;
+    }
+    for (int j = 0; j < n; j++)
+        if (pl[j] >= 0 && pl[j] < NHL94_SEATS_MAX) m |= 1u << pl[j];
+    return m;
+}
+
+int nhl94_view_local_person(int seat)
+{
+    int pl[GENESIS_LOCAL_PEOPLE_MAX];
+    int n = genesis_local_people(pl);
+    for (int j = 0; n >= 2 && j < n; j++)
+        if (pl[j] == seat) return j;
+    return -1;
+}
+
+/* GameSpec.local_pad_filter (runner/game_spec.h): the shared view always shows
+ * person 0's team attacking up. remap_input (nhl94_seats.c) already makes "up"
+ * mean "toward the opponent's goal" for every human in every period, so person
+ * 0's team is right as it is. A local person on the OTHER team attacks down on
+ * that screen: his d-pad is turned 180 degrees here (U<->D, L<->R), as this
+ * computer reads it and before it is sent or used, exactly while remap_input
+ * would turn it for him (nhl94_seats_steering: the lock is on, not in the pause
+ * menu, a replay, a menu or the intermission). The simulation only ever sees the
+ * resulting buttons. Not applied when the shared view is off (NHL94_VIEW=off,
+ * explicit view lists) or in Classic / classic4 (no seat list, no lock). */
+uint16_t nhl94_local_pad_filter(int person, int player, uint16_t buttons)
+{
+    static int last[GENESIS_LOCAL_PEOPLE_MAX];   /* NHL94_VIEW_TRACE: log each switch */
+    int pl[GENESIS_LOCAL_PEOPLE_MAX], team0, team, turn = 0;
+    if (nhl94_view_shared()) {
+        genesis_local_people(pl);
+        turn = pl[0] >= 0 && player >= 0 && player < NHL94_SEATS_MAX &&
+               nhl94_seats_get(pl[0], &team0, NULL) && nhl94_seats_get(player, &team, NULL) && team != team0 &&
+               nhl94_seats_steering(player);
+    }
+    if (s_trace > 0 && person >= 0 && person < GENESIS_LOCAL_PEOPLE_MAX && last[person] != turn) {
+        last[person] = turn;
+        fprintf(stderr, "nhl94_view: t=%u person %d (player %d) d-pad %s (sflags=%04X sflags2=%04X)\n",
+                genesis_sim_tick_count(), person, player, turn ? "turned 180" : "as pressed",
+                glue_peek16(NHL94_SFLAGS), glue_peek16(NHL94_SFLAGS2));
+    }
+    if (!turn) return buttons;
+    /* GPAD_UP 1, DOWN 2, LEFT 4, RIGHT 8 */
+    uint16_t d = buttons & 0xFu;
+    return (uint16_t)((buttons & ~0xFu) | ((d & 1u) << 1) | ((d & 2u) >> 1) | ((d & 4u) << 1) | ((d & 8u) >> 1));
+}
+
 /* The seat-derived view's config this frame (the local seat can change when
  * a netplay session starts after the views were configured). */
 static void seat_cfg(void)
 {
     int team = 0, role = NHL94_POS_C;
-    int seat = nhl94_seats_local_seat();
+    int seat = nhl94_view_local_seat();   /* shared view: person 0's seat */
     ViewCfg c = { 0, ROLE_PUCK, 0 };              /* spectator: the puck */
     if (nhl94_seats_get(seat, &team, &role)) { c.team = team; c.role = role; c.useseat = 1; c.seat = seat; }
     s_cfg[0] = c;
 }
 
+/* The caption of each view ("HOME C"). None in the shared view or a seat view with no
+ * player of its own (a spectator); which of player and puck it follows is never shown. */
 static void set_labels(void)
 {
     for (int i = 0; i < s_ncfg; i++) {
         char lbl[40];
-        snprintf(lbl, sizeof lbl, "%s %s%s", s_cfg[i].team ? "AWAY" : "HOME",
-                 s_cfg[i].role == ROLE_PUCK ? "PUCK" : s_role_names[s_cfg[i].role],
-                 s_follow_puck && s_cfg[i].role != ROLE_PUCK ? " (PUCK)" : "");
-        genesis_multiview_set_label(i, lbl);
+        snprintf(lbl, sizeof lbl, "%s %s", s_cfg[i].team ? "AWAY" : "HOME",
+                 s_cfg[i].role == ROLE_PUCK ? "PUCK" : s_role_names[s_cfg[i].role]);
+        genesis_multiview_set_label(i, s_shared || (s_seatview && s_cfg[i].role == ROLE_PUCK) ? "" : lbl);
     }
 }
 
@@ -510,7 +601,7 @@ static void poll_follow_toggle(void)
 {
     static int prev = 1;   /* swallow a key held at start-up */
     int down = hotkey_down(&s_hk_camera);
-    if (down && !prev) {
+    if (down && !prev && !s_shared) {   /* shared view: always the puck, nothing to toggle */
         s_follow_puck = !s_follow_puck;
         fprintf(stderr, "nhl94_view: camera follows %s\n", s_follow_puck ? "the puck" : "the player");
         set_labels();
@@ -548,12 +639,14 @@ void nhl94_view_prepare(int view_index, void *user)
     (void)user;
     load_config();
     if (view_index == 0) {
+        int was_shared = s_shared;
+        s_shared = nhl94_view_shared();
         poll_follow_toggle();
         poll_zoom_toggle();
         if (s_seatview) {
             ViewCfg before = s_cfg[0];
             seat_cfg();
-            if (before.team != s_cfg[0].team || before.role != s_cfg[0].role) set_labels();
+            if (before.team != s_cfg[0].team || before.role != s_cfg[0].role || was_shared != s_shared) set_labels();
         }
     }
     s_cur = view_index;
@@ -1155,7 +1248,8 @@ static void frame_camera(ViewState *st, const ViewCfg *c, const ViewCfg *follow,
  * closes over 4-6 frames (decay 0.6). Only the picture: the offset is
  * written into the discarded clone after this frame's logic (setvideo,
  * pad stars and name tags all follow it), the simulation never sees it.
- * Not for the view's own player (own input is never mispredicted); the
+ * Not for the view's own player(s) (own input is never mispredicted: every
+ * person at this computer in the shared view); the
  * puck follows a smoothed skater only while it moves with him (carried),
  * otherwise a corrected puck jumps (a sliding puck reads worse). A jump
  * past CORRECT_MAX px (faceoff placement, line change) is shown as is. */
@@ -1201,8 +1295,9 @@ static void corr_reset(ViewState *st)
 }
 
 /* Called from apply_view (first hook hit of a round), after the camera, before
- * the mirror: positions are the world's. own = the view's player, or -1. */
-static void corr_apply(ViewState *st, int own)
+ * the mirror: positions are the world's. own = bit i for each object that is
+ * the view's own player (several in the shared view), 0 = none. */
+static void corr_apply(ViewState *st, unsigned own)
 {
     enum { N = 12, PUCK = NHL94_SC_PUCK, SHADOW = NHL94_SC_PUCK_SHADOW };
     if (!s_correct) return;
@@ -1245,7 +1340,7 @@ static void corr_apply(ViewState *st, int own)
             any = 1;
             if (s_corr_trace > 1)
                 fprintf(stderr, "nhl94_view: correction t=%u obj=%d e=(%.1f,%.1f)%s\n", tick, i, ex[i], ey[i],
-                        i == own ? " own" : i == PUCK ? " puck" : "");
+                        own >> i & 1u ? " own" : i == PUCK ? " puck" : "");
         }
         if (any) s_cs.corr_rounds++;
     }
@@ -1270,7 +1365,7 @@ static void corr_apply(ViewState *st, int own)
             if (keep < 0) keep = 0;
             st->offx[i] *= keep / m; st->offy[i] *= keep / m;
         }
-        if (i == own) { st->offx[i] = st->offy[i] = 0; continue; }
+        if (own >> i & 1u) { st->offx[i] = st->offy[i] = 0; continue; }
         if (ex[i] != 0 || ey[i] != 0) {
             double e = sqrt(ex[i] * ex[i] + ey[i] * ey[i]);
             s_cs.corrected_obj++; s_cs.sum_e += e; if (e > s_cs.max_e) s_cs.max_e = e;
@@ -1283,7 +1378,7 @@ static void corr_apply(ViewState *st, int own)
     if (ex[PUCK] != 0 || ey[PUCK] != 0) {
         st->puck_att = -1;
         for (int i = 0; i < N; i++) {
-            if (i == own) continue;
+            if (own >> i & 1u) continue;
             double dx = tx[i] - tx[PUCK], dy = ty[i] - ty[PUCK];
             if (fabs(ex[i] - ex[PUCK]) < 2 && fabs(ey[i] - ey[PUCK]) < 2 && dx * dx + dy * dy < 24 * 24)
                 st->puck_att = i;
@@ -1306,7 +1401,7 @@ static void corr_apply(ViewState *st, int own)
         for (int i = 0; i < N; i++) {
             double tvx = tx[i] - st->lastx[i], tvy = ty[i] - st->lasty[i];
             double dvx = tvx + lround(st->offx[i]) - lround(pox_[i]), dvy = tvy + lround(st->offy[i]) - lround(poy_[i]);
-            if (ok && st->dv_ok && i != own && rds16(NHL94_SC_ADDR(i) + NHL94_OFF_ZPOS) >= 0) {
+            if (ok && st->dv_ok && !(own >> i & 1u) && rds16(NHL94_SC_ADDR(i) + NHL94_OFF_ZPOS) >= 0) {
                 s_cs.measured++;
                 if (hypot(tvx - st->tvx[i], tvy - st->tvy[i]) > 3) s_cs.jerk_true++;
                 if (hypot(dvx - st->dvx[i], dvy - st->dvy[i]) > 3) s_cs.jerk_drawn++;
@@ -1352,7 +1447,7 @@ static int apply_view(int k)
     }
     int fell_back = 0;
     ViewCfg follow = *c;
-    if (s_follow_puck) follow.role = ROLE_PUCK;   /* toggle: same team orientation */
+    if (follow_puck()) follow.role = ROLE_PUCK;   /* toggle / shared view: same team orientation */
     int sc = find_target(&follow, &fell_back);
     if (fell_back && !st->fallback && st->fallback_logs++ < 8)
         fprintf(stderr, "nhl94_view: view %d (%s:%s) not on the ice -- following the puck\n", k,
@@ -1368,13 +1463,23 @@ static int apply_view(int k)
     s_extra_rows = zoom_rows(view_zoom());
     if (s_extra_rows && !set_tall_planes()) s_extra_rows = 0;
     frame_camera(st, c, &follow, sc, flip, sgn, &hpos, &vpos);
+    unsigned pads_obj[GENESIS_LOCAL_PEOPLE_MAX] = { 0xF, 0xF, 0xF, 0xF };   /* shared view: each person's object, $F none */
     {
         int own_fb = 0, own = -1;
-        if (c->role != ROLE_PUCK) {
-            own = s_follow_puck ? find_target(c, &own_fb) : sc;
-            if (s_follow_puck ? own_fb : fell_back) own = -1;
+        unsigned own_mask = 0;
+        if (s_shared) {
+            /* every local person's player is "own": his input is never mispredicted here */
+            int pl[GENESIS_LOCAL_PEOPLE_MAX], n = genesis_local_people(pl);
+            for (int j = 0; j < n; j++) {
+                int o = nhl94_seats_control_object(pl[j]);
+                if (o >= 0 && o < 12) { pads_obj[j] = (unsigned)o; own_mask |= 1u << o; }
+            }
+        } else if (c->role != ROLE_PUCK) {
+            own = follow_puck() ? find_target(c, &own_fb) : sc;
+            if (follow_puck() ? own_fb : fell_back) own = -1;
+            if (own >= 0) own_mask = 1u << own;
         }
-        corr_apply(st, own);
+        corr_apply(st, own_mask);
     }
     if (flip && !load_reverse_rink_tiles()) {
         static int warned;
@@ -1387,13 +1492,26 @@ static int apply_view(int k)
      * PadControlBits nibble [7:4]. Pure presentation: nothing in the logic
      * reads the nibble for the star, and the logic of this frame has
      * already run. Pad 2's star is hidden so only the view's player is
-     * marked; the puck-carrier nibble [3:0] is left as the game set it. */
+     * marked; the puck-carrier nibble [3:0] is left as the game set it.
+     * Shared view: the game draws four pad stars, nibble [7:4] and [11:8] of
+     * PadControlBits (pads 1, 2) and of PadControlBits34 (pads 3, 4), each
+     * under the player number in it, so person j's star goes in pad j's nibble
+     * whatever logical player he plays (players 4 and up too); unused ones are
+     * hidden ($F). */
     if (s_marker) {
         uint16_t pcb = rd16(NHL94_PADCONTROLBITS);
+        if (s_shared) {
+            uint16_t pcb34 = rd16(NHL94_PADCONTROLBITS34);
+            pcb = (uint16_t)((pcb & 0xF00Fu) | (pads_obj[0] << 4) | (pads_obj[1] << 8));
+            pcb34 = (uint16_t)((pcb34 & 0xF00Fu) | (pads_obj[2] << 4) | (pads_obj[3] << 8));
+            wr16(NHL94_PADCONTROLBITS34, pcb34);
+            wr16(NHL94_PADCONTROLBITS, pcb);
+        } else {
         int marked = sc;
-        if (s_follow_puck && c->role != ROLE_PUCK) marked = find_target(c, &fell_back);
+        if (follow_puck() && c->role != ROLE_PUCK) marked = find_target(c, &fell_back);
         unsigned nib = (c->role != ROLE_PUCK && !fell_back) ? (unsigned)marked : 0xFu;
         wr16(NHL94_PADCONTROLBITS, (uint16_t)((pcb & 0xF00Fu) | 0x0F00u | (nib << 4)));
+        }
     }
     wr16(NHL94_HPOS, (uint16_t)hpos);
     wr16(NHL94_VPOS, (uint16_t)vpos);
@@ -1402,6 +1520,7 @@ static int apply_view(int k)
     if (s_extra_cols) blank_plane_a_margins();
     s_app_hpos = hpos; s_app_vpos = vpos; s_app_flip = flip;
     s_app_pcb = rd16(NHL94_PADCONTROLBITS);
+    s_app_pcb34 = rd16(NHL94_PADCONTROLBITS34);
     if (s_trace)
         fprintf(stderr, "nhl94_view: v%d sc=%d%s flip=%d cam=(%d,%d) gmode=%04X\n", k, sc,
                 fell_back ? "(fallback)" : "", flip, hpos, vpos, gmode);
@@ -1411,9 +1530,10 @@ static int apply_view(int k)
 /* setffo appends the pad stars after every player, net and puck sprite,
  * i.e. at the lowest sprite priority, so a goalie's star is hidden behind
  * his net. With the list complete (setvideo's `bset #dfok`), move the
- * sprites of pad object 1 (the view's marker: tiles VRchar.. up to the next
- * pad's VRchar) to the head of the link list. Satt is a sequentially linked
- * array (link = index+1, last 0), so it is re-linked in the new order. */
+ * sprites of the marker pad objects (pad object 1, the view's marker, or in the
+ * shared view the pads 1..4 = objects 1, 2, 4, 5: tiles VRchar.. up to the
+ * next pad's VRchar) to the head of the link list. Satt is a sequentially
+ * linked array (link = index+1, last 0), so it is re-linked in the new order. */
 #define PADS        0xFFBDB4u   /* pads: 7 ffo objects of ffosize ($1C) */
 #define FFOSIZE     0x1Cu
 #define SATT_MAX    80
@@ -1421,10 +1541,16 @@ static void marker_to_front(void)
 {
     unsigned words = rd16(NHL94_SATTSIZE), n = words / 4u;
     if (n < 2 || n > SATT_MAX) return;
-    unsigned lo = rd16(PADS + FFOSIZE + NHL94_OFF_VRCHAR) & 0x7FFu, hi = lo + 64u;
-    for (unsigned p = 0; p < 7; p++) {
-        unsigned v = rd16(PADS + p * FFOSIZE + NHL94_OFF_VRCHAR) & 0x7FFu;
-        if (p != 1 && v > lo && v < hi) hi = v;
+    static const unsigned shared_pads[4] = { 1, 2, 4, 5 };
+    unsigned lo[4], hi[4], nm = s_shared ? 4u : 1u;
+    for (unsigned m = 0; m < nm; m++) {
+        unsigned mp = s_shared ? shared_pads[m] : 1u;
+        lo[m] = rd16(PADS + mp * FFOSIZE + NHL94_OFF_VRCHAR) & 0x7FFu;
+        hi[m] = lo[m] + 64u;
+        for (unsigned p = 0; p < 7; p++) {
+            unsigned v = rd16(PADS + p * FFOSIZE + NHL94_OFF_VRCHAR) & 0x7FFu;
+            if (p != mp && v > lo[m] && v < hi[m]) hi[m] = v;
+        }
     }
     uint8_t sp[SATT_MAX][8], out[SATT_MAX][8];
     for (unsigned i = 0; i < n; i++)
@@ -1433,7 +1559,8 @@ static void marker_to_front(void)
     for (int pass = 0; pass < 2; pass++)
         for (unsigned i = 0; i < n; i++) {
             unsigned tile = (((unsigned)sp[i][4] << 8) | sp[i][5]) & 0x7FFu;
-            int mine = tile >= lo && tile < hi;
+            int mine = 0;
+            for (unsigned m = 0; m < nm; m++) mine |= tile >= lo[m] && tile < hi[m];
             if (mine == (pass == 0)) memcpy(out[m++], sp[i], 8);
         }
     for (unsigned i = 0; i < n; i++) {
@@ -1662,7 +1789,10 @@ int nhl94_view_instruction_hook(uint32_t pc)
              * plane redraw; the world mirror stays applied from the first hit
              * (applying it again would undo it). */
             if (s_changed) {
-                if (s_marker) wr16(NHL94_PADCONTROLBITS, s_app_pcb);
+                if (s_marker) {
+                    wr16(NHL94_PADCONTROLBITS, s_app_pcb);
+                    if (s_shared) wr16(NHL94_PADCONTROLBITS34, s_app_pcb34);
+                }
                 wr16(NHL94_HPOS, (uint16_t)s_app_hpos);
                 wr16(NHL94_VPOS, (uint16_t)s_app_vpos);
                 if (s_dma_redraw) wr16(NHL94_OLDROW, OLDROW_REDRAW);

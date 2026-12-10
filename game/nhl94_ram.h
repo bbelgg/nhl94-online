@@ -322,6 +322,7 @@
 #define NHL94_LJ3            0xFFBEF2u  /* lj4 = +2 */
 #define NHL94_BHOLDTIMER34   0xFFBF08u
 #define NHL94_PADWORD3       0xFFBF0Au  /* padword4 = +2 */
+#define NHL94_AHOLDTIMER     0xFFD41Eu  /* u8 x2 A-hold timers pad 1 / pad 2 (aholdtimer34 +2) */
 #define NHL94_AHOLDTIMER34   0xFFD420u
 #define NHL94_ROM_UPD_T1     0x00AD42u  /* updateplayers .t1: cmp.w #$B,d6 (pads 3/4 next; d6 = SCnum) */
 #define NHL94_ROM_UPD_T1CONT 0x00AE7Cu  /* updateplayers .t1cont: pads done */
@@ -340,6 +341,19 @@
 #define NHL94_PS_LATCH_GOALIE  (NHL94_DROP_BLOCK + 0x05) /* u8 defending goalie's seat + 1, 0 none */
 #define NHL94_PS_LATCH_KEY     (NHL94_DROP_BLOCK + 0x06) /* u16 attempt identity (team, shooter object, shootout
                                                              round) with bit 0 set; 0 = nothing latched */
+/* Classic 2v2 ("classic4", nhl94_seats.c, docs/CLASSIC_2V2_PLAN.md). Guest RAM in the same never-written
+ * area, $FFE310..$FFE31F (everything the sim reads lives here, so snapshots / digests / rollback cover it): */
+#define NHL94_C4_PADSEAT     0xFFE310u  /* u8[4] who sits on pad p (p = 0..3 = pads 1..4): seat + 1, $FF nobody,
+                                           0 = not set yet (default pad p <- seat p). Written at a stoppage and
+                                           cleared at a game boundary (GameSetUp / GameOver hooks). */
+#define NHL94_C4_ADM         0xFFE314u  /* u16 bit k = seat k is admitted (human AND took its pad at a whistle);
+                                           0 = no map in force (menus, the pre-first-faceoff scoreboard) */
+#define NHL94_ROM_DETECT4WAY 0x0F6D5Eu  /* fourway94.asm Detect4WayPlay (called from Begin) */
+#define NHL94_ROM_GAMESETUP  0x0F739Eu  /* optsetup94.asm GameSetUp entry (Opening2; once per setup screen) */
+#define NHL94_ROM_GAMEOVER   0x0172C8u  /* setup94.asm GameOver entry (PeriodOver_sp, gsp = 4; once per game) */
+#define NHL94_OPTNOP_FOUR    6u         /* OptNOP value "Four" in the regular / shootout list ($FFD04A) */
+#define NHL94_OPTNOP_FOUR_PO 10u        /* "Four" in the playoff list (7..11 = $B - pojoy, pojoy 1) */
+#define NHL94_OPT_PLAYERS_OFS 0x02      /* d7 of the Players row (OptNOP - OptPlayMode) */
 #define NHL94_PAUSEPAD       0xFFC316u  /* u16 pausepad: 0 = pad 1 or 2 (sfpj), 3 / 4 = pad 3 / 4 [S] */
 #define NHL94_SFLAGS_PAUSEJ_W 0x0200    /* sfpj (sflags bit 1): the pausing controller is pad 2 [S] */
 #define NHL94_DROP_PAUSE_FRAMES 300     /* orphaned pause menu: resume after this many game frames */

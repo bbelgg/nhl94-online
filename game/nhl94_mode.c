@@ -3,6 +3,9 @@
  *
  *   Classic        the cartridge: a pad's player switches to the best
  *                  skater (B, passes, loose pucks).
+ *   Classic, 4 pads  the cartridge's own four-player game (EA 4 Way Play): up to
+ *                  two humans a team, each switching to the skater nearest the
+ *                  puck; seats = pads 1-4 (nhl94_seats.c "classic4").
  *   Position lock  each human controls ONE position for the whole game
  *                  (nhl94_seats.c, docs/PLAYER_LOCK.md); seat 1..12 roles
  *                  (12 = 6v6, goalies included).
@@ -51,7 +54,9 @@
                                                (a new option goes BEFORE the seats and bumps OPT_SEAT0: the seat
                                                options are addressed through it, p_option's `i -= OPT_SEAT0 - 1`) */
 #define NOPTS (OPT_SEAT0 + SEATS)
-static int  s_lock;                         /* 0 Classic, 1 Position lock */
+static int  s_lock;                         /* 1 Position lock */
+static int  s_c4;                           /* 1 Classic, 4 pads (classic4: two humans a team, cartridge control);
+                                               mutually exclusive with s_lock, both 0 = Classic */
 static int  s_format = NHL94_FORMAT_6V6;    /* 6v6 / 4v4 */
 static int  s_smooth = 1;                   /* Smooth play (CPU headroom in play), on by default */
 static char s_seat[SEATS][16] = { "home:C", "away:C", "none", "none", "none", "none",
@@ -148,7 +153,7 @@ static void apply(void)
     char list[160];
     seat_list(list, sizeof list);
     nhl94_format_set_launcher(s_format);    /* before the seats: their roles depend on it */
-    nhl94_seats_set_launcher(s_lock && list[0] ? list : "");
+    nhl94_seats_set_launcher(s_lock && list[0] ? list : s_c4 ? "classic4" : "");
 }
 
 static const char *zoom_value(void)
@@ -167,7 +172,7 @@ static int save(void)
     FILE *f = fopen(s_file, "wb");
     if (!f) { snprintf(s_error, sizeof s_error, "cannot write %s", s_file); return 0; }
     fprintf(f, "# NHL 94 control mode (launcher: Mods > Control mode).\n"
-               "# mode = classic | lock; seatN = home|away:G|LD|RD|LW|C|RW or none\n"
+               "# mode = classic | classic4 | lock; seatN = home|away:G|LD|RD|LW|C|RW or none\n"
                "# nametags = on | off (name tags above the human-controlled players)\n"
                "# callicon = on | off (ring + ! for a teammate calling for the puck; needs name tags)\n"
                "# viewzoom = 1 | 1.25 | 1.5 | 2 (position lock's own view; display only)\n"
@@ -175,7 +180,7 @@ static int save(void)
                "# smooth = on | off (on: no slowdown frames in busy play; off: original timing)\n"
                "# camera_key / zoom_key = SDL scancode (0 none); camera_pad / zoom_pad = button:N | axis:N:+ | axis:N:- | none\n"
                "[control]\nmode = %s\nnametags = %s\ncallicon = %s\nviewzoom = %s\nformat = %s\nsmooth = %s\n",
-            s_lock ? "lock" : "classic", nhl94_tags_setting() ? "on" : "off",
+            s_lock ? "lock" : s_c4 ? "classic4" : "classic", nhl94_tags_setting() ? "on" : "off",
             nhl94_tags_callicon_setting() ? "on" : "off", zoom_value(), nhl94_format_name(s_format),
             s_smooth ? "on" : "off");
     for (int i = 0; i < SEATS; i++) fprintf(f, "seat%d = %s\n", i + 1, s_seat[i]);
@@ -201,7 +206,7 @@ void nhl94_mode_load(const char *settings_ini)
         while (fgets(line, sizeof line, f)) {
             char key[32], val[64];
             if (sscanf(line, " %31[a-z0-9_] = %63s", key, val) != 2) continue;
-            if (!strcmp(key, "mode")) s_lock = !strcmp(val, "lock");
+            if (!strcmp(key, "mode")) { s_lock = !strcmp(val, "lock"); s_c4 = !strcmp(val, "classic4"); }
             else if (!strcmp(key, "nametags")) nhl94_tags_set_setting(strcmp(val, "off") && strcmp(val, "0"));
             else if (!strcmp(key, "callicon")) nhl94_tags_set_callicon(strcmp(val, "off") && strcmp(val, "0"));
             else if (!strcmp(key, "viewzoom") && zoom_parse(val) > 0) nhl94_view_set_zoom_setting(zoom_parse(val));
@@ -222,8 +227,13 @@ void nhl94_mode_load(const char *settings_ini)
                 fprintf(stderr, "nhl94_mode: seat%d = %s is already seat %d -- none\n", i + 1, s_seat[i], j + 1);
                 snprintf(s_seat[i], sizeof s_seat[0], "none");
             }
+    if (s_c4 && s_format == NHL94_FORMAT_4V4) {   /* a hand-edited file: classic4 is 6v6 only, as the session would fall back */
+        fprintf(stderr, "nhl94_mode: mode = classic4 needs the 6v6 format (format = 4v4) -- Classic\n");
+        s_c4 = 0;
+    }
     scrub_seats();
-    fprintf(stderr, "nhl94_mode: launcher Control mode = %s, format %s (%s)\n", s_lock ? "Position lock" : "Classic",
+    fprintf(stderr, "nhl94_mode: launcher Control mode = %s, format %s (%s)\n",
+            s_lock ? "Position lock" : s_c4 ? "Classic, 4 pads" : "Classic",
             nhl94_format_name(s_format), f ? s_file : "no nhl94-control.ini yet, default");
     apply();
     nhl94_builds_announce();     /* the lobby member data: our picks, for the host's session image */
@@ -258,6 +268,8 @@ static void status(char *out, size_t cap)
         snprintf(out, cap, "Position lock: full 4v4, 8 seats (seat 1 = you offline, the host online)");
     else if (s_lock) snprintf(out, cap, "Position lock, %d seat%s: %s (seat 1 = you offline, the host online)",
                               n, n == 1 ? "" : "s", list);
+    else if (s_c4) snprintf(out, cap, "Classic, 4 pads: two humans a team, cartridge control (seat 1-4 = pad 1-4; "
+                                      "home = pads 1 + 3, away = pads 2 + 4; 6v6 only)");
     else snprintf(out, cap, "Classic: control switches to the best player");
     size_t l = strlen(out);
     snprintf(out + l, cap - l, " | %s", s_format == NHL94_FORMAT_4V4 ? "4v4 (G, C, LW, LD)" : "6v6");
@@ -296,7 +308,8 @@ static int p_feature(void *ctx, int i, RecompLauncherCModFeature *out)
     CPY(out->package_version, "1"); CPY(out->name, "Control mode"); CPY(out->group, "Gameplay");
     CPY(out->description,
         "Classic: the original cartridge - your control switches to the best player (B, passes, "
-        "loose pucks). Position lock: every human plays ONE position all game (seat 1 = you offline / "
+        "loose pucks). Classic, 4 pads: the cartridge's four-player game, up to two humans a team "
+        "(seats 1-4 = pads 1-4: home = 1 + 3, away = 2 + 4; empty seats are CPU). Position lock: every human plays ONE position all game (seat 1 = you offline / "
         "the room host, seat 2 = the first guest...), up to 12 seats = 6v6 with goalies; the AI plays "
         "the rest; B calls for a pass. Format 4v4: goalie, centre, left wing and left D per team. "
         "Online the host's mode and format are used for every player.");
@@ -316,9 +329,10 @@ static int p_option(void *ctx, const char *pkg, const char *feat, int i, RecompL
     out->type = RECOMP_MOD_OPTION_CHOICE; out->step = 1;
     if (i == 0) {
         CPY(out->id, "mode"); CPY(out->label, "Mode");
-        CPY(out->description, "Classic = cartridge control. Position lock = one position per human.");
-        CPY(out->value, s_lock ? "lock" : "classic"); CPY(out->default_value, "classic");
-        out->choice_count = 2;
+        CPY(out->description, "Classic = cartridge control. Classic, 4 pads = the cartridge's four-player game "
+                              "(two humans a team, 6v6). Position lock = one position per human.");
+        CPY(out->value, s_lock ? "lock" : s_c4 ? "classic4" : "classic"); CPY(out->default_value, "classic");
+        out->choice_count = 3;
         return 1;
     }
     if (i == OPT_FORMAT) {
@@ -406,9 +420,9 @@ static int p_choice(void *ctx, const char *pkg, const char *feat, const char *op
     if (!out || !opt || i < 0) return 0;
     memset(out, 0, sizeof *out);
     if (!strcmp(opt, "mode")) {
-        if (i > 1) return 0;
-        CPY(out->value, i ? "lock" : "classic");
-        CPY(out->label, i ? "Position lock" : "Classic (cartridge)");
+        if (i > 2) return 0;
+        CPY(out->value, i == 2 ? "lock" : i ? "classic4" : "classic");
+        CPY(out->label, i == 2 ? "Position lock" : i ? "Classic, 4 pads" : "Classic (cartridge)");
         return 1;
     }
     if (!strcmp(opt, "format")) {
@@ -463,12 +477,15 @@ static int p_set(void *ctx, const char *pkg, const char *feat, const char *opt, 
     s_error[0] = 0;
     if (!opt || !val) return 0;
     if (!strcmp(opt, "mode")) {
-        if (strcmp(val, "lock") && strcmp(val, "classic")) return 0;
+        if (strcmp(val, "lock") && strcmp(val, "classic") && strcmp(val, "classic4")) return 0;
         s_lock = !strcmp(val, "lock");
+        s_c4 = !strcmp(val, "classic4");
+        if (s_c4) s_format = NHL94_FORMAT_6V6;      /* four pads is a 6v6 mode (as the presets set the format) */
     } else if (!strcmp(opt, "format")) {
         int f = nhl94_format_parse(val);
         if (!f) return 0;
         s_format = f;
+        if (s_c4 && f == NHL94_FORMAT_4V4) s_c4 = 0;   /* 4v4 has no four-pad mode: back to Classic (the Mode row shows it) */
         scrub_seats();
     } else if (!strcmp(opt, "preset")) {
         const char *const *p = !strcmp(val, "6v6") ? k_preset_6v6 : !strcmp(val, "4v4") ? k_preset_4v4
@@ -477,6 +494,7 @@ static int p_set(void *ctx, const char *pkg, const char *feat, const char *opt, 
         if (p) {                                /* a preset is a Position-lock seat list */
             for (int j = 0; j < SEATS; j++) snprintf(s_seat[j], sizeof s_seat[0], "%s", p[j]);
             s_lock = 1;
+            s_c4 = 0;
             if (p == k_preset_4v4) s_format = NHL94_FORMAT_4V4;     /* Full 4v4 is the 4v4 format */
             else if (p == k_preset_6v6) s_format = NHL94_FORMAT_6V6;
         }

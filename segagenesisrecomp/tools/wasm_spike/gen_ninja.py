@@ -104,11 +104,13 @@ else:  # play: main() is started by the page (callMain) once the ROM is in MEMFS
             ' -sEXPORTED_RUNTIME_METHODS=callMain,FS,ccall,addRunDependency,removeRunDependency'
             f' --pre-js {SRC}/web/play_pre.js'); out = 'nhl94play.js'
 if netplay:
-    link += ' -lwebsocket.js'
+    # rnet_dc.js: the JS half of the browser DataChannel links (rnet_dc.c, W2 direct)
+    link += ' -lwebsocket.js --js-library ' + ENG + '/external/recomp-net/src/relay/rnet_dc.js'
 link += ' ' + os.environ.get('LINKFLAGS', '')
 # The analysis link: same objects, same optimisation (Emscripten's wasm-opt inlines
 # BEFORE the Asyncify pass, so the list must name post-inlining functions), no Asyncify.
-analysis_link = base_link + ' -sASYNCIFY=0 --profiling-funcs -sENVIRONMENT=node' + (' -lwebsocket.js' if netplay else '')
+analysis_link = base_link + ' -sASYNCIFY=0 --profiling-funcs -sENVIRONMENT=node' + (
+    ' -lwebsocket.js --js-library ' + ENG + '/external/recomp-net/src/relay/rnet_dc.js' if netplay else '')
 import shutil
 emcc = shutil.which('emcc')
 binaryen_bin = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(emcc))), 'bin') if emcc else ''

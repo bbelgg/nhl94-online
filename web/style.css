@@ -1,6 +1,7 @@
 :root {
   color-scheme: light dark;
   --bg: #0f1720; --fg: #e8edf2; --muted: #93a1b0; --card: #18222e; --line: #2a3645;
+  --p1: #4a86f0; --p2: #e0559a; --p3: #3fae5a; --p4: #dcb92f;   /* a person's star and name tag in the game */
   --accent: #5b9cff; --btn: #2f6fd6; --ok: #3fb950; --warn: #d29922; --danger: #e5534b;
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
@@ -46,6 +47,8 @@ button.link { background: none; color: var(--accent); padding: 0; border: 0; }
 .hint.err { color: var(--danger); }
 #intro p { margin: 0; }
 #intro .dev { border-left: 3px solid var(--warn); padding-left: 10px; }
+#whats-new ul { margin: 6px 0 0; padding-left: 20px; }
+#whats-new li { margin: 4px 0; }
 .touch-only { display: none; }
 @media (hover: none) and (pointer: coarse) { .touch-only { display: block; } }
 /* One-line messages at the top of the lobby (app.js notice). */
@@ -69,6 +72,10 @@ tr.mine td { font-weight: 600; }
 td.ok { color: var(--ok); }
 dialog { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; width: min(420px, 92vw); }
 dialog form { display: grid; gap: 12px; }
+/* A grid item is as wide as its widest content by default: a long option made the
+ * create dialog scroll sideways. Fields take the dialog's width instead. */
+dialog form > *, dialog form label { min-width: 0; }
+dialog form input:not([type=checkbox]):not([type=radio]), dialog form select { width: 100%; max-width: 100%; }
 #chat-log { height: 160px; overflow-y: auto; font-size: 14px; }
 #chat-log .sys { color: var(--muted); }
 #chat-form { display: flex; gap: 8px; }
@@ -149,7 +156,7 @@ kbd, button.key-btn {
   display: inline-block; min-width: 2.2em; padding: 3px 8px; text-align: center;
 }
 
-/* Controls (keys.js initControls): game button, keyboard key, gamepad button. */
+/* Controls (keys.js initPlayers): game button, keyboard key, gamepad button. */
 .controls-body { display: grid; gap: 12px; margin-top: 12px; }
 table.controls { width: auto; border-collapse: collapse; }
 table.controls th { font-size: 12px; padding: 0 24px 4px 0; border-bottom: 1px solid var(--line); }
@@ -168,7 +175,6 @@ button.key-btn.waiting { border-color: var(--accent); color: var(--accent); back
 button.pad-btn { min-width: 9em; }
 table.controls tbody tr.held td:first-child { color: var(--ok); font-weight: 600; }
 table.controls tbody tr.held button.pad-btn { border-color: var(--ok); }
-.pad-layout { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; margin: 8px 0; font-size: 14px; }
 .pad-layout select { max-width: 100%; }
 .pad-raw { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; margin: 6px 0 0; }
 .pad-badge { font-weight: 400; margin-left: 6px; vertical-align: 1px; }
@@ -181,3 +187,46 @@ main > *, .card > * { min-width: 0; }
   #seats { display: block; overflow-x: auto; }
   #lead-box .btns { flex-wrap: wrap; }
 }
+
+#p2p-row.off { opacity: .5; }
+.badge.path { font-weight: 500; }
+
+/* The Players panel (keys.js initPlayers): one card per person at the computer, in a grid
+   (one column on a phone, four across only on a wide page). A person's colour is their star
+   and name tag in the game; it shows only with two or more people. */
+.pc1 { --pc: var(--p1); } .pc2 { --pc: var(--p2); } .pc3 { --pc: var(--p3); } .pc4 { --pc: var(--p4); }
+.pdot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: var(--pc); flex: none; vertical-align: -1px; margin-right: 6px; }
+.local-head { display: grid; gap: 8px; }
+.local-head p { margin: 0; }
+.join-box { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; }
+.join-box .hint:empty { display: none; }
+.player-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; align-items: start; }
+.player-card { display: grid; gap: 10px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.player-card.multi { border-left: 4px solid var(--pc); }
+.player-card.solo { border: 0; padding: 0; }
+.card-head { display: flex; align-items: center; gap: 8px; }
+.card-head .pdot { margin: 0; width: 14px; height: 14px; }
+.card-who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; flex: 1; min-width: 0; }
+.card-head button { padding: 3px 10px; font-size: 13px; }
+.player-card h3 { font-size: 15px; margin: 0; }
+.player-card > * { min-width: 0; }
+.dev-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px 12px; align-items: start; }
+.dev-row > label { font-size: 13px; color: var(--muted); }
+.dev-row select { width: 100%; max-width: 100%; color: var(--fg); font-size: 14px; }
+.player-card .pad-setup { justify-self: start; }
+.player-card .hint { overflow-wrap: anywhere; }
+.player-card:not(.solo) table.controls td, .player-card:not(.solo) table.controls th { padding-right: 8px; }
+.player-card:not(.solo) button.key-btn { min-width: 0; }
+.player-card:not(.solo) button.pad-btn { min-width: 0; }
+.player-card .controls-resets { flex-wrap: wrap; gap: 4px 16px; }
+.player-card .controls-resets button.link { font-size: 13px; }
+.pad-live { margin: 0; font-size: 13px; color: var(--muted); min-height: 1.3em; }
+.card-custom > summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.card-custom.solo > summary { display: none; }
+.help-box { display: grid; }
+.help-box > p { margin: 8px 0 0; }
+/* Seat table rows of the people at this computer (app.js). */
+#seats td .pdot { margin-right: 6px; }
+/* Room: people at this computer, the leader's offline hand-over. */
+#seats td.act select { max-width: 11em; }
+#play-here-text { max-width: 60ch; }

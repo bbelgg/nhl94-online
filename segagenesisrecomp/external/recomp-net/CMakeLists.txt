@@ -53,6 +53,9 @@ set(RNET_CORE_SOURCES
   src/transport/rnet_netsim.c
   src/transport/rnet_transport.c
   src/relay/rnet_relay.c
+  # Browser WebRTC DataChannel links: stubs off the browser; the JS half
+  # (src/relay/rnet_dc.js) is linked with --js-library by the web build only.
+  src/relay/rnet_dc.c
   src/session/rnet_session.c
   src/chat/rnet_chat_filter.c
   src/chat/rnet_chat_report.c
@@ -350,6 +353,12 @@ if(RNET_BUILD_TESTS)
   target_include_directories(hub_gate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME hub_gate_test COMMAND hub_gate_test)
 
+  add_executable(ext_carrier_test tests/ext_carrier_test.c)
+  target_link_libraries(ext_carrier_test PRIVATE recomp_net)
+  target_include_directories(ext_carrier_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(ext_carrier_test PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
+  add_test(NAME ext_carrier_test COMMAND ext_carrier_test)
+
   add_executable(hostport_test tests/hostport_test.c)
   target_link_libraries(hostport_test PRIVATE recomp_net)
   target_include_directories(hostport_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -496,6 +505,10 @@ if(RNET_BUILD_TESTS)
   target_include_directories(rb_hold_retry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(rb_hold_retry_test PRIVATE recomp_net)
   add_test(NAME rb_hold_retry_test COMMAND rb_hold_retry_test)
+  add_executable(rb_auth_subst_test tests/rb_auth_subst_test.c)
+  target_include_directories(rb_auth_subst_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(rb_auth_subst_test PRIVATE recomp_net)
+  add_test(NAME rb_auth_subst_test COMMAND rb_auth_subst_test)
   add_executable(rb_prefix_retry_test tests/rb_prefix_retry_test.c)
   target_link_libraries(rb_prefix_retry_test PRIVATE recomp_net)
   target_include_directories(rb_prefix_retry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

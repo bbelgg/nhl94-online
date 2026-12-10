@@ -244,7 +244,6 @@ static void member_table(NhlTagMember *m, int *n, char *local, size_t lcap)
 }
 
 /* ---- drawing ---- */
-#include "mv_font5x7.h"
 
 typedef struct { uint32_t *px; int w, h, stride; } Img;
 
@@ -274,18 +273,67 @@ static void dim(const Img *im, int x0, int y0, int x1, int y1)
         }
 }
 
-static const MvGlyph *glyph(char ch)
+
+/* The name tags' own 4x5 capitals (one byte per row, bit 3 = leftmost column),
+ * a character every 5 pixels: smaller than the 5x7 caption font next to the
+ * skaters. Unknown -> '?'. */
+typedef struct { char ch; uint8_t row[5]; } TagGlyph;
+static const TagGlyph k_tag_font[] = {
+    { 'A', { 0x6, 0x9, 0xF, 0x9, 0x9 } },
+    { 'B', { 0xE, 0x9, 0xE, 0x9, 0xE } },
+    { 'C', { 0x7, 0x8, 0x8, 0x8, 0x7 } },
+    { 'D', { 0xE, 0x9, 0x9, 0x9, 0xE } },
+    { 'E', { 0xF, 0x8, 0xE, 0x8, 0xF } },
+    { 'F', { 0xF, 0x8, 0xE, 0x8, 0x8 } },
+    { 'G', { 0x7, 0x8, 0xB, 0x9, 0x7 } },
+    { 'H', { 0x9, 0x9, 0xF, 0x9, 0x9 } },
+    { 'I', { 0xE, 0x4, 0x4, 0x4, 0xE } },
+    { 'J', { 0x3, 0x1, 0x1, 0x9, 0x6 } },
+    { 'K', { 0x9, 0xA, 0xC, 0xA, 0x9 } },
+    { 'L', { 0x8, 0x8, 0x8, 0x8, 0xF } },
+    { 'M', { 0x9, 0xF, 0xF, 0x9, 0x9 } },
+    { 'N', { 0x9, 0xD, 0xB, 0x9, 0x9 } },
+    { 'O', { 0x6, 0x9, 0x9, 0x9, 0x6 } },
+    { 'P', { 0xE, 0x9, 0xE, 0x8, 0x8 } },
+    { 'Q', { 0x6, 0x9, 0x9, 0xB, 0x7 } },
+    { 'R', { 0xE, 0x9, 0xE, 0xA, 0x9 } },
+    { 'S', { 0x7, 0x8, 0x6, 0x1, 0xE } },
+    { 'T', { 0xE, 0x4, 0x4, 0x4, 0x4 } },
+    { 'U', { 0x9, 0x9, 0x9, 0x9, 0x6 } },
+    { 'V', { 0xA, 0xA, 0xA, 0xA, 0x4 } },
+    { 'W', { 0x9, 0x9, 0xF, 0xF, 0x9 } },
+    { 'X', { 0x9, 0x9, 0x6, 0x9, 0x9 } },
+    { 'Y', { 0xA, 0xA, 0x4, 0x4, 0x4 } },
+    { 'Z', { 0xF, 0x1, 0x6, 0x8, 0xF } },
+    { '0', { 0x6, 0xB, 0x9, 0xD, 0x6 } },
+    { '1', { 0x4, 0xC, 0x4, 0x4, 0xE } },
+    { '2', { 0xE, 0x1, 0x6, 0x8, 0xF } },
+    { '3', { 0xE, 0x1, 0x6, 0x1, 0xE } },
+    { '4', { 0xA, 0xA, 0xF, 0x2, 0x2 } },
+    { '5', { 0xF, 0x8, 0xE, 0x1, 0xE } },
+    { '6', { 0x6, 0x8, 0xE, 0x9, 0x6 } },
+    { '7', { 0xF, 0x1, 0x2, 0x4, 0x4 } },
+    { '8', { 0x6, 0x9, 0x6, 0x9, 0x6 } },
+    { '9', { 0x6, 0x9, 0x7, 0x1, 0x6 } },
+    { '-', { 0x0, 0x0, 0xE, 0x0, 0x0 } },
+    { ':', { 0x0, 0x4, 0x0, 0x4, 0x0 } },
+    { '?', { 0xE, 0x1, 0x6, 0x0, 0x4 } },
+    { '%', { 0x9, 0x2, 0x4, 0x8, 0x9 } },
+    { '.', { 0x0, 0x0, 0x0, 0x0, 0x4 } },
+    { '\'', { 0x4, 0x4, 0x0, 0x0, 0x0 } },
+    { '!', { 0x4, 0x4, 0x4, 0x0, 0x4 } },
+    { ' ', { 0x0, 0x0, 0x0, 0x0, 0x0 } },
+    { '_', { 0x0, 0x0, 0x0, 0x0, 0xF } },
+};
+#define TAG_FW 5    /* advance */
+#define TAG_FH 5    /* height */
+static const TagGlyph *tag_glyph(char ch)
 {
-    static const MvGlyph dot = { '.', { 0, 0, 0, 0, 0, 0x0C, 0x0C } };
-    static const MvGlyph und = { '_', { 0, 0, 0, 0, 0, 0, 0x1F } };
-    static const MvGlyph bang = { '!', { 0x04, 0x04, 0x04, 0x04, 0x04, 0, 0x04 } };   /* the font has none */
-    if (ch == '!') return &bang;
-    if (ch == '.') return &dot;
-    if (ch == '_') return &und;
-    const MvGlyph *q = NULL;
-    for (size_t k = 0; k < sizeof k_mv_font / sizeof k_mv_font[0]; k++) {
-        if (k_mv_font[k].ch == ch) return &k_mv_font[k];
-        if (k_mv_font[k].ch == '?') q = &k_mv_font[k];
+    const TagGlyph *q = NULL;
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+    for (size_t k = 0; k < sizeof k_tag_font / sizeof k_tag_font[0]; k++) {
+        if (k_tag_font[k].ch == ch) return &k_tag_font[k];
+        if (k_tag_font[k].ch == '?') q = &k_tag_font[k];
     }
     return q;
 }
@@ -304,12 +352,13 @@ static int Sf(int v) { return (int)(v * s_sc); }
 static void text(const Img *im, int x, int y, const char *s, uint32_t c)
 {
     for (int i = 0; s[i]; i++) {
-        const MvGlyph *g = glyph(s[i]);
+        const TagGlyph *g = tag_glyph(s[i]);
         if (!g) continue;
-        for (int row = 0; row < 7; row++)
-            for (int col = 0; col < 5; col++)
-                if (g->row[row] & (0x10 >> col))
-                    fill(im, x + Sf(i * 6 + col), y + Sf(row), x + Sf(i * 6 + col + 1) - 1, y + Sf(row + 1) - 1, c);
+        for (int row = 0; row < TAG_FH; row++)
+            for (int col = 0; col < 4; col++)
+                if (g->row[row] & (0x8 >> col))
+                    fill(im, x + Sf(i * TAG_FW + col), y + Sf(row), x + Sf(i * TAG_FW + col + 1) - 1,
+                         y + Sf(row + 1) - 1, c);
     }
 }
 
@@ -392,7 +441,7 @@ static void call_bubble(const Img *im, int bx, int top, int bh, uint32_t col)
 {
     fill(im, bx, top, bx + 10, top + bh - 1, 0xFF000000u);
     fill(im, bx + 1, top + 1, bx + 9, top + bh - 2, col);
-    text(im, bx + 3, top + (bh - 7) / 2, "!", lum(col) > 140 ? 0xFF101010u : 0xFFFFFFFFu);
+    text(im, bx + 4, top + (bh - TAG_FH) / 2, "!", lum(col) > 140 ? 0xFF101010u : 0xFFFFFFFFu);
 }
 #define BUBBLE_W 11
 
@@ -401,8 +450,8 @@ static void call_bubble(const Img *im, int bx, int top, int bh, uint32_t col)
  * stacked away from it (above/below the skater; along the edge when he is
  * off-screen) so two humans standing together (a faceoff) both stay readable.
  * A stacked tag keeps a 1-pixel leader line down to the skater. */
-static void draw_tag(const Img *im, const TagEnt *e, int flags, int local_seat, const NhlTagMember *mem, int nmem,
-                     const char *local_name, Rect *placed, int *nplaced)
+static void draw_tag(const Img *im, const TagEnt *e, int flags, int local_seat, unsigned local_mask,
+                     const NhlTagMember *mem, int nmem, const char *local_name, Rect *placed, int *nplaced)
 {
     char name[NHL94_TAGNAME_MAX + 4];
     int seat = e->seat;
@@ -410,10 +459,15 @@ static void draw_tag(const Img *im, const TagEnt *e, int flags, int local_seat, 
     nhl94_builds_seat_name(seat, bname, sizeof bname);       /* the seat plays as this real player */
     nhl94_tagname_for_seat_build(seat, local_seat, local_name, mem, nmem, bname, name, sizeof name);
     uint32_t col = k_palette[clampi(seat, 0, NHL94_SEATS_MAX - 1)];
-    int is_local = seat == local_seat;
+    /* Several people here: each one's tag has the colour of his star (the
+     * cartridge's pads 1-4: blue, pink, green, yellow), so it is the same person. */
+    static const uint8_t star_colour[4] = { 1, 0, 3, 2 };
+    int person = nhl94_view_local_person(seat);
+    if (person >= 0 && person < 4) col = k_palette[star_colour[person]];
+    int is_local = seat >= 0 && seat < NHL94_SEATS_MAX && (local_mask >> seat & 1u);   /* "this is you": every person here */
     int len = (int)strlen(name);
     const int PAD = S(2), BRD = S(1) > 0 ? S(1) : 1, head = HEAD;
-    int bw = Sf(len * 6 - 1) + 2 * PAD, bh = Sf(7) + 2 * PAD;   /* text + 2 px padding */
+    int bw = Sf(len * TAG_FW - 1) + 2 * PAD, bh = Sf(TAG_FH) + 2 * PAD;   /* text + 2 px padding */
     int unit = bh + S(TRI_H) + 2;
     int ox = im->w / 2, oy = im->h / 2;
     int sx = ox + e->dx, sy = oy - e->dy;
@@ -453,14 +507,23 @@ static void draw_tag(const Img *im, const TagEnt *e, int flags, int local_seat, 
             cx = clampi(sx, lo_x, hi_x);
             top = dir == 0 ? lo_y : hi_y;
         }
-        for (int tries = 0; tries < 8; tries++) {         /* slide along the edge */
-            px = cx; py = top;
-            int x0 = px - bw / 2 - (dir == 2 ? TH + 1 : 0), x1 = px + bw / 2 + (dir == 3 ? TH + 1 : 0);
-            int y0 = py - (dir == 0 ? TH + 1 : 0), y1 = py + bh - 1 + (dir == 1 ? TH + 1 : 0);
-            if (!overlaps(placed, *nplaced, x0, y0, x1, y1)) break;
-            if (dir >= 2) top = clampi(top + ((tries & 1) ? -1 : 1) * unit * (tries / 2 + 1), lo_y, hi_y);
-            else cx = clampi(cx + ((tries & 1) ? -1 : 1) * (bw + TH + 3) * (tries / 2 + 1), lo_x, hi_x);
+        /* slide along the edge; when that row is full (several people past one edge),
+         * the next row inward */
+        int cx0 = cx, top0 = top, found = 0;
+        for (int row = 0; row < 4 && !found; row++) {
+            int in = row * (dir >= 2 ? bw + TH + 3 : unit);
+            cx = dir == 2 ? cx0 + in : dir == 3 ? cx0 - in : cx0;
+            top = dir == 0 ? top0 + in : dir == 1 ? top0 - in : top0;
+            for (int tries = 0; tries < 8; tries++) {
+                px = cx; py = top;
+                int x0 = px - bw / 2 - (dir == 2 ? TH + 1 : 0), x1 = px + bw / 2 + (dir == 3 ? TH + 1 : 0);
+                int y0 = py - (dir == 0 ? TH + 1 : 0), y1 = py + bh - 1 + (dir == 1 ? TH + 1 : 0);
+                if (!overlaps(placed, *nplaced, x0, y0, x1, y1)) { found = 1; break; }
+                if (dir >= 2) top = clampi(top + ((tries & 1) ? -1 : 1) * unit * (tries / 2 + 1), lo_y, hi_y);
+                else cx = clampi(cx + ((tries & 1) ? -1 : 1) * (bw + TH + 3) * (tries / 2 + 1), lo_x, hi_x);
+            }
         }
+        if (!found) { cx = cx0; top = top0; }
     }
     int x0 = cx - bw / 2, x1 = x0 + bw - 1, y1 = top + bh - 1;
     /* the "!" bubble: right of the name box (left when that side has the
@@ -546,24 +609,33 @@ static void draw_rec(uint32_t *pixels, int w, int h, int stride, int view_index,
     int nmem;
     char local_name[64];
     member_table(mem, &nmem, local_name, sizeof local_name);
-    int local = nhl94_seats_local_seat();
-    /* Call icon: the local seat's team (every team for a spectator or
+    int local = nhl94_view_local_seat();           /* the owner (person 0): the lobby's own display name */
+    unsigned lmask = nhl94_view_local_mask();      /* every person at this computer */
+    /* Call icon: the teams of the local people (every team for a spectator or
      * NHL94_CALLICON=all). */
-    int imode = nhl94_tags_callicon_mode(), lteam = -1;
-    if (!nhl94_seats_get(local, &lteam, NULL)) lteam = -1;
+    int imode = nhl94_tags_callicon_mode();
+    unsigned lteams = 0;                           /* bit 0 home, bit 1 away: teams with a local person */
+    for (int k = 0; k < NHL94_SEATS_MAX; k++) {
+        int t;
+        if ((lmask >> k & 1u) && nhl94_seats_get(k, &t, NULL)) lteams |= 1u << t;
+    }
     /* Opponents' tags only while play is stopped (whistles, faceoffs): during play a
-     * viewer sees its own team's humans. The viewer's team is the local seat's (or an
-     * explicit view's own); Classic and spectators have none and see everyone. */
-    int vteam = view_index >= 0 && nhl94_view_team(view_index) >= 0 ? nhl94_view_team(view_index) : lteam;
+     * viewer sees the tags of the teams with a local person (one team with one person;
+     * both in the shared view, whose local people always show). An explicit view's own
+     * team replaces that; Classic and spectators have none and see everyone. */
+    int vteam = view_index >= 0 ? nhl94_view_team(view_index) : -1;
+    unsigned vteams = vteam >= 0 ? 1u << vteam : lteams;
     Img im = { pixels, w, h, stride };
     s_sc = 1.0;
-    /* the local seat first: it gets the place nearest its skater */
+    /* the local seats first: they get the place nearest their skater */
     Rect placed[16];
     int nplaced = 0;
     for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < r->n; i++)
-            if ((r->e[i].seat == local) == (pass == 0) && !(r->play && vteam >= 0 && r->e[i].team != vteam))
+        for (int i = 0; i < r->n; i++) {
+            int mine = r->e[i].seat >= 0 && r->e[i].seat < NHL94_SEATS_MAX && (lmask >> r->e[i].seat & 1u);
+            if (mine == (pass == 0) && !(r->play && vteams && !(vteams >> r->e[i].team & 1u)))
                 draw_tag(&im, &r->e[i],
-                         imode && (imode == 2 || lteam < 0 || r->e[i].team == lteam) ? r->e[i].flags : 0,
-                         local, mem, nmem, local_name, placed, &nplaced);
+                         imode && (imode == 2 || !lteams || (lteams >> r->e[i].team & 1u)) ? r->e[i].flags : 0,
+                         local, lmask, mem, nmem, local_name, placed, &nplaced);
+        }
 }

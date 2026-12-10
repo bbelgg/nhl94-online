@@ -23,16 +23,18 @@
     <h2>Game</h2>
     <div class="settings">
       <label>Mode
-        <select id="mode"><option value="classic">Whole team (classic)</option><option value="lock">One position</option></select></label>
-      <label>Format
-        <select id="format"><option value="6v6">6 vs 6</option><option value="4v4">4 vs 4</option></select></label>
+        <select id="mode"><option value="classic">Classic</option><option value="lock4">4 vs 4</option><option value="lock6">6 vs 6</option></select></label>
+      <label id="format-row">Skaters
+        <select id="format"><option value="6v6">6 on 6</option><option value="4v4">4 on 4</option></select></label>
+      <label id="players-row">Players on this computer
+        <select id="players"><option value="1">1 player</option><option value="2">2 players</option>
+          <option value="3">3 players</option><option value="4">4 players</option></select></label>
       <label>Rosters <select id="rosters"></select></label>
-      <label id="seat-row">Your position <select id="seat"></select></label>
-      <label id="pick-row">Plays as <button type="button" id="pick-btn">Team default ▾</button></label>
       <label>Game speed
         <select id="timing"><option value="smooth">Smooth (no slowdown)</option><option value="original">Original (slows down like the console)</option></select></label>
     </div>
     <p class="hint" id="mode-help"></p>
+    <p class="hint" id="handover" role="status" hidden></p>
     <details class="hint"><summary>Display options</summary>
       <div class="settings">
         <label id="motion"></label>
@@ -40,13 +42,18 @@
           <select id="clock"><option value="60">60 Hz</option><option value="console">Console, 59.92 Hz</option></select></label>
       </div>
     </details>
+  </section>
+
+  <details class="card" id="controls"></details>
+
+  <!-- Play comes last: the people and their controllers are set up above it. -->
+  <section class="card" id="play-card">
     <div class="row">
       <button id="play" type="button" disabled>Play</button>
       <span id="status" class="hint"></span>
     </div>
+    <p class="hint warn" id="controls-warn" role="status" hidden></p>
   </section>
-
-  <details class="card" id="controls"></details>
 </main>
 
 <canvas id="canvas" tabindex="-1"></canvas>

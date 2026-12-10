@@ -105,6 +105,26 @@ uint16_t input_button_bit(GenesisButton b);
  * binding table and by app_config keys. */
 const char *input_button_name(GenesisButton b);
 
+/* Up to four people at this computer (GENESIS_LOCAL_PLAYERS=2..4). Person i
+ * uses [input.p<i+1>], whatever logical player it plays. Unset or 1 = exactly the
+ * historical behaviour: nothing below is consulted.
+ *   GENESIS_LOCAL_PADS="1,0,-,2" per person, the rank (0-based) of that person's
+ *                             controller in SDL's device order at start; "-" or
+ *                             a missing entry = none fixed
+ *   GENESIS_LOCAL_PORTS="0,2,1,3" OFFLINE only: the logical player each person
+ *                             plays (default "0,1,2,3"); ignored online (the seat
+ *                             plan, GENESIS_NET_SLOT_PORTS2..4, says who plays what).
+ *                             A field that is not 0..11 takes its default; if the
+ *                             people's players are then not all different, the
+ *                             whole list is refused (a message on stderr) and the
+ *                             default "0,1,2,3" is used. */
+enum { INPUT_LOCAL_MAX = 4 };
+void input_local_configure(int players, const char *pads, const char *ports);
+void input_local_from_env(void);
+int  input_local_players(void);            /* 1..INPUT_LOCAL_MAX */
+int  input_local_pad_rank(int person);     /* -1 = no fixed pad */
+int  input_local_port(int person);         /* offline logical player of a person */
+
 /* Whether a player currently contributes input (device != NONE). */
 cc_bool input_player_enabled(int player);
 /* True when a configured local device exists, not just when buttons are held. */

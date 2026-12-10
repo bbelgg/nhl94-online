@@ -437,6 +437,13 @@ typedef struct GameSpec {
     /* The overlay for such a picture (present_overlay's job, at `t`).
      * NULL = present_overlay. */
     void (*view_interp_overlay)(uint32_t *pixels, int w, int h, int stride, int view_index, double t);
+    /* Two or more people at this computer (runner/local_people.h): the pad of
+     * local person `person`, playing logical player `player`, as this computer
+     * just read it and before the tick uses it (offline) or it is sent (online).
+     * Return the buttons to use (GPAD_* bits). Never called with one person, and
+     * never for another computer's pads: not part of the simulation, so it may
+     * read guest memory but must not write any. NULL = as read. */
+    uint16_t (*local_pad_filter)(int person, int player, uint16_t buttons);
 } GameSpec;
 
 #define GAME_RESUME_PC_UNSUPPORTED UINT32_MAX

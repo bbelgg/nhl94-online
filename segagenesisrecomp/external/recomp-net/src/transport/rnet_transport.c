@@ -38,6 +38,7 @@ void rnet_transport_shutdown(RNetTransport *t)
     t->ice_send = NULL;
     t->ice_recv = NULL;
     t->ice_ctx = NULL;
+    t->ice_backlog = NULL;
     t->peer_known = 0;
     t->pending_peer_known = 0;
     t->accept_first_peer = 0;
@@ -164,6 +165,41 @@ int rnet_transport_start_ice_hub(RNetTransport *t,
     t->ice_recv = recv_fn;
     t->hub_mode = 1;
     t->peer_known = 0;
+    t->accept_first_peer = 0;
+    return 0;
+}
+
+int rnet_transport_start_ext_hub(RNetTransport *t,
+                                 int (*send_fn)(void *, const rnet_u8 *, size_t),
+                                 int (*recv_fn)(void *, rnet_u8 *, size_t, size_t *),
+                                 size_t (*backlog)(void *),
+                                 void *const ctx[RNET_HUB_MAX_PEERS])
+{
+    if (rnet_transport_start_ice_hub(t, send_fn, recv_fn, ctx) != 0)
+    {
+        return -1;
+    }
+    t->ice_backlog = backlog;
+    return 0;
+}
+
+int rnet_transport_start_ext_peer(RNetTransport *t,
+                                  int (*send_fn)(void *, const rnet_u8 *, size_t),
+                                  int (*recv_fn)(void *, rnet_u8 *, size_t, size_t *),
+                                  size_t (*backlog)(void *), void *ctx)
+{
+    if (t == NULL || send_fn == NULL || recv_fn == NULL || ctx == NULL)
+    {
+        return -1;
+    }
+    rnet_transport_shutdown(t);
+    t->mode = RNET_TRANSPORT_ICE;
+    t->ice_send = send_fn;
+    t->ice_recv = recv_fn;
+    t->ice_ctx = ctx;
+    t->ice_backlog = backlog;
+    t->hub_mode = 0;
+    t->peer_known = 1;
     t->accept_first_peer = 0;
     return 0;
 }
@@ -427,7 +463,26 @@ int rnet_transport_send(RNetTransport *t, const rnet_u8 *buf, size_t len)
 
 size_t rnet_transport_tx_backlog(const RNetTransport *t)
 {
-    if (t == NULL || t->mode != RNET_TRANSPORT_WSRELAY || t->relay == NULL)
+    if (t == NULL)
+        return 0u;
+    if (t->mode == RNET_TRANSPORT_ICE && t->ice_backlog != NULL && t->ice_ctx != NULL)
+        return t->ice_backlog(t->ice_ctx);
+    if (t->mode == RNET_TRANSPORT_ICE_HUB && t->ice_backlog != NULL)
+    {
+        size_t worst = 0u;
+        int i;
+        for (i = 1; i < RNET_HUB_MAX_PEERS; ++i)
+        {
+            size_t b;
+            if (t->hub_ice_ctx[i] == NULL)
+                continue;
+            b = t->ice_backlog(t->hub_ice_ctx[i]);
+            if (b > worst)
+                worst = b;
+        }
+        return worst;
+    }
+    if (t->mode != RNET_TRANSPORT_WSRELAY || t->relay == NULL)
         return 0u;
     return rnet_relay_backlog(t->relay);
 }

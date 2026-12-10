@@ -52,6 +52,34 @@ int rnet_session_start_wsrelay(RNetSession *s, const char *url, int is_host);
 int rnet_session_start_ice(RNetSession *s, const RNetIceConfig *ice);
 
 /*
+ * External datagram carrier (no libjuice, not behind RNET_ENABLE_ICE): the
+ * browser's WebRTC DataChannels (recomp_net/dc.h). The links are already open,
+ * so the session goes straight to LINKING, as rnet_session_start_wsrelay does.
+ * One datagram per send call / recv call, at most RNET_MAX_PACKET bytes; no
+ * source byte (the context identifies the peer).
+ *   send(ctx, buf, len): >= 0 on success or a shed datagram, -1 on error.
+ *   recv(ctx, buf, cap, &out_len): 0 and *out_len set when one was read,
+ *     non-zero when nothing is waiting.
+ *   backlog(ctx) (optional, may be NULL): bytes accepted by send but not yet
+ *     on the wire. It feeds rnet_session_link_congested and the catch-up gate;
+ *     on the host the largest over all contexts is reported.
+ * Host (rnet_session_start_ext_hub): ctx[i] (i = 1..RNET_HUB_MAX_PEERS-1,
+ * non-NULL = that wire slot has a link; ctx[0] is ignored) -- the ICE hub
+ * rules apply (per-guest copies, seat checks, guest-to-guest forwarding).
+ * Guest (rnet_session_start_ext_peer): the one link to the host.
+ * Returns 0 / -1 (a hub needs at least one context).
+ */
+int rnet_session_start_ext_hub(RNetSession *s,
+                               int (*send_fn)(void *, const rnet_u8 *, size_t),
+                               int (*recv_fn)(void *, rnet_u8 *, size_t, size_t *),
+                               size_t (*backlog)(void *),
+                               void *const ctx[RNET_HUB_MAX_PEERS]);
+int rnet_session_start_ext_peer(RNetSession *s,
+                                int (*send_fn)(void *, const rnet_u8 *, size_t),
+                                int (*recv_fn)(void *, rnet_u8 *, size_t, size_t *),
+                                size_t (*backlog)(void *), void *ctx);
+
+/*
  * Host-as-relay over ICE: one libjuice agent per guest seat (host answers,
  * guests offer) and the host fans each guest's datagrams out to the other
  * guests. guest_slot_mask bit i (1..RNET_MAX_SLOTS-1) = seat i gets an agent.

@@ -105,14 +105,16 @@ export function pickDetail(p) {
 // ── this browser's picks: one skater and one goalie, kept in localStorage ───
 // ('--' = team default). Both pages read the same keys. A token names a roster
 // slot, so each roster set (launch_env.js ROSTERS) keeps its own picks; the
-// original rosters keep the keys they always had.
-const pickKey = (cls, set) => (set && set !== 'original' ? `nhl94.pick.${set}.${cls}` : `nhl94.pick.${cls}`);
-export function myPicks(set) {
-  return { S: localStorage.getItem(pickKey('S', set)) || '--', G: localStorage.getItem(pickKey('G', set)) || '--' };
+// original rosters keep the keys they always had. person: the people at one
+// computer (practice) keep their own picks; 0 is this browser's owner, as ever.
+const pickKey = (cls, set, person = 0) => (set && set !== 'original' ? `nhl94.pick.${set}.${cls}` : `nhl94.pick.${cls}`)
+  + (person ? `.p${person + 1}` : '');
+export function myPicks(set, person = 0) {
+  return { S: localStorage.getItem(pickKey('S', set, person)) || '--', G: localStorage.getItem(pickKey('G', set, person)) || '--' };
 }
-export function storePick(cls, tok, set) {
-  if (tok === '--') localStorage.removeItem(pickKey(cls, set));
-  else localStorage.setItem(pickKey(cls, set), tok);
+export function storePick(cls, tok, set, person = 0) {
+  if (tok === '--') localStorage.removeItem(pickKey(cls, set, person));
+  else localStorage.setItem(pickKey(cls, set, person), tok);
 }
 export function validPick(roster, tok, goalie) {
   const p = roster && roster.byTok.get(tok);
@@ -125,8 +127,10 @@ export function pickName(roster, tok) {
 
 // ── the dialog ──────────────────────────────────────────────────────────────
 // onChoose(cls, tok) gets 'S' or 'G' and a token ('--' = team default) and
-// stores it. The dialog's markup is made here (static, no outside text).
-export function initPicker({ getRoster, onChoose, getSet = () => 'original' }) {
+// stores it. getPerson(): whose pick is shown (practice: 0..3); getCurrent(cls)
+// overrides the stored pick shown as chosen. The dialog's markup is made here
+// (static, no outside text).
+export function initPicker({ getRoster, onChoose, getSet = () => 'original', getPerson = () => 0, getCurrent = null }) {
   const dlg = document.createElement('dialog');
   dlg.id = 'pick-dlg';
   dlg.innerHTML = `<form method="dialog">
@@ -143,7 +147,7 @@ export function initPicker({ getRoster, onChoose, getSet = () => 'original' }) {
   function render() {
     const roster = getRoster();
     const words = $('pick-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const cur = myPicks(getSet())[goalie ? 'G' : 'S'];
+    const cur = getCurrent ? getCurrent(goalie ? 'G' : 'S') : myPicks(getSet(), getPerson())[goalie ? 'G' : 'S'];
     const list = $('pick-list');
     list.textContent = '';
     first = null;

@@ -93,6 +93,11 @@ struct Slot {
     /// Waiting-room ICE path report: "direct" | "relay" | "fail".
     ice_path: Option<String>,
     ice_path_at: Option<Instant>,
+    /// Set on a local player (a second person at the owner's computer): the
+    /// owner's player_id. A local player is a seat, not a connection: it has
+    /// its own generated id that no client can hold, and every rule about
+    /// connections (leading, relay tickets, path reports, the gallery) skips it.
+    local_of: Option<String>,
 }
 
 /// Path reports older than this are ignored (fail closed: no match).
@@ -156,6 +161,12 @@ struct Lobby {
     /// How the current match was started (its cost), fixed at `start`: caps
     /// changed while it runs do not change what it costs (`capacity_usage`).
     run_kind: Option<MatchKind>,
+    /// The current match was admitted as a direct room (`match_caps.direct`,
+    /// W2): `run_kind` is `Ice` (cost 0) although the room started with
+    /// `relay_via: "server"`, so relay tickets stay available as a fallback.
+    /// `lobby_tick` promotes `run_kind` to `Relay` once anyone connects to
+    /// the room's relay; this flag stays set for the whole match.
+    direct_run: bool,
     /// Why the last `start` was refused by the budget (`capacity::Refusal`).
     refused_why: Option<&'static str>,
     /// A member asked to lead the room (`lead_request`) and the leader has
@@ -210,6 +221,10 @@ const SIGNAL_TEXT_MAX: usize = 4096;
 /// The `signal` types the ICE exchange uses (inclusive). Spectators are
 /// not seated players and may not send these.
 const ICE_SIGNAL_TYPES: std::ops::RangeInclusive<i32> = 130..=136;
+/// The `signal` types the browser-to-browser WebRTC exchange uses (W2): 150
+/// offer, 151 answer, 152 close. Seated players only, to ONE player (never
+/// broadcast), in a player-hosted room, and the host (seat 0) must be one end.
+const WEBRTC_SIGNAL_TYPES: std::ops::RangeInclusive<i32> = 150..=152;
 /// `probe_signal` types: an ICE agent's own description (RNetSignalType
 /// LOCAL_SDP..SET_CONTROLLING), which the receiver turns into REMOTE_*.
 const PROBE_SIGNAL_TYPES: std::ops::RangeInclusive<i32> = 1..=6;
@@ -1122,6 +1137,28 @@ fn sanitize_match_caps(caps: Option<Value>) -> Option<Value> {
         let via_server = via_server || server_hosted;
         o.insert("relay".into(), Value::from("host"));
         o.insert("relay_via".into(), Value::from(if via_server { "server" } else { "ice" }));
+        /* "direct": the host's page decided every guest has a browser-to-browser
+         * link (W2). Normalised to the number 1 (true or 1 asked for it),
+         * otherwise removed; meaningless in a server-hosted room. */
+        let direct = match o.remove("direct") {
+            Some(Value::Bool(b)) => b,
+            Some(Value::Number(n)) => n.as_i64() == Some(1) || n.as_f64() == Some(1.0),
+            _ => false,
+        };
+        if direct && !server_hosted {
+            o.insert("direct".into(), Value::from(1));
+        }
+        /* "local_players": how many local players each member may add
+         * (further people at the same computer). Clamped to 3; 0, absent or
+         * anything else is none and the key is removed. */
+        let local = match o.remove("local_players") {
+            Some(Value::Bool(b)) => i64::from(b),
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+            _ => 0,
+        };
+        if local >= 1 {
+            o.insert("local_players".into(), Value::from(local.min(MAX_LOCAL_PLAYERS as i64)));
+        }
     }
     let s = v.to_string();
     if s.len() > 4096 {
@@ -1176,6 +1213,34 @@ fn sanitize_mod_offer(offer: Option<Value>) -> Option<Value> {
 /// `sanitize_match_caps` has already reduced the key to "server" / "player".
 fn caps_server_host(caps: &Option<Value>) -> bool {
     caps.as_ref().and_then(|c| c.get("host")).and_then(|v| v.as_str()) == Some("server")
+}
+
+/// Whether match caps describe a direct room (`direct: 1`, player-hosted).
+/// `sanitize_match_caps` has already normalised the key.
+fn caps_direct(caps: &Option<Value>) -> bool {
+    !caps_server_host(caps)
+        && caps.as_ref().and_then(|c| c.get("direct")).and_then(|v| v.as_i64()) == Some(1)
+}
+
+/// Local players one member may add at most (four people at a computer).
+const MAX_LOCAL_PLAYERS: usize = 3;
+
+/// `match_caps.local_players` as `sanitize_match_caps` left it: 0..=3.
+fn caps_local_players(caps: &Option<Value>) -> usize {
+    caps.as_ref()
+        .and_then(|c| c.get("local_players"))
+        .and_then(|v| v.as_i64())
+        .map_or(0, |n| n.clamp(0, MAX_LOCAL_PLAYERS as i64) as usize)
+}
+
+/// What a match started with these caps costs: a direct room is budgeted as
+/// `Ice` (no relay cost) even though it starts `relay_via: "server"`.
+fn start_kind(caps: &Option<Value>) -> MatchKind {
+    if caps_direct(caps) {
+        MatchKind::Ice
+    } else {
+        match_kind(caps)
+    }
 }
 
 /// Caps with a server-host ask turned back into a player-hosted room. Used
@@ -1300,8 +1365,45 @@ impl Lobby {
             .chain(self.spectators.iter_mut().flatten())
     }
 
+    /// The connections in this room (players and gallery): a local player is a
+    /// seat of its owner's connection, not a member, so it is left out. Use
+    /// this for broadcasts, "who is here", and the capacity budget.
     fn member_ids(&self) -> Vec<String> {
-        self.everyone().map(|s| s.player_id.clone()).collect()
+        self.everyone()
+            .filter(|s| s.local_of.is_none())
+            .map(|s| s.player_id.clone())
+            .collect()
+    }
+
+    /// Seated players without the local ones: the computers that play.
+    fn computer_count(&self) -> usize {
+        self.slots.iter().flatten().filter(|s| s.local_of.is_none()).count()
+    }
+
+    /// The seats of `owner`'s local players (player table only).
+    fn locals_of<'a>(&'a self, owner: &'a str) -> impl Iterator<Item = usize> + 'a {
+        self.slots.iter().enumerate().filter_map(move |(i, s)| {
+            s.as_ref().filter(|s| s.local_of.as_deref() == Some(owner)).map(|_| i)
+        })
+    }
+
+    /// Whether a seat holds a local player.
+    fn is_local_seat(&self, seat: usize) -> bool {
+        self.seat(seat)
+            .and_then(|c| c.as_ref())
+            .is_some_and(|s| s.local_of.is_some())
+    }
+
+    /// Players of a player-hosted room need seat 0 for the leader (the relay
+    /// hub is session slot 0); a server-hosted room's seat 0 is anybody's.
+    fn seat_reserved_for_leader(&self, seat: usize) -> bool {
+        seat == 0 && !self.server_hosted()
+    }
+
+    /// How many local players each member may add (`match_caps.local_players`,
+    /// clamped to 3; 0 = none).
+    fn local_limit(&self) -> usize {
+        caps_local_players(&self.match_caps)
     }
 
     /// Which seat a player occupies, in the shared index namespace.
@@ -1376,6 +1478,10 @@ fn slot_json(i: usize, slot: &Slot, account: &str) -> Value {
     }
     if !slot.country.is_empty() {
         row["country"] = json!(slot.country);
+    }
+    /* A local player's row names its owner; its Ready is the owner's. */
+    if let Some(owner) = &slot.local_of {
+        row["local_of"] = json!(owner);
     }
     // The guest's latest path_report and whether host_relay_decision would still
     // trust it, so a host-relay room can show which guests have proven they
@@ -1847,11 +1953,12 @@ fn host_relay_decision(lobby: &Lobby, caps: &Option<Value>) -> Result<&'static s
      * two-player ICE fallback to drop to. The guests build their agents to the
      * host at launch (with TURN as the fallback), so the proof is not
      * required there. Two-player rooms keep it: automatch requeues on it. */
-    if caps_relay_via_ice(caps) && player_count(lobby) > 2 {
+    if caps_relay_via_ice(caps) && lobby.computer_count() > 2 {
         return Ok("host_relay");
     }
     for slot in lobby.slots.iter().flatten() {
-        if slot.player_id == lobby.relay_host() {
+        /* A local player has no connection to prove. */
+        if slot.player_id == lobby.relay_host() || slot.local_of.is_some() {
             continue;
         }
         let fresh = slot
@@ -1897,7 +2004,7 @@ fn start_transport(
     if !allow_ice || lobby.spectator_count() > 0 || via_server {
         return Err(why);
     }
-    if player_count(lobby) != 2 {
+    if lobby.computer_count() != 2 {
         return Err("ice_needs_two_players");
     }
     Ok((StartTransport::Ice, why))
@@ -1988,7 +2095,7 @@ fn start_refusal(
     caps: &Option<Value>,
 ) -> Option<(&'static str, &'static str)> {
     let usage = capacity_usage(g, &l.lobby_id);
-    let kind = match_kind(caps);
+    let kind = start_kind(caps);
     let n = match_members(l);
     let err = capacity::admit(&g.cap, &usage, g.measured, kind, n).err()?;
     let fallback = kind == MatchKind::Server
@@ -2219,7 +2326,8 @@ async fn emit_lobby_update(hub: &WsLobbyHub, lobby_id: &str) {
         }
         /* Players only. A gallery that never presses Ready must not hold the
          * match, and a gallery that does must not be able to start one. */
-        let all_ready = l.slots.iter().flatten().all(|s| s.ready) && player_count(l) >= 2;
+        let all_ready = l.slots.iter().flatten().filter(|s| s.local_of.is_none()).all(|s| s.ready)
+            && l.computer_count() >= 2;
         let (host_endpoint, lan_endpoints, guest_endpoint) = l.shown_endpoints();
         let mut msg = json!({
             "op": "lobby_update",
@@ -2229,6 +2337,8 @@ async fn emit_lobby_update(hub: &WsLobbyHub, lobby_id: &str) {
             "lan_endpoints": lan_endpoints,
             "guest_endpoint": guest_endpoint,
             "player_count": player_count(l),
+            /* Additive: seated players without the local ones. */
+            "computer_count": l.computer_count(),
             "max_slots": l.max_slots,
             "host_player_id": l.host_player_id,
             "all_ready": all_ready,
@@ -2489,7 +2599,14 @@ async fn client_leave(state: &AppState, player_id: &str) {
         let next_host = (creator_leaving && passes)
             .then(|| {
                 asker
-                    .or_else(|| lobby.slots.iter().flatten().find(|s| s.player_id != player_id))
+                    .or_else(|| {
+                        /* Never a local player: it has no connection to lead. */
+                        lobby
+                            .slots
+                            .iter()
+                            .flatten()
+                            .find(|s| s.player_id != player_id && s.local_of.is_none())
+                    })
                     .map(|s| (s.player_id.clone(), s.display_name.clone()))
             })
             .flatten();
@@ -2504,8 +2621,11 @@ async fn client_leave(state: &AppState, player_id: &str) {
             let mut emptied = false;
             if let Some(lobby) = g.lobbies.get_mut(&lid) {
                 let leaver_in_gallery = lobby.seat_of(player_id).is_some_and(is_spectator_seat);
+                /* The computer and its local players go together. */
                 for s in lobby.slots.iter_mut().chain(lobby.spectators.iter_mut()) {
-                    if s.as_ref().map(|x| x.player_id.as_str()) == Some(player_id) {
+                    if s.as_ref().is_some_and(|x| {
+                        x.player_id == player_id || x.local_of.as_deref() == Some(player_id)
+                    }) {
                         *s = None;
                     }
                 }
@@ -2927,6 +3047,8 @@ async fn handle_text(
         "lead_answer" => handle_lead_answer(hub, player_id, msg).await?,
         "move" => handle_move(state, player_id, msg).await?,
         "seat_move" => handle_seat_move(state, player_id, msg).await?,
+        "local_add" => handle_local_add(hub, player_id, msg).await?,
+        "local_remove" => handle_local_remove(hub, player_id, msg).await?,
         "seat_swap_request" => handle_seat_swap_request(hub, player_id, msg).await?,
         "seat_swap_answer" => handle_seat_swap_answer(state, player_id, msg).await?,
         "close" => {
@@ -3178,7 +3300,13 @@ async fn handle_relay_ticket(state: &AppState, player_id: &str) -> Result<(), St
         match lobby {
             None => Err("not_in_lobby"),
             Some(l) if !l.started => Err("not_started"),
-            Some(l) if !matches!(l.run_kind, Some(MatchKind::Relay | MatchKind::Server)) => {
+            /* A direct room (run_kind Ice, `direct_run`) may still mint tickets: the
+             * relay is its fallback. Its first connection makes it a Relay match
+             * (`lobby_tick`). */
+            Some(l)
+                if !(matches!(l.run_kind, Some(MatchKind::Relay | MatchKind::Server))
+                    || (l.direct_run && l.run_kind == Some(MatchKind::Ice))) =>
+            {
                 Err("relay_not_requested")
             }
             Some(l) => l.relay_slot_for(player_id).map(|(slot, is_host)| {
@@ -3390,6 +3518,7 @@ async fn handle_create(
             country: String::new(),
             ice_path: None,
             ice_path_at: None,
+            local_of: None,
         });
         if let Some(host_slot) = slots[0].as_mut() {
             host_slot.country = g
@@ -3428,6 +3557,7 @@ async fn handle_create(
                 playing: false,
                 started_at: None,
                 run_kind: None,
+                direct_run: false,
                 refused_why: None,
                 lead_request: None,
                 lead_declined: HashMap::new(),
@@ -3653,6 +3783,7 @@ async fn handle_join(
             host_endpoint,
             guest_endpoint,
             match_caps,
+            computer_count,
         } => {
             {
                 let mut g = hub.inner.lock().await;
@@ -3675,6 +3806,8 @@ async fn handle_join(
                 "spectator_slot_base": SPECTATOR_SLOT_BASE,
                 "host_endpoint": host_endpoint,
                 "guest_endpoint": guest_endpoint,
+                /* Additive: seated players without the local ones. */
+                "computer_count": computer_count,
             });
             if let Some(caps) = match_caps {
                 joined["match_caps"] = caps;
@@ -3748,6 +3881,7 @@ enum SeatResult {
         host_endpoint: String,
         guest_endpoint: String,
         match_caps: Option<Value>,
+        computer_count: usize,
     },
 }
 
@@ -3894,6 +4028,7 @@ fn seat_joiner_locked(
             country: String::new(),
             ice_path: None,
             ice_path_at: None,
+            local_of: None,
         };
         new_slot.country = g
             .clients
@@ -3925,6 +4060,7 @@ fn seat_joiner_locked(
             guest_endpoint.to_string(),
             lobby.match_caps.clone(),
             display_name,
+            lobby.computer_count(),
         )
     };
     let lobby_game = g
@@ -3946,6 +4082,7 @@ fn seat_joiner_locked(
         host_endpoint: seated.2,
         guest_endpoint: seated.3,
         match_caps: seated.4,
+        computer_count: seated.6,
     }
 }
 
@@ -3962,11 +4099,16 @@ async fn handle_kick(state: &AppState, player_id: &str, msg: InMsg) -> Result<()
         let Some(lid) = g.clients.get(player_id).and_then(|c| c.lobby_id.clone()) else {
             return Ok(());
         };
-        /* The account and address of whoever sits in that seat. */
+        /* The account and address of whoever sits in that seat; of a local
+         * player's seat, its owner (the computer is what gets removed). */
         let kick_meta: (Option<String>, String) = g
             .lobbies
             .get(&lid)
-            .and_then(|l| l.seat(slot).and_then(|c| c.as_ref()).map(|s| s.player_id.clone()))
+            .and_then(|l| {
+                l.seat(slot)
+                    .and_then(|c| c.as_ref())
+                    .map(|s| s.local_of.clone().unwrap_or_else(|| s.player_id.clone()))
+            })
             .and_then(|pid| g.clients.get(&pid))
             .map(|c| (c.account.as_ref().map(|a| a.id.to_string()), c.peer_ip.clone()))
             .unwrap_or_default();
@@ -3996,7 +4138,7 @@ async fn handle_kick(state: &AppState, player_id: &str, msg: InMsg) -> Result<()
         let Some(victim) = lobby
             .seat(slot)
             .and_then(|c| c.as_ref())
-            .map(|s| s.player_id.clone())
+            .map(|s| s.local_of.clone().unwrap_or_else(|| s.player_id.clone()))
         else {
             drop(g);
             send_to(
@@ -4018,12 +4160,19 @@ async fn handle_kick(state: &AppState, player_id: &str, msg: InMsg) -> Result<()
             return Ok(());
         }
         let victim_name = lobby
-            .seat_mut(slot)
-            .and_then(|cell| cell.as_ref().map(|s| s.display_name.clone()))
+            .everyone()
+            .find(|s| s.player_id == victim)
+            .map(|s| s.display_name.clone())
             .unwrap_or_default();
         let victim_meta = kick_meta.clone();
-        if let Some(cell) = lobby.seat_mut(slot) {
-            *cell = None;
+        /* The owner's seat and its local players' seats. Kicking a local
+         * seat removes the computer; the ban keys are the owner's. */
+        for cell in lobby.slots.iter_mut().chain(lobby.spectators.iter_mut()) {
+            if cell.as_ref().is_some_and(|x| {
+                x.player_id == victim || x.local_of.as_deref() == Some(victim.as_str())
+            }) {
+                *cell = None;
+            }
         }
         /* Removed means out for a while, not one reload away from back: a
          * reload is a new connection id, so the account (signed in) and the
@@ -4133,6 +4282,11 @@ async fn handle_move(state: &AppState, player_id: &str, msg: InMsg) -> Result<()
             .await;
             return Ok(());
         }
+        if let Some(code) = swap_refusal(lobby, from, to) {
+            drop(g);
+            send_to(hub, player_id, am_err(code)).await;
+            return Ok(());
+        }
         /* The host is identified by host_player_id, not by slot index, so
          * the host's own seat may move like any other — including trading
          * places with a guest. */
@@ -4143,8 +4297,13 @@ async fn handle_move(state: &AppState, player_id: &str, msg: InMsg) -> Result<()
              * path, so a cross-table move cannot behave differently from one. */
             let a = lobby.seat_mut(from).and_then(Option::take);
             let b = lobby.seat_mut(to).and_then(Option::take);
-            let moved: Vec<String> =
-                a.iter().chain(b.iter()).map(|s| s.player_id.clone()).collect();
+            /* A local player has no relay seat of its own. */
+            let moved: Vec<String> = a
+                .iter()
+                .chain(b.iter())
+                .filter(|s| s.local_of.is_none())
+                .map(|s| s.player_id.clone())
+                .collect();
             if let Some(cell) = lobby.seat_mut(to) {
                 *cell = a;
             }
@@ -4163,6 +4322,36 @@ async fn handle_move(state: &AppState, player_id: &str, msg: InMsg) -> Result<()
     drop_relay_seats(state, &lid, &moved);
     emit_lobby_update(hub, &lid).await;
     Ok(())
+}
+
+/// Why the occupants of seats `from` and `to` may not trade places (an empty
+/// seat moves nothing), as an error code. The rules of local players: one
+/// never enters the gallery or a player-hosted room's seat 0 (the leader's),
+/// an owner with one does not leave the player table, and none of them moves
+/// while the room plays.
+fn swap_refusal(l: &Lobby, from: usize, to: usize) -> Option<&'static str> {
+    for (seat, dest) in [(from, to), (to, from)] {
+        let Some(Some(occupant)) = l.seat(seat) else {
+            continue;
+        };
+        if occupant.local_of.is_some() {
+            if l.playing {
+                return Some("match_running");
+            }
+            if is_spectator_seat(dest) {
+                return Some("is_local_player");
+            }
+            if l.seat_reserved_for_leader(dest) {
+                return Some("bad_slot");
+            }
+        } else if is_spectator_seat(dest)
+            && !is_spectator_seat(seat)
+            && l.locals_of(&occupant.player_id).next().is_some()
+        {
+            return Some("has_local_player");
+        }
+    }
+    None
 }
 
 /// Seats changed: the movers' relay tickets name their old wire slots, so
@@ -4216,7 +4405,25 @@ async fn handle_seat_move(state: &AppState, player_id: &str, msg: InMsg) -> Resu
             .await;
             return Ok(());
         };
-        let Some(from) = lobby.seat_of(player_id) else {
+        /* `slot`: the seat of one of MY local players, which moves instead of
+         * me. Nobody else's seat, and not mine either. */
+        let local_move = msg.slot.is_some();
+        let from = match msg.slot {
+            Some(sl) => {
+                let mine = lobby
+                    .seat(sl)
+                    .and_then(|c| c.as_ref())
+                    .is_some_and(|s| s.local_of.as_deref() == Some(player_id));
+                if !mine {
+                    drop(g);
+                    send_to(hub, player_id, am_err("no_local_player")).await;
+                    return Ok(());
+                }
+                Some(sl)
+            }
+            None => lobby.seat_of(player_id),
+        };
+        let Some(from) = from else {
             drop(g);
             send_to(
                 hub,
@@ -4251,6 +4458,11 @@ async fn handle_seat_move(state: &AppState, player_id: &str, msg: InMsg) -> Resu
             .await;
             return Ok(());
         }
+        if let Some(code) = swap_refusal(lobby, from, to) {
+            drop(g);
+            send_to(hub, player_id, am_err(code)).await;
+            return Ok(());
+        }
         /* Take/put rather than swap: the two seats may live in different
          * tables (see `move`). */
         let moving = lobby.seat_mut(from).and_then(Option::take);
@@ -4260,11 +4472,198 @@ async fn handle_seat_move(state: &AppState, player_id: &str, msg: InMsg) -> Resu
         for s in lobby.slots.iter_mut().flatten() {
             s.ready = false;
         }
-        clear_lobby_ice_paths(lobby);
-        lid
+        /* A local player moves inside its owner's computer: no relay seat or
+         * path changes. */
+        if !local_move {
+            clear_lobby_ice_paths(lobby);
+        }
+        (lid, local_move)
     };
-    drop_relay_seats(state, &lid, &[player_id.to_string()]);
+    let (lid, local_move) = lid;
+    if !local_move {
+        drop_relay_seats(state, &lid, &[player_id.to_string()]);
+    }
     emit_lobby_update(hub, &lid).await;
+    Ok(())
+}
+
+/// Keep a room valid after its caps changed: no more local players per owner
+/// than the caps allow, and none in a player-hosted room's seat 0, which the leader
+/// runs the match hub from (the leader takes it; the local player takes the
+/// leader's old seat, else the first free one, else leaves). True when a seat
+/// changed (Ready is cleared, as for any roster change).
+fn enforce_local_caps(l: &mut Lobby, caps: &Option<Value>) -> bool {
+    let mut changed = false;
+    /* Each owner keeps its lowest seats up to the limit; the rest leave. */
+    let limit = caps_local_players(caps);
+    let mut kept: HashMap<String, usize> = HashMap::new();
+    for cell in l.slots.iter_mut() {
+        let Some(owner) = cell.as_ref().and_then(|s| s.local_of.clone()) else {
+            continue;
+        };
+        let n = kept.entry(owner).or_insert(0);
+        if *n >= limit {
+            *cell = None;
+            changed = true;
+        } else {
+            *n += 1;
+        }
+    }
+    let at_zero = l
+        .slots
+        .first()
+        .and_then(|c| c.as_ref())
+        .is_some_and(|s| s.local_of.is_some());
+    if !caps_server_host(caps) && at_zero {
+        let local = l.slots[0].take();
+        let leader = l
+            .slots
+            .iter()
+            .position(|c| c.as_ref().is_some_and(|s| s.player_id == l.host_player_id));
+        match leader {
+            Some(k) => {
+                l.slots[0] = l.slots[k].take();
+                l.slots[k] = local;
+            }
+            None => {
+                if let Some(k) = l.slots.iter().skip(1).position(|c| c.is_none()) {
+                    l.slots[k + 1] = local;
+                }
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        for s in l.slots.iter_mut().flatten() {
+            s.ready = false;
+        }
+    }
+    changed
+}
+
+/// A member adds its local player (`local_add`): another person at its
+/// computer, seated as a player of its own. Waiting room only; the room's caps
+/// (`local_players`) set how many each member may have.
+async fn handle_local_add(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Result<(), String> {
+    let refused: Result<String, &'static str> = 'add: {
+        let mut g = hub.inner.lock().await;
+        let Some(lid) = g.clients.get(player_id).and_then(|c| c.lobby_id.clone()) else {
+            break 'add Err("not_in_lobby");
+        };
+        let country = g.clients.get(player_id).map(|c| c.country.clone()).unwrap_or_default();
+        /* Its own id: random, and a form no connection's id has, so it can
+         * never collide with one or be acted as. Nothing a client sends
+         * names the actor; that is always the connection itself. */
+        let new_id = loop {
+            let id = format!("local-{}", Uuid::new_v4());
+            if !g.clients.contains_key(&id) {
+                break id;
+            }
+        };
+        let Some(lobby) = g.lobbies.get_mut(&lid) else {
+            break 'add Err("gone");
+        };
+        let Some(owner_seat) = lobby.seat_of(player_id).filter(|s| !is_spectator_seat(*s)) else {
+            break 'add Err("local_not_allowed");
+        };
+        let limit = lobby.local_limit();
+        if limit == 0 || lobby.automatch {
+            break 'add Err("local_not_allowed");
+        }
+        if lobby.playing {
+            break 'add Err("match_running");
+        }
+        if lobby.locals_of(player_id).count() >= limit {
+            break 'add Err("local_limit");
+        }
+        let seat = match msg.to_slot {
+            Some(t) if t >= lobby.slots.len() => break 'add Err("bad_slot"),
+            Some(t) if lobby.slots[t].is_some() => break 'add Err("slot_taken"),
+            Some(t) if lobby.seat_reserved_for_leader(t) => break 'add Err("bad_slot"),
+            Some(t) => t,
+            None => match (0..lobby.slots.len())
+                .find(|i| lobby.slots[*i].is_none() && !lobby.seat_reserved_for_leader(*i))
+            {
+                Some(i) => i,
+                None => break 'add Err("room_full"),
+            },
+        };
+        /* Named like any display name: cleaned at the gate already, refused
+         * names never get here, made unique among the room's seats. */
+        let owner_name = lobby
+            .seat(owner_seat)
+            .and_then(|c| c.as_ref())
+            .map(|s| s.display_name.clone())
+            .unwrap_or_default();
+        let base = msg.display_name.filter(|n| !n.is_empty()).unwrap_or_else(|| {
+            sanitize_name(Some(format!("{owner_name}'s guest")))
+                .filter(|n| !name_is_refused(n))
+                .unwrap_or_else(|| "Guest".into())
+        });
+        let display_name = unique_display_name(lobby, &base, None);
+        lobby.slots[seat] = Some(Slot {
+            player_id: new_id,
+            display_name,
+            ready: false,
+            bios_offer: None,
+            mod_offer: None,
+            memcard_offer: None,
+            country,
+            ice_path: None,
+            ice_path_at: None,
+            local_of: Some(player_id.to_string()),
+        });
+        for s in lobby.slots.iter_mut().flatten() {
+            s.ready = false;
+        }
+        Ok(lid)
+    };
+    match refused {
+        Err(code) => send_to(hub, player_id, am_err(code)).await,
+        Ok(lid) => {
+            emit_lobby_update(hub, &lid).await;
+            broadcast_list(hub).await;
+        }
+    }
+    Ok(())
+}
+
+/// The owner frees one of its local players' seats (`local_remove` with
+/// `slot`), or all of them (without).
+async fn handle_local_remove(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Result<(), String> {
+    let result: Result<String, &'static str> = 'rm: {
+        let mut g = hub.inner.lock().await;
+        let Some(lid) = g.clients.get(player_id).and_then(|c| c.lobby_id.clone()) else {
+            break 'rm Err("not_in_lobby");
+        };
+        let Some(lobby) = g.lobbies.get_mut(&lid) else {
+            break 'rm Err("gone");
+        };
+        let mut seats: Vec<usize> = lobby.locals_of(player_id).collect();
+        if let Some(sl) = msg.slot {
+            seats.retain(|s| *s == sl);
+        }
+        if seats.is_empty() {
+            break 'rm Err("no_local_player");
+        }
+        if lobby.playing {
+            break 'rm Err("match_running");
+        }
+        for i in seats {
+            lobby.slots[i] = None;
+        }
+        for s in lobby.slots.iter_mut().flatten() {
+            s.ready = false;
+        }
+        Ok(lid)
+    };
+    match result {
+        Err(code) => send_to(hub, player_id, am_err(code)).await,
+        Ok(lid) => {
+            emit_lobby_update(hub, &lid).await;
+            broadcast_list(hub).await;
+        }
+    }
     Ok(())
 }
 
@@ -4314,6 +4713,18 @@ async fn handle_seat_swap_request(
             .await;
             return Ok(());
         };
+        /* A local player answers nothing; the owner moves it itself. And an
+         * owner with one cannot trade itself into the gallery. */
+        if occupant.local_of.is_some() {
+            drop(g);
+            send_to(hub, player_id, am_err("is_local_player")).await;
+            return Ok(());
+        }
+        if let Some(code) = swap_refusal(lobby, from, target) {
+            drop(g);
+            send_to(hub, player_id, am_err(code)).await;
+            return Ok(());
+        }
         let asker_name = lobby
             .seat(from)
             .and_then(|c| c.as_ref())
@@ -4367,7 +4778,7 @@ async fn handle_seat_swap_answer(
             .await;
             return Ok(());
         };
-        if !accept || mine == theirs {
+        if !accept || mine == theirs || swap_refusal(lobby, mine, theirs).is_some() {
             (lid.clone(), false)
         } else {
             /* Take/put rather than `slots.swap`: the two seats may live in
@@ -4508,6 +4919,10 @@ async fn handle_path_report(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Re
         .await;
         return Ok(());
     };
+    /* Some(lid) when the seat rows others see changed (a new path, or a
+     * stale one made fresh again): the room's leader decides at Start from
+     * them, so they are pushed at once rather than with the next change. */
+    let mut changed: Option<String> = None;
     let err: Option<&'static str> = 'path: {
         let mut g = hub.inner.lock().await;
         let Some(lid) = g.clients.get(player_id).and_then(|c| c.lobby_id.clone()) else {
@@ -4518,6 +4933,12 @@ async fn handle_path_report(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Re
         };
         for s in lobby.slots.iter_mut().flatten() {
             if s.player_id == player_id {
+                let was_fresh = s
+                    .ice_path_at
+                    .is_some_and(|t| t.elapsed() < HOST_RELAY_PATH_FRESH);
+                if s.ice_path.as_deref() != Some(kind) || !was_fresh {
+                    changed = Some(lid.clone());
+                }
                 s.ice_path = Some(kind.to_string());
                 s.ice_path_at = Some(Instant::now());
                 debug!(
@@ -4545,6 +4966,9 @@ async fn handle_path_report(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Re
         json!({ "op": "path_report_ok", "ok": true, "path": kind }).to_string(),
     )
     .await;
+    if let Some(lid) = changed {
+        emit_lobby_update(hub, &lid).await;
+    }
     Ok(())
 }
 
@@ -4622,7 +5046,9 @@ async fn handle_set_match_caps(
                 )
             }
         });
-        lobby.match_caps = caps;
+        lobby.match_caps = caps.clone();
+        /* Local players the new caps do not allow, or in the leader's seat. */
+        enforce_local_caps(lobby, &caps);
         if !lead_movable(lobby) {
             lobby.lead_request = None;
         }
@@ -4680,6 +5106,14 @@ async fn handle_set_ready(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Resu
                                 s.memcard_offer = memcard_offer.clone();
                             }
                             break;
+                        }
+                    }
+                    /* A local player is as ready as its owner. */
+                    if is_player {
+                        for s in lobby.slots.iter_mut().flatten() {
+                            if s.local_of.as_deref() == Some(player_id) {
+                                s.ready = ready;
+                            }
                         }
                     }
                     ReadyOut::Ok(lid)
@@ -4837,13 +5271,22 @@ async fn start_lobby(
     let lid = lid.to_string();
 
     // Phase 1: validate + allocate session_id (hold lobby lock briefly).
+    let mut seats_fixed = false;
     let prepared = 'prep: {
         let mut g = hub.inner.lock().await;
+        /* New caps with the start: local players they do not allow leave
+         * before the room is counted (the launch shows the seats as they are). */
+        if let Some(caps) = &fresh_caps {
+            if let Some(l) = g.lobbies.get_mut(&lid) {
+                seats_fixed = enforce_local_caps(l, &Some(caps.clone()));
+            }
+        }
         let Some(lobby) = g.lobbies.get(&lid) else {
             break 'prep Err("gone");
         };
         let n = player_count(lobby);
-        if n < 2 {
+        /* A match needs two computers; people at one are Practice. */
+        if lobby.computer_count() < 2 {
             break 'prep Err("need_players");
         }
         let caps_for_relay = fresh_caps.as_ref().or(lobby.match_caps.as_ref()).cloned();
@@ -4893,7 +5336,7 @@ async fn start_lobby(
          * two rooms pressing Play together cannot both take the last place.
          * Released below if the launch fails after all. */
         if let Some((code, why)) = start_refusal(&g, lobby, &caps_for_relay) {
-            info!(lobby_id = %lid, code, why, kind = match_kind(&caps_for_relay).as_str(),
+            info!(lobby_id = %lid, code, why, kind = start_kind(&caps_for_relay).as_str(),
                   members = match_members(lobby), "lobby start refused: capacity");
             if let Some(l) = g.lobbies.get_mut(&lid) {
                 l.refused_why = Some(why);
@@ -4903,7 +5346,8 @@ async fn start_lobby(
         if let Some(l) = g.lobbies.get_mut(&lid) {
             l.playing = true;
             l.started_at = Some(Instant::now());
-            l.run_kind = Some(match_kind(&caps_for_relay));
+            l.run_kind = Some(start_kind(&caps_for_relay));
+            l.direct_run = caps_direct(&caps_for_relay);
             l.refused_why = None;
             l.lead_request = None;
         }
@@ -4916,7 +5360,12 @@ async fn start_lobby(
 
     let (sid, n, host_spectates, transport) = match prepared {
         Ok(v) => v,
-        Err(code) => return Err(code),
+        Err(code) => {
+            if seats_fixed {
+                emit_lobby_update(hub, &lid).await;
+            }
+            return Err(code);
+        }
     };
     /* A new match: the previous one's relay tickets and connections end. */
     state.ws_relay.retire_sessions(&lid, sid);
@@ -4987,6 +5436,7 @@ async fn start_lobby(
             "host_endpoint": host_endpoint,
             "guest_endpoint": guest_endpoint,
             "player_count": n,
+            "computer_count": lobby.computer_count(),
             "max_slots": lobby.max_slots,
             "slots": slots,
             "spectators": spectators,
@@ -5143,6 +5593,8 @@ fn touches_active(op: &str) -> bool {
             | "kick"
             | "move"
             | "seat_move"
+            | "local_add"
+            | "local_remove"
             | "seat_swap_request"
             | "seat_swap_answer"
             | "transfer_host"
@@ -5195,7 +5647,8 @@ fn kick_keys(account: Option<&str>, player_id: &str, peer_ip: &str) -> Vec<Strin
 
 /// Only a player (not the gallery) may lead: the leader may have to host.
 fn may_lead(l: &Lobby, player_id: &str) -> bool {
-    l.seat_of(player_id).is_some_and(|s| s < l.slots.len())
+    l.seat_of(player_id)
+        .is_some_and(|s| s < l.slots.len() && !l.is_local_seat(s))
 }
 
 /// The leader hands the room to another member (`to_player_id`).
@@ -5211,6 +5664,8 @@ async fn handle_transfer_host(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> 
         };
         let check = if l.host_player_id != player_id {
             Err("not_host")
+        } else if l.seat_of(&to).is_some_and(|seat| l.is_local_seat(seat)) {
+            Err("is_local_player")
         } else if to == player_id || !may_lead(l, &to) {
             Err("bad_player")
         } else {
@@ -5399,6 +5854,7 @@ pub async fn lobby_tick(state: &AppState, sampler: &mut capacity::Sampler) {
         let mut g = hub.inner.lock().await;
         g.relay_members = relay;
         g.measured = measured;
+        promote_direct_on_relay(&mut g);
         release_idle_relay_matches(&mut g, Instant::now())
     };
     for (lid, server_hosted) in &released {
@@ -5410,6 +5866,24 @@ pub async fn lobby_tick(state: &AppState, sampler: &mut capacity::Sampler) {
     expire_lead_requests(hub).await;
     /* The room list, once a second, to everybody. */
     push_lists(hub).await;
+}
+
+/// A direct room (admitted at cost 0) whose relay gets a connection is a relay
+/// match from then on: `run_kind` becomes `Relay`, so it keeps costing the
+/// relay (and is released by `release_idle_relay_matches` once the relay is
+/// idle) even after the connection goes away. `capacity_usage` already charges
+/// it as Relay in the meantime. Never promoted back.
+fn promote_direct_on_relay(g: &mut HubInner) {
+    for l in g.lobbies.values_mut() {
+        if l.playing
+            && l.direct_run
+            && l.run_kind == Some(MatchKind::Ice)
+            && g.relay_members.get(&l.lobby_id).copied().unwrap_or(0) > 0
+        {
+            info!(lobby_id = %l.lobby_id, "direct room reached the relay: counted as a relay match");
+            l.run_kind = Some(MatchKind::Relay);
+        }
+    }
 }
 
 /// Matches carried by this server's relay (server- or leader-hosted) that
@@ -6287,6 +6761,7 @@ async fn form_match(state: &AppState, p: Pending) {
                 country,
                 ice_path: None,
                 ice_path_at: None,
+                local_of: None,
             });
         }
 
@@ -6336,6 +6811,7 @@ async fn form_match(state: &AppState, p: Pending) {
                 playing: false,
                 started_at: None,
                 run_kind: None,
+                direct_run: false,
                 refused_why: None,
                 lead_request: None,
                 lead_declined: HashMap::new(),
@@ -6560,7 +7036,7 @@ async fn chat_system(hub: &WsLobbyHub, lobby_id: &str, text: &str) {
             "text": text,
         })
         .to_string();
-        let targets: Vec<String> = lobby.everyone().map(|s| s.player_id.clone()).collect();
+        let targets = lobby.member_ids();
         (fwd, targets)
     };
     for t in targets {
@@ -6639,7 +7115,7 @@ async fn handle_chat(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Result<()
             .get(player_id)
             .map(|c| c.game_name.clone())
             .unwrap_or_default();
-        let targets: Vec<String> = lobby.everyone().map(|s| s.player_id.clone()).collect();
+        let targets = lobby.member_ids();
         /* The id goes out WITH the line, so a client reporting it names a
          * message this server relayed rather than describing one. */
         let mid = g.remember_chat(&from_account, &from_name, text, "lobby", &lid, &game_name);
@@ -6897,6 +7373,34 @@ async fn handle_match_state(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Re
     Ok(())
 }
 
+/// Why a WebRTC-type signal (`WEBRTC_SIGNAL_TYPES`) from `from` to `to` is not
+/// relayed, as a metric reason; None: relay it.
+fn webrtc_signal_refusal(l: &Lobby, from: &str, to: &str) -> Option<&'static str> {
+    let from_seat = match l.seat_of(from) {
+        Some(s) if !is_spectator_seat(s) => s,
+        /* Not in the room at all is `handle_signal`'s own rule. */
+        Some(_) => return Some("webrtc_spectator"),
+        None => return None,
+    };
+    if to.is_empty() {
+        return Some("webrtc_broadcast");
+    }
+    if caps_server_host(&l.match_caps) {
+        return Some("webrtc_server_hosted");
+    }
+    match l.seat_of(to) {
+        /* A local player has no connection to signal. */
+        Some(to_seat) if !is_spectator_seat(to_seat) && !l.is_local_seat(to_seat) => {
+            if from_seat != 0 && to_seat != 0 {
+                Some("webrtc_not_host")
+            } else {
+                None
+            }
+        }
+        _ => Some("webrtc_bad_target"),
+    }
+}
+
 async fn handle_signal(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Result<(), String> {
     let (fwd, targets) = {
         let mut g = hub.inner.lock().await;
@@ -6910,6 +7414,18 @@ async fn handle_signal(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Result<
          * types, which would let one poison a player's connection setup. */
         let ty = msg.r#type.unwrap_or(0);
         let to_peer = msg.to_player_id.clone().unwrap_or_default();
+        /* WebRTC exchange (W2): one player to one player, player-hosted rooms,
+         * and the match host (seat 0) is one end. Checked before the ICE rule. */
+        if WEBRTC_SIGNAL_TYPES.contains(&ty) {
+            let reason = g.lobbies.get(&lid).and_then(|l| {
+                webrtc_signal_refusal(l, player_id, &to_peer)
+            });
+            if let Some(reason) = reason {
+                debug!(%player_id, ty, reason, "signal dropped: webrtc rule");
+                metrics::ws_signal_dropped(reason);
+                return Ok(());
+            }
+        }
         let allowed = g.lobbies.get(&lid).map(|l| match l.seat_of(player_id) {
             /* A late-join (or host-ICE) room's gallery MUST negotiate: its joiners connect an
              * ICE agent to the host (before START for the waiting room's path
@@ -6962,7 +7478,7 @@ async fn handle_signal(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Result<
         let to = msg.to_player_id.unwrap_or_default();
         let targets: Vec<String> = lobby
             .everyone()
-            .filter(|s| s.player_id != player_id)
+            .filter(|s| s.player_id != player_id && s.local_of.is_none())
             .filter(|s| to.is_empty() || s.player_id == to)
             .map(|s| s.player_id.clone())
             .collect();
@@ -7193,6 +7709,7 @@ mod game_scope_tests {
             country: String::new(),
             ice_path: None,
             ice_path_at: None,
+            local_of: None,
         });
     }
 
@@ -7232,6 +7749,7 @@ mod game_scope_tests {
                 playing: false,
                 started_at: None,
                 run_kind: None,
+                direct_run: false,
                 refused_why: None,
                 lead_request: None,
                 lead_declined: HashMap::new(),
@@ -7256,6 +7774,7 @@ mod game_scope_tests {
             country: String::new(),
             ice_path: path.map(String::from),
             ice_path_at: path.and(at),
+            local_of: None,
         });
     }
 
@@ -7299,6 +7818,7 @@ mod game_scope_tests {
                 country: String::new(),
                 ice_path: None,
                 ice_path_at: None,
+                local_of: None,
             })];
         }
         assert_eq!(host_relay_decision(&g.lobbies["L"], &host_caps), Err("host_relay_spectators"));
@@ -7361,6 +7881,7 @@ mod game_scope_tests {
             country: String::new(),
             ice_path: None,
             ice_path_at: None,
+            local_of: None,
         })];
         assert_eq!(
             start_transport(&g.lobbies["L"], &host_caps, true),
@@ -7475,6 +7996,7 @@ mod game_scope_tests {
             country: String::new(),
             ice_path: None,
             ice_path_at: None,
+            local_of: None,
         })];
         /* a proven 2-seat ICE room may carry watchers on the host's hub */
         assert_eq!(host_relay_decision(&g.lobbies["L"], &ice_caps()), Ok("host_relay"));
@@ -7517,6 +8039,7 @@ mod game_scope_tests {
             country: String::new(),
             ice_path: None,
             ice_path_at: None,
+            local_of: None,
         })];
         assert_eq!(host_relay_decision(&g.lobbies["L"], &ice_caps()), Ok("host_relay"));
     }
@@ -7665,6 +8188,7 @@ mod spectator_tests {
             country: String::new(),
             ice_path: None,
             ice_path_at: None,
+            local_of: None,
         }
     }
 
@@ -7695,6 +8219,7 @@ mod spectator_tests {
             playing: false,
             started_at: None,
             run_kind: None,
+                direct_run: false,
             refused_why: None,
             lead_request: None,
             lead_declined: HashMap::new(),
@@ -8312,6 +8837,120 @@ mod spectator_tests {
         start_lobby(&state, "A", None, Some("A-host"), true).await.unwrap();
     }
 
+    /* ---- W2: direct rooms ---- */
+
+    fn direct_room(id: &str, n: usize) -> Lobby {
+        let mut l = relay_room(id, n);
+        l.match_caps = sanitize_match_caps(Some(json!({"relay_via": "server", "direct": 1})));
+        l
+    }
+
+    #[test]
+    fn direct_caps_are_normalised_and_stripped_for_server_hosted_rooms() {
+        let k = |v: Value| sanitize_match_caps(Some(v)).unwrap();
+        for yes in [json!(1), json!(true), json!(1.0)] {
+            let c = k(json!({"relay_via": "server", "direct": yes}));
+            assert_eq!(c["direct"], 1, "{c}");
+            assert!(caps_direct(&Some(c.clone())) && start_kind(&Some(c)) == MatchKind::Ice);
+        }
+        for no in [json!(0), json!(false), json!(2), json!("1"), json!(null), json!([1])] {
+            let c = k(json!({"direct": no}));
+            assert!(c.get("direct").is_none(), "{c}");
+        }
+        assert!(k(json!({})).get("direct").is_none());
+        let c = k(json!({"host": "server", "direct": 1}));
+        assert!(c.get("direct").is_none(), "server-hosted: stripped {c}");
+        assert_eq!(start_kind(&Some(c)), MatchKind::Server);
+        /* still a Relay room as far as lead/rematch rules go */
+        assert_eq!(match_kind(&direct_room("D", 2).match_caps), MatchKind::Relay);
+    }
+
+    #[tokio::test]
+    async fn a_direct_room_starts_at_ice_cost_not_relay_cost() {
+        let (hub, _rx) = hub_with_clients(relay_room("A", 12), &[]).await;
+        {
+            let mut g = hub.inner.lock().await;
+            for id in ["B", "C"] {
+                g.lobbies.insert(id.into(), relay_room(id, 12));
+            }
+            g.lobbies.insert("D".into(), direct_room("D", 12));
+            g.lobbies.insert("E".into(), direct_room("E", 12));
+        }
+        let state = test_state(hub.clone());
+        start_lobby(&state, "A", None, Some("A-host"), true).await.unwrap();
+        start_lobby(&state, "B", None, Some("B-host"), true).await.unwrap();
+        assert_eq!(
+            start_lobby(&state, "C", None, Some("C-host"), true).await,
+            Err("game_limit"),
+            "the budget is full for relay rooms"
+        );
+        let before = capacity_usage(&*hub.inner.lock().await, "").est;
+        /* ...but direct rooms still start, and cost nothing */
+        start_lobby(&state, "D", None, Some("D-host"), true).await.unwrap();
+        start_lobby(&state, "E", None, Some("E-host"), true).await.unwrap();
+        let g = hub.inner.lock().await;
+        assert_eq!(g.lobbies["D"].run_kind, Some(MatchKind::Ice));
+        assert!(g.lobbies["D"].direct_run);
+        assert!(!g.lobbies["A"].direct_run);
+        let ice = g.cap.cost(MatchKind::Ice, 12);
+        assert!(ice < g.cap.cost(MatchKind::Relay, 12) / 10.0, "Ice is nearly free");
+        assert!((capacity_usage(&g, "").est - before - 2.0 * ice).abs() < 1e-9);
+    }
+
+    /// The safeguard: a relay connection makes a direct room a Relay match,
+    /// for good (until the relay has been idle), and tickets stay available.
+    #[tokio::test]
+    async fn a_direct_room_that_touches_the_relay_counts_as_relay_from_then_on() {
+        let (hub, _rx) = hub_with_clients(direct_room("D", 12), &["D-g1"]).await;
+        let state = test_state(hub.clone());
+        start_lobby(&state, "D", None, Some("D-host"), true).await.unwrap();
+        let relay_cost = hub.inner.lock().await.cap.cost(MatchKind::Relay, 12);
+        let ice_cost = capacity_usage(&*hub.inner.lock().await, "").est;
+        assert!(ice_cost < relay_cost);
+        /* tickets are not refused for a direct room */
+        let mut rx = hub.inner.lock().await.clients.get("D-g1").unwrap().tx.subscribe();
+        handle_relay_ticket(&state, "D-g1").await.ok();
+        /* (D-g1 is seated in the room via lobby_id only; an unseated id gets bad_seat,
+         * never relay_not_requested) */
+        let got: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|m| serde_json::from_str(&m).unwrap())
+            .collect();
+        assert!(got.iter().all(|m| m["error"] != "relay_not_requested"), "{got:?}");
+        /* someone appears on the relay */
+        {
+            let mut g = hub.inner.lock().await;
+            g.relay_members.insert("D".into(), 1);
+            /* costed as Relay at once, even before the next tick promotes it */
+            assert!((capacity_usage(&g, "").est - relay_cost).abs() < 1e-9);
+            promote_direct_on_relay(&mut g);
+            assert_eq!(g.lobbies["D"].run_kind, Some(MatchKind::Relay));
+            assert!(g.lobbies["D"].direct_run);
+            /* the connection goes away: still a Relay match */
+            g.relay_members.clear();
+            assert!((capacity_usage(&g, "").est - relay_cost).abs() < 1e-9);
+            /* and the idle rule now applies like any relay match */
+            let t0 = Instant::now();
+            assert!(release_idle_relay_matches(&mut g, t0).is_empty());
+            let freed = release_idle_relay_matches(&mut g, t0 + RELAY_IDLE_RELEASE);
+            assert_eq!(freed.len(), 1);
+            assert!(!g.lobbies["D"].playing);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_direct_room_that_never_uses_the_relay_is_not_released_as_idle() {
+        let (hub, _rx) = hub_with_clients(direct_room("D", 4), &[]).await;
+        let state = test_state(hub.clone());
+        start_lobby(&state, "D", None, Some("D-host"), true).await.unwrap();
+        let mut g = hub.inner.lock().await;
+        let t0 = Instant::now();
+        release_idle_relay_matches(&mut g, t0);
+        assert!(release_idle_relay_matches(&mut g, t0 + RELAY_IDLE_RELEASE * 5).is_empty());
+        assert!(g.lobbies["D"].playing);
+        promote_direct_on_relay(&mut g);
+        assert_eq!(g.lobbies["D"].run_kind, Some(MatchKind::Ice), "no relay member: stays direct");
+    }
+
     /// A match still relaying counts, whatever its host said about it.
     #[tokio::test]
     async fn a_room_with_relay_members_counts_until_they_leave() {
@@ -8844,6 +9483,857 @@ mod spectator_tests {
         assert_eq!(got.iter().filter(|m| m["op"] == "chat").count(), CHAT_BURST as usize);
         assert!(got.iter().any(|m| m["code"] == "rate_limited"));
     }
+
+    /* ===== local players ================================================= */
+
+    /// A 4-seat room on this server's relay that allows a local player each,
+    /// with `owners` real players in seats 0.. (`A-host`, `A-g1`, ...).
+    fn local_room(owners: usize, host: bool) -> Lobby {
+        let mut l = lobby(4, 0);
+        l.lobby_id = "A".into();
+        l.host_player_id = "A-host".into();
+        let mut caps = json!({"relay_via": "server", "local_players": 1});
+        if host {
+            caps["host"] = json!("server");
+        }
+        l.match_caps = sanitize_match_caps(Some(caps));
+        for i in 0..owners {
+            let id = if i == 0 { "A-host".to_string() } else { format!("A-g{i}") };
+            *l.seat_mut(i).unwrap() = Some(slot(&id));
+        }
+        l
+    }
+
+    fn seats(l: &Lobby) -> usize {
+        player_count(l)
+    }
+
+    async fn add(hub: &WsLobbyHub, who: &str, body: &str) {
+        handle_local_add(hub, who, op(body)).await.unwrap();
+    }
+
+    fn code_of(rx: &mut broadcast::Receiver<String>) -> Option<String> {
+        drain(rx)
+            .iter()
+            .rev()
+            .find(|m| m["op"] == "error")
+            .map(|m| m["code"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn local_players_caps_are_clamped_to_three() {
+        let n = |v: Value| caps_local_players(&sanitize_match_caps(Some(json!({"local_players": v}))));
+        assert_eq!(n(json!(1)), 1);
+        assert_eq!(n(json!(2)), 2);
+        assert_eq!(n(json!(3)), 3);
+        assert_eq!(n(json!(5)), 3);
+        assert_eq!(n(json!(0)), 0);
+        assert_eq!(n(json!(-3)), 0);
+        assert_eq!(n(json!("yes")), 0);
+        assert_eq!(caps_local_players(&sanitize_match_caps(Some(json!({})))), 0);
+        let c = sanitize_match_caps(Some(json!({"local_players": 0})));
+        assert!(c.unwrap().get("local_players").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_member_adds_one_local_player_with_its_own_id_and_a_default_name() {
+        let (hub, mut rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        {
+            hub.inner.lock().await.lobbies.get_mut("A").unwrap().slots[1].as_mut().unwrap().ready = true;
+        }
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        let up = drain(rx.get_mut("A-host").unwrap())
+            .into_iter()
+            .rev()
+            .find(|m| m["op"] == "lobby_update")
+            .unwrap();
+        assert_eq!(up["player_count"], 3);
+        assert_eq!(up["computer_count"], 2);
+        let row = up["slots"].as_array().unwrap().iter().find(|r| r["local_of"] == "A-g1").unwrap();
+        assert_eq!(row["slot"], 2, "the first free seat");
+        assert_eq!(row["display_name"], "A-g1's guest");
+        assert_eq!(row["ready"], false, "adding clears Ready");
+        let id = row["player_id"].as_str().unwrap();
+        assert!(id != "A-g1" && id != "A-host");
+        assert!(up["slots"].as_array().unwrap().iter().all(|r| r["slot"] == 2 || r.get("local_of").is_none()));
+        let g = hub.inner.lock().await;
+        assert!(!g.clients.contains_key(id), "no connection can be that id");
+        assert_eq!(g.lobbies["A"].member_ids().len(), 2, "owners only");
+        assert_eq!(g.lobbies["A"].seat_of(id), Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_second_local_add_a_full_room_and_a_taken_seat_are_refused() {
+        let (hub, mut rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add","to_slot":3}"#).await;
+        assert_eq!(hub.inner.lock().await.lobbies["A"].locals_of("A-g1").next(), Some(3));
+        drain(rx.get_mut("A-g1").unwrap());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("local_limit"));
+        add(&hub, "A-host", r#"{"op":"local_add","to_slot":1}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("slot_taken"));
+        add(&hub, "A-host", r#"{"op":"local_add","to_slot":9}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("bad_slot"));
+        add(&hub, "A-host", r#"{"op":"local_add","to_slot":64}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("bad_slot"), "not the gallery");
+        add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        assert_eq!(hub.inner.lock().await.lobbies["A"].locals_of("A-host").next(), Some(2));
+        let (hub, mut rx) = hub_with_clients(local_room(4, false), &["A-host", "A-g1", "A-g2", "A-g3"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("room_full"));
+    }
+
+    #[tokio::test]
+    async fn a_room_that_does_not_allow_local_players_refuses_them() {
+        let mut l = local_room(2, false);
+        l.match_caps = sanitize_match_caps(Some(json!({"relay_via": "server", "lobby_kind": 3})));
+        let (hub, mut rx) = hub_with_clients(l, &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("local_not_allowed"));
+        /* a gallery member is not a player either */
+        let mut l = local_room(2, false);
+        l.allow_spectators = true;
+        l.spectators = vec![Some(slot("A-spec")), None];
+        let (hub, mut rx) = hub_with_clients(l, &["A-host", "A-g1", "A-spec"]).await;
+        add(&hub, "A-spec", r#"{"op":"local_add"}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-spec").unwrap()).as_deref(), Some("local_not_allowed"));
+    }
+
+    #[tokio::test]
+    async fn local_ops_wait_for_the_waiting_room() {
+        let (hub, mut rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        let state = test_state(hub.clone());
+        hub.inner.lock().await.lobbies.get_mut("A").unwrap().playing = true;
+        drain(rx.get_mut("A-g1").unwrap());
+        handle_local_remove(&hub, "A-g1", op(r#"{"op":"local_remove"}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("match_running"));
+        handle_seat_move(&state, "A-g1", op(r#"{"op":"seat_move","slot":2,"to_slot":3}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("match_running"));
+        drain(rx.get_mut("A-host").unwrap());
+        handle_move(&state, "A-host", op(r#"{"op":"move","from_slot":2,"to_slot":3}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("match_running"));
+        add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("match_running"));
+        /* the seat stays through the match */
+        assert_eq!(hub.inner.lock().await.lobbies["A"].locals_of("A-g1").next(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_name_is_made_unique_and_a_bad_one_never_gets_here() {
+        let (hub, _rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add","display_name":"A-host"}"#).await;
+        {
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert_eq!(l.slots[2].as_ref().unwrap().display_name, "A-host (2)");
+        }
+        /* the gate refuses a profane name before any handler runs */
+        let mut bad = op(r#"{"op":"local_add","display_name":"fuck"}"#);
+        assert_eq!(bad.sanitize_in_place(), Some("name_rejected"));
+        let mut hidden = op("{\"op\":\"local_add\",\"display_name\":\"a\\u0007b\"}");
+        assert_eq!(hidden.sanitize_in_place(), None);
+        assert_eq!(hidden.display_name.as_deref(), Some("ab"));
+    }
+
+    #[tokio::test]
+    async fn a_member_moves_and_removes_only_its_own_local_player() {
+        let (hub, mut rx) = hub_with_clients(local_room(3, false), &["A-host", "A-g1", "A-g2"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        assert_eq!(hub.inner.lock().await.lobbies["A"].locals_of("A-g1").next(), Some(3));
+        /* somebody else's local player, or none of mine */
+        handle_seat_move(&state, "A-g2", op(r#"{"op":"seat_move","slot":3,"to_slot":0}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g2").unwrap()).as_deref(), Some("no_local_player"));
+        handle_local_remove(&hub, "A-g2", op(r#"{"op":"local_remove"}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g2").unwrap()).as_deref(), Some("no_local_player"));
+        /* my own: onto an occupied seat, into the gallery range, then a free one */
+        handle_seat_move(&state, "A-g1", op(r#"{"op":"seat_move","slot":3,"to_slot":2}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("slot_taken"));
+        handle_seat_move(&state, "A-g1", op(r#"{"op":"seat_move","slot":3,"to_slot":64}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("bad_slot"));
+        {
+            let mut g = hub.inner.lock().await;
+            g.lobbies.get_mut("A").unwrap().slots[2] = None;
+            g.lobbies.get_mut("A").unwrap().slots[1].as_mut().unwrap().ready = true;
+        }
+        handle_seat_move(&state, "A-g1", op(r#"{"op":"seat_move","slot":3,"to_slot":2}"#)).await.unwrap();
+        {
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert_eq!(l.locals_of("A-g1").next(), Some(2));
+            assert!(l.slots.iter().flatten().all(|s| !s.ready), "a move clears Ready");
+        }
+        handle_local_remove(&hub, "A-g1", op(r#"{"op":"local_remove"}"#)).await.unwrap();
+        let g = hub.inner.lock().await;
+        assert_eq!(seats(&g.lobbies["A"]), 2);
+    }
+
+    #[tokio::test]
+    async fn the_leader_may_move_a_local_player_but_not_into_the_gallery_or_the_leaders_seat() {
+        let mut l = local_room(2, false);
+        l.allow_spectators = true;
+        l.spectators = vec![Some(slot("A-spec")), None];
+        let (hub, mut rx) = hub_with_clients(l, &["A-host", "A-g1", "A-spec"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await; /* seat 2 */
+        drain(rx.get_mut("A-host").unwrap());
+        let mv = |f: usize, t: usize| op(&format!(r#"{{"op":"move","from_slot":{f},"to_slot":{t}}}"#));
+        handle_move(&state, "A-host", mv(2, 65)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("is_local_player"));
+        handle_move(&state, "A-host", mv(2, 64)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("is_local_player"));
+        /* player-hosted: seat 0 is the leader's; swapping with it too */
+        handle_move(&state, "A-host", mv(2, 0)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("bad_slot"));
+        handle_move(&state, "A-host", mv(0, 2)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("bad_slot"));
+        /* an owner with a local player does not go to the gallery either */
+        handle_move(&state, "A-host", mv(1, 64)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("has_local_player"));
+        handle_seat_swap_request(&hub, "A-g1", op(r#"{"op":"seat_swap_request","target_slot":64}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("has_local_player"));
+        handle_seat_swap_request(&hub, "A-host", op(r#"{"op":"seat_swap_request","target_slot":2}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("is_local_player"));
+        /* a free player seat is fine */
+        handle_move(&state, "A-host", mv(2, 3)).await.unwrap();
+        assert_eq!(hub.inner.lock().await.lobbies["A"].locals_of("A-g1").next(), Some(3));
+        /* a swap answer cannot put an owner with a local player into the gallery */
+        handle_seat_swap_request(&hub, "A-spec", op(r#"{"op":"seat_swap_request","target_slot":1}"#)).await.unwrap();
+        handle_seat_swap_answer(&state, "A-g1", op(r#"{"op":"seat_swap_answer","accept":true,"asker_player_id":"A-spec"}"#))
+            .await
+            .unwrap();
+        assert_eq!(hub.inner.lock().await.lobbies["A"].seat_of("A-g1"), Some(1));
+        /* in a server-hosted room seat 0 is anybody's */
+        let (hub, _rx) = hub_with_clients(local_room(2, true), &["A-host", "A-g1"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add","to_slot":0}"#).await;
+        assert_eq!(hub.inner.lock().await.lobbies["A"].locals_of("A-g1").next(), None, "seat 0 is taken");
+        handle_move(&state, "A-host", mv(0, 3)).await.unwrap();
+        add(&hub, "A-g1", r#"{"op":"local_add","to_slot":0}"#).await;
+        assert_eq!(hub.inner.lock().await.lobbies["A"].locals_of("A-g1").next(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_player_hosted_room_keeps_seat_zero_for_its_leader() {
+        let mut l = local_room(2, false);
+        l.slots[0] = None;
+        l.slots[1] = None;
+        *l.seat_mut(2).unwrap() = Some(slot("A-host"));
+        *l.seat_mut(3).unwrap() = Some(slot("A-g1"));
+        let (hub, mut rx) = hub_with_clients(l, &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add","to_slot":0}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("bad_slot"));
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        assert_eq!(hub.inner.lock().await.lobbies["A"].locals_of("A-g1").next(), Some(1), "first free, not 0");
+    }
+
+    #[tokio::test]
+    async fn leaving_takes_the_local_player_along_and_the_leader_passes_to_a_real_player() {
+        let (hub, _rx) = hub_with_clients(local_room(3, false), &["A-host", "A-g1", "A-g2"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await; /* seat 3 */
+        client_leave(&state, "A-g1").await;
+        {
+            let g = hub.inner.lock().await;
+            assert_eq!(seats(&g.lobbies["A"]), 2);
+            assert!(g.lobbies["A"].slots.iter().flatten().all(|s| s.local_of.is_none()));
+        }
+        /* the leader has a local player; the next leader is the other computer */
+        add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        client_leave(&state, "A-host").await;
+        let g = hub.inner.lock().await;
+        let l = &g.lobbies["A"];
+        assert_eq!(l.host_player_id, "A-g2");
+        assert_eq!(l.seat_of("A-g2"), Some(0));
+        assert_eq!(seats(l), 1, "the leader's local player went too");
+        assert!(l.slots.iter().flatten().all(|s| s.local_of.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_leader_with_only_local_company_closes_the_room_when_it_leaves() {
+        let (hub, _rx) = hub_with_clients(local_room(1, true), &["A-host"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        client_leave(&state, "A-host").await;
+        assert!(!hub.inner.lock().await.lobbies.contains_key("A"), "a local player never inherits the lead");
+    }
+
+    #[tokio::test]
+    async fn kicking_either_seat_removes_the_computer_and_bans_its_keys() {
+        for seat in [1usize, 3] {
+            let (hub, mut rx) = hub_with_clients(local_room(3, false), &["A-host", "A-g1", "A-g2"]).await;
+            let state = test_state(hub.clone());
+            add(&hub, "A-g1", r#"{"op":"local_add"}"#).await; /* seat 3 */
+            handle_kick(&state, "A-host", op(&format!(r#"{{"op":"kick","slot":{seat}}}"#))).await.unwrap();
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert!(l.seat_of("A-g1").is_none());
+            assert_eq!(seats(l), 2, "owner and local both gone");
+            assert!(l.kicked.contains_key("p:A-g1"), "the owner's key");
+            assert!(l.kicked.keys().all(|k| !k.contains("local-")), "never a local id");
+            assert!(g.clients["A-g1"].lobby_id.is_none());
+            drop(g);
+            assert!(drain(rx.get_mut("A-g1").unwrap()).iter().any(|m| m["op"] == "kicked"));
+        }
+        /* the leader cannot kick its own local player (it removes it itself) */
+        let (hub, mut rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        drain(rx.get_mut("A-host").unwrap());
+        handle_kick(&state, "A-host", op(r#"{"op":"kick","slot":2}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("cannot_kick"));
+    }
+
+    #[tokio::test]
+    async fn a_local_player_cannot_lead_or_be_handed_the_lead() {
+        let (hub, mut rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        let id = hub.inner.lock().await.lobbies["A"].slots[2].as_ref().unwrap().player_id.clone();
+        drain(rx.get_mut("A-host").unwrap());
+        handle_transfer_host(&hub, "A-host", op(&format!(r#"{{"op":"transfer_host","to_player_id":"{id}"}}"#)))
+            .await
+            .unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("is_local_player"));
+        let g = hub.inner.lock().await;
+        assert!(!may_lead(&g.lobbies["A"], &id));
+        assert_eq!(g.lobbies["A"].host_player_id, "A-host");
+    }
+
+    #[tokio::test]
+    async fn a_local_player_is_as_ready_as_its_owner_and_the_room_needs_two_computers() {
+        let (hub, mut rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-host", r#"{"op":"local_add"}"#).await; /* seat 2 */
+        drain(rx.get_mut("A-host").unwrap());
+        handle_set_ready(&hub, "A-host", op(r#"{"op":"set_ready","ready":true}"#)).await.unwrap();
+        let up = drain(rx.get_mut("A-host").unwrap()).pop().unwrap();
+        assert_eq!(up["all_ready"], false, "the other computer is not ready");
+        let rows = up["slots"].as_array().unwrap();
+        assert!(rows.iter().filter(|r| r["slot"] != 1).all(|r| r["ready"] == true), "owner and local");
+        handle_set_ready(&hub, "A-g1", op(r#"{"op":"set_ready","ready":true}"#)).await.unwrap();
+        let up = drain(rx.get_mut("A-host").unwrap()).pop().unwrap();
+        assert_eq!(up["all_ready"], true);
+        /* one computer and two people: never all ready, and Play is refused */
+        let (hub, mut rx) = hub_with_clients(local_room(1, false), &["A-host"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        handle_set_ready(&hub, "A-host", op(r#"{"op":"set_ready","ready":true}"#)).await.unwrap();
+        let up = drain(rx.get_mut("A-host").unwrap()).pop().unwrap();
+        assert_eq!(up["player_count"], 2);
+        assert_eq!(up["all_ready"], false);
+        assert_eq!(start_lobby(&state, "A", None, Some("A-host"), true).await, Err("need_players"));
+    }
+
+    #[tokio::test]
+    async fn the_launch_lists_the_local_seats_and_counts_computers() {
+        let (hub, mut rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        drain(rx.get_mut("A-host").unwrap());
+        start_lobby(&state, "A", None, Some("A-host"), false).await.unwrap();
+        let launch = drain(rx.get_mut("A-host").unwrap()).into_iter().find(|m| m["op"] == "launch").unwrap();
+        assert_eq!(launch["player_count"], 3);
+        assert_eq!(launch["computer_count"], 2);
+        let slots = launch["slots"].as_array().unwrap();
+        assert_eq!(slots.iter().filter(|r| r["local_of"] == "A-g1").count(), 1);
+        /* a running match keeps both seats */
+        assert_eq!(seats(&hub.inner.lock().await.lobbies["A"]), 3);
+    }
+
+    #[tokio::test]
+    async fn lowering_local_players_to_zero_removes_them() {
+        let (hub, mut rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        drain(rx.get_mut("A-host").unwrap());
+        handle_set_match_caps(
+            &hub,
+            "A-host",
+            op(r#"{"op":"set_match_caps","match_caps":{"relay_via":"server","local_players":0}}"#),
+        )
+        .await
+        .unwrap();
+        let up = drain(rx.get_mut("A-host").unwrap()).into_iter().rev().find(|m| m["op"] == "lobby_update").unwrap();
+        assert_eq!(up["player_count"], 2);
+        assert!(up["slots"].as_array().unwrap().iter().all(|r| r.get("local_of").is_none()));
+    }
+
+    #[tokio::test]
+    async fn turning_server_hosting_off_frees_the_leaders_seat_from_a_local_player() {
+        let (hub, mut rx) = hub_with_clients(local_room(2, true), &["A-host", "A-g1"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        handle_move(&state, "A-host", op(r#"{"op":"move","from_slot":2,"to_slot":0}"#)).await.unwrap();
+        {
+            let g = hub.inner.lock().await;
+            assert_eq!(g.lobbies["A"].locals_of("A-g1").next(), Some(0));
+            assert_eq!(g.lobbies["A"].seat_of("A-host"), Some(2));
+        }
+        drain(rx.get_mut("A-host").unwrap());
+        handle_set_match_caps(
+            &hub,
+            "A-host",
+            op(r#"{"op":"set_match_caps","match_caps":{"relay_via":"server","local_players":1}}"#),
+        )
+        .await
+        .unwrap();
+        let g = hub.inner.lock().await;
+        let l = &g.lobbies["A"];
+        assert_eq!(l.seat_of("A-host"), Some(0), "the leader runs the hub");
+        assert_eq!(l.locals_of("A-g1").next(), Some(2), "the local player took the leader's old seat");
+        let caps = l.match_caps.clone();
+        assert_eq!(host_relay_decision(l, &caps), Ok("server_relay"));
+    }
+
+    #[tokio::test]
+    async fn signals_and_chat_skip_local_players_and_capacity_counts_computers() {
+        let (hub, mut rx) = hub_with_clients(local_room(2, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        let id = hub.inner.lock().await.lobbies["A"].slots[2].as_ref().unwrap().player_id.clone();
+        drain(rx.get_mut("A-host").unwrap());
+        drain(rx.get_mut("A-g1").unwrap());
+        /* a signal to a local id reaches nobody; a WebRTC one to it is refused */
+        handle_signal(&hub, "A-host", op(&format!(r#"{{"op":"signal","type":131,"to_player_id":"{id}","text":"x"}}"#)))
+            .await
+            .unwrap();
+        assert!(!is_signalled(&drain(rx.get_mut("A-g1").unwrap())));
+        {
+            let g = hub.inner.lock().await;
+            assert_eq!(webrtc_signal_refusal(&g.lobbies["A"], "A-host", &id), Some("webrtc_bad_target"));
+            /* seats vs computers in the budget and the transport */
+            assert_eq!(match_members(&g.lobbies["A"]), 2);
+            assert_eq!(player_count(&g.lobbies["A"]), 3);
+            assert_eq!(g.lobbies["A"].computer_count(), 2);
+        }
+        /* chat reaches the connections once each */
+        handle_chat(&hub, "A-g1", op(r#"{"op":"chat","text":"hi"}"#)).await.unwrap();
+        assert_eq!(drain(rx.get_mut("A-host").unwrap()).iter().filter(|m| m["op"] == "chat").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_full_room_counts_seats_for_a_joiner_and_reports_computers() {
+        let mut l = local_room(2, false);
+        l.max_slots = 3;
+        l.slots.truncate(3);
+        let (hub, _rx) = hub_with_clients(l, &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        let mut g = hub.inner.lock().await;
+        g.clients.insert("J".into(), test_client("J"));
+        match seat_joiner_locked(&mut g, "A", "J", "1.2.3.4", "0.0.0.0:1", None, None) {
+            SeatResult::Err(code) => assert_eq!(code, "full"),
+            SeatResult::Ok { .. } => panic!("the local player holds the last seat"),
+            _ => panic!("unexpected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_clears_the_local_seat_too() {
+        let (hub, _rx) = hub_with_clients(local_room(2, true), &["A-host", "A-g1"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        /* the socket handler's exit path */
+        client_leave(&state, "A-g1").await;
+        let g = hub.inner.lock().await;
+        assert_eq!(seats(&g.lobbies["A"]), 1);
+    }
+
+    /* A room of `seats` seats with the cap at `cap`, owners A-host, A-g1... */
+    fn big_room(seats: usize, owners: usize, cap: u32, host: bool) -> Lobby {
+        let mut l = lobby(seats, 0);
+        l.lobby_id = "A".into();
+        l.host_player_id = "A-host".into();
+        let mut caps = json!({"relay_via": "server", "local_players": cap});
+        if host {
+            caps["host"] = json!("server");
+        }
+        l.match_caps = sanitize_match_caps(Some(caps));
+        for i in 0..owners {
+            let id = if i == 0 { "A-host".to_string() } else { format!("A-g{i}") };
+            *l.seat_mut(i).unwrap() = Some(slot(&id));
+        }
+        l
+    }
+
+    async fn set_cap(hub: &WsLobbyHub, who: &str, cap: u32) {
+        handle_set_match_caps(
+            hub,
+            who,
+            op(&format!(
+                r#"{{"op":"set_match_caps","match_caps":{{"relay_via":"server","local_players":{cap}}}}}"#
+            )),
+        )
+        .await
+        .unwrap();
+    }
+
+    /* `drain` stops at the first lag notice of the 4-message test channel;
+     * this one reads on, for the tests that send many updates. */
+    fn flush(rx: &mut broadcast::Receiver<String>) -> Vec<Value> {
+        use broadcast::error::TryRecvError;
+        let mut out = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(m) => out.push(serde_json::from_str(&m).unwrap()),
+                Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break out,
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn locals(l: &Lobby, owner: &str) -> Vec<usize> {
+        l.locals_of(owner).collect()
+    }
+
+    #[tokio::test]
+    async fn a_member_adds_three_local_players_quickly_and_no_fourth() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 2, 3, false), &["A-host", "A-g1"]).await;
+        for _ in 0..3 {
+            add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        }
+        assert_eq!(drain(rx.get_mut("A-g1").unwrap()).iter().filter(|m| m["op"] == "error").count(), 0);
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("local_limit"));
+        /* the others are not held to it: each owner has its own three */
+        for _ in 0..3 {
+            add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        }
+        let g = hub.inner.lock().await;
+        let l = &g.lobbies["A"];
+        assert_eq!(locals(l, "A-g1").len(), 3);
+        assert_eq!(locals(l, "A-host").len(), 3);
+        assert_eq!(player_count(l), 8);
+        assert_eq!(l.computer_count(), 2);
+        let mut names: Vec<String> = l.slots.iter().flatten().map(|s| s.display_name.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 8, "default names are unique: {names:?}");
+    }
+
+    #[tokio::test]
+    async fn the_cap_in_the_room_is_the_limit_whatever_the_owner_asks() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 2, 2, false), &["A-host", "A-g1"]).await;
+        for _ in 0..3 {
+            add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        }
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("local_limit"));
+        assert_eq!(locals(&hub.inner.lock().await.lobbies["A"], "A-g1").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_member_removes_one_local_player_by_seat_or_all() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 2, 3, false), &["A-host", "A-g1"]).await;
+        for _ in 0..3 {
+            add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        }
+        assert_eq!(locals(&hub.inner.lock().await.lobbies["A"], "A-g1"), vec![2, 3, 4]);
+        drain(rx.get_mut("A-g1").unwrap());
+        let rm = |sl: &str| op(&format!(r#"{{"op":"local_remove"{sl}}}"#));
+        /* not a local seat, not mine, out of range, the gallery, empty */
+        for bad in [1, 0, 5, 12, 64, 99999] {
+            handle_local_remove(&hub, "A-g1", rm(&format!(r#","slot":{bad}"#))).await.unwrap();
+            assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("no_local_player"), "slot {bad}");
+        }
+        handle_local_remove(&hub, "A-host", rm(r#","slot":3"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-host").unwrap()).as_deref(), Some("no_local_player"));
+        assert_eq!(locals(&hub.inner.lock().await.lobbies["A"], "A-g1"), vec![2, 3, 4]);
+        {
+            let mut g = hub.inner.lock().await;
+            g.lobbies.get_mut("A").unwrap().slots[1].as_mut().unwrap().ready = true;
+        }
+        handle_local_remove(&hub, "A-g1", rm(r#","slot":3"#)).await.unwrap();
+        {
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert_eq!(locals(l, "A-g1"), vec![2, 4]);
+            assert!(l.slots.iter().flatten().all(|s| !s.ready), "a roster change clears Ready");
+        }
+        handle_local_remove(&hub, "A-g1", rm("")).await.unwrap();
+        assert_eq!(player_count(&hub.inner.lock().await.lobbies["A"]), 2);
+        /* nothing left: both forms answer no_local_player */
+        handle_local_remove(&hub, "A-g1", rm("")).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("no_local_player"));
+    }
+
+    #[tokio::test]
+    async fn local_players_move_one_by_one_and_only_the_owners_own() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 3, 3, false), &["A-host", "A-g1", "A-g2"]).await;
+        let state = test_state(hub.clone());
+        for _ in 0..2 {
+            add(&hub, "A-g1", r#"{"op":"local_add"}"#).await; /* 3, 4 */
+        }
+        add(&hub, "A-g2", r#"{"op":"local_add","to_slot":7}"#).await;
+        drain(rx.get_mut("A-g1").unwrap());
+        let mv = |sl: usize, t: usize| op(&format!(r#"{{"op":"seat_move","slot":{sl},"to_slot":{t}}}"#));
+        handle_seat_move(&state, "A-g1", mv(4, 9)).await.unwrap();
+        assert_eq!(locals(&hub.inner.lock().await.lobbies["A"], "A-g1"), vec![3, 9]);
+        /* another owner's local, mine-as-a-computer, an empty seat, the gallery */
+        for bad in [7, 1, 5] {
+            handle_seat_move(&state, "A-g1", mv(bad, 10)).await.unwrap();
+            assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("no_local_player"), "slot {bad}");
+        }
+        handle_seat_move(&state, "A-g1", mv(3, 99)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("bad_slot"));
+        handle_seat_move(&state, "A-g1", mv(3, 7)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("slot_taken"));
+        assert_eq!(locals(&hub.inner.lock().await.lobbies["A"], "A-g2"), vec![7]);
+    }
+
+    #[tokio::test]
+    async fn lowering_the_cap_keeps_each_owners_lowest_seats() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 2, 3, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add","to_slot":9}"#).await;
+        add(&hub, "A-g1", r#"{"op":"local_add","to_slot":4}"#).await;
+        add(&hub, "A-g1", r#"{"op":"local_add","to_slot":6}"#).await;
+        add(&hub, "A-host", r#"{"op":"local_add","to_slot":11}"#).await;
+        add(&hub, "A-host", r#"{"op":"local_add","to_slot":2}"#).await;
+        flush(rx.get_mut("A-host").unwrap());
+        {
+            let mut g = hub.inner.lock().await;
+            for s in g.lobbies.get_mut("A").unwrap().slots.iter_mut().flatten() {
+                s.ready = true;
+            }
+        }
+        set_cap(&hub, "A-host", 1).await;
+        {
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert_eq!(locals(l, "A-g1"), vec![4]);
+            assert_eq!(locals(l, "A-host"), vec![2]);
+            assert!(l.slots.iter().flatten().all(|s| !s.ready));
+        }
+        let up = drain(rx.get_mut("A-host").unwrap()).into_iter().rev().find(|m| m["op"] == "lobby_update").unwrap();
+        assert_eq!(up["player_count"], 4);
+        /* the same cap again changes nothing */
+        set_cap(&hub, "A-host", 1).await;
+        assert_eq!(player_count(&hub.inner.lock().await.lobbies["A"]), 4);
+        set_cap(&hub, "A-host", 2).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        assert_eq!(locals(&hub.inner.lock().await.lobbies["A"], "A-g1"), vec![3, 4]);
+        set_cap(&hub, "A-host", 0).await;
+        assert_eq!(player_count(&hub.inner.lock().await.lobbies["A"]), 2);
+    }
+
+    #[test]
+    fn enforce_local_caps_is_deterministic_and_leaves_computers_alone() {
+        let mut l = big_room(8, 2, 3, true);
+        for (i, owner) in [(2, "A-g1"), (3, "A-host"), (4, "A-g1"), (5, "A-g1"), (6, "A-host")] {
+            let mut s = slot(&format!("local-{i}"));
+            s.local_of = Some(owner.to_string());
+            l.slots[i] = Some(s);
+        }
+        let caps = sanitize_match_caps(Some(json!({"relay_via": "server", "host": "server", "local_players": 2})));
+        assert!(enforce_local_caps(&mut l, &caps));
+        assert_eq!(locals(&l, "A-g1"), vec![2, 4]);
+        assert_eq!(locals(&l, "A-host"), vec![3, 6]);
+        assert!(l.seat_of("A-host").is_some() && l.seat_of("A-g1").is_some());
+        assert!(!enforce_local_caps(&mut l, &caps), "nothing more to do");
+    }
+
+    #[tokio::test]
+    async fn switching_to_player_hosting_clears_seat_zero_with_several_locals_around() {
+        let (hub, mut rx) = hub_with_clients(big_room(4, 2, 3, true), &["A-host", "A-g1"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await; /* 2 */
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await; /* 3 */
+        handle_move(&state, "A-host", op(r#"{"op":"move","from_slot":3,"to_slot":0}"#)).await.unwrap();
+        assert_eq!(hub.inner.lock().await.lobbies["A"].locals_of("A-g1").next(), Some(0));
+        drain(rx.get_mut("A-host").unwrap());
+        set_cap(&hub, "A-host", 3).await;
+        let g = hub.inner.lock().await;
+        let l = &g.lobbies["A"];
+        assert_eq!(l.seat_of("A-host"), Some(0));
+        assert_eq!(locals(l, "A-g1").len(), 2, "both survive: the leader's old seat took one");
+        assert!(!l.is_local_seat(0));
+    }
+
+    #[tokio::test]
+    async fn a_full_player_hosted_room_drops_the_local_that_cannot_leave_seat_zero() {
+        /* the leader sits at seat 2, every other seat is taken: the local
+         * player at seat 0 swaps with the leader, so nobody is lost */
+        let (hub, _rx) = hub_with_clients(big_room(4, 2, 3, true), &["A-host", "A-g1"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        handle_move(&state, "A-host", op(r#"{"op":"move","from_slot":3,"to_slot":0}"#)).await.unwrap();
+        set_cap(&hub, "A-host", 3).await;
+        let g = hub.inner.lock().await;
+        assert_eq!(player_count(&g.lobbies["A"]), 4);
+        assert_eq!(g.lobbies["A"].seat_of("A-host"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn seat_swaps_and_the_lead_pass_move_several_locals_correctly() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 3, 3, true), &["A-host", "A-g1", "A-g2"]).await;
+        let state = test_state(hub.clone());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await; /* 3 */
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await; /* 4 */
+        add(&hub, "A-g2", r#"{"op":"local_add"}"#).await; /* 5 */
+        drain(rx.get_mut("A-host").unwrap());
+        /* the leader trades seats with a local: it goes to the leader's old seat */
+        let mv = |f: usize, t: usize| op(&format!(r#"{{"op":"move","from_slot":{f},"to_slot":{t}}}"#));
+        handle_move(&state, "A-host", mv(0, 4)).await.unwrap();
+        {
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert_eq!(l.seat_of("A-host"), Some(4));
+            assert_eq!(locals(l, "A-g1"), vec![0, 3]);
+        }
+        /* an owner never ends up in the gallery while any of its locals sit */
+        assert_eq!(swap_refusal(&hub.inner.lock().await.lobbies["A"], 1, 64), Some("has_local_player"));
+        /* the lead goes to a real player; the locals stay, each with its owner */
+        {
+            let mut g = hub.inner.lock().await;
+            let l = g.lobbies.get_mut("A").unwrap();
+            pass_lead(l, "A-g1");
+            assert_eq!(l.host_player_id, "A-g1");
+            assert_eq!(locals(l, "A-g1").len(), 2);
+            assert_eq!(locals(l, "A-g2").len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn kicking_any_of_the_seats_removes_the_computer_and_all_its_locals() {
+        for kicked_seat in [1usize, 3, 4, 5] {
+            let (hub, mut rx) = hub_with_clients(big_room(12, 3, 3, false), &["A-host", "A-g1", "A-g2"]).await;
+            let state = test_state(hub.clone());
+            for _ in 0..3 {
+                add(&hub, "A-g1", r#"{"op":"local_add"}"#).await; /* 3, 4, 5 */
+            }
+            add(&hub, "A-g2", r#"{"op":"local_add"}"#).await; /* 6 */
+            flush(rx.get_mut("A-g1").unwrap());
+            handle_kick(&state, "A-host", op(&format!(r#"{{"op":"kick","slot":{kicked_seat}}}"#))).await.unwrap();
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert!(l.seat_of("A-g1").is_none(), "seat {kicked_seat}");
+            assert!(locals(l, "A-g1").is_empty());
+            assert_eq!(locals(l, "A-g2").len(), 1, "the others keep theirs");
+            assert_eq!(player_count(l), 3);
+            drop(g);
+            assert!(flush(rx.get_mut("A-g1").unwrap()).iter().any(|m| m["op"] == "kicked"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owner_leaving_or_dropping_takes_all_its_locals_and_the_seats_are_free_again() {
+        let (hub, _rx) = hub_with_clients(big_room(12, 3, 3, true), &["A-host", "A-g1", "A-g2"]).await;
+        let state = test_state(hub.clone());
+        for _ in 0..3 {
+            add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        }
+        add(&hub, "A-g2", r#"{"op":"local_add"}"#).await;
+        client_leave(&state, "A-g1").await;
+        {
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert_eq!(player_count(l), 3);
+            assert!(l.slots.iter().flatten().all(|s| s.local_of.as_deref() != Some("A-g1")));
+        }
+        /* a rejoin is a new connection and starts from nothing: no stale seats */
+        {
+            let mut g = hub.inner.lock().await;
+            g.clients.insert("A-g1".into(), {
+                let mut c = test_client("A-g1");
+                c.lobby_id = Some("A".into());
+                c
+            });
+            let l = g.lobbies.get_mut("A").unwrap();
+            let i = l.slots.iter().position(|s| s.is_none()).unwrap();
+            l.slots[i] = Some(slot("A-g1"));
+        }
+        assert!(locals(&hub.inner.lock().await.lobbies["A"], "A-g1").is_empty());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        assert_eq!(locals(&hub.inner.lock().await.lobbies["A"], "A-g1").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_leader_leaving_with_locals_around_passes_the_room_to_a_real_player() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 3, 3, true), &["A-host", "A-g1", "A-g2"]).await;
+        let state = test_state(hub.clone());
+        for _ in 0..3 {
+            add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        }
+        add(&hub, "A-g2", r#"{"op":"local_add"}"#).await;
+        drain(rx.get_mut("A-g1").unwrap());
+        client_leave(&state, "A-host").await;
+        let g = hub.inner.lock().await;
+        let l = &g.lobbies["A"];
+        assert!(
+            l.slots.iter().flatten().all(|s| s.local_of.as_deref() != Some("A-host")),
+            "the leader's locals left with it"
+        );
+        assert_ne!(l.host_player_id, "A-host");
+        assert!(l.seat_of(&l.host_player_id).is_some_and(|s| !l.is_local_seat(s)));
+        assert_eq!(player_count(l), 3);
+    }
+
+    #[tokio::test]
+    async fn a_room_of_twelve_seats_with_locals_fills_up_and_refuses_the_next() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 3, 3, false), &["A-host", "A-g1", "A-g2"]).await;
+        for who in ["A-host", "A-g1", "A-g2"] {
+            for _ in 0..3 {
+                add(&hub, who, r#"{"op":"local_add"}"#).await;
+            }
+        }
+        assert_eq!(player_count(&hub.inner.lock().await.lobbies["A"]), 12);
+        flush(rx.get_mut("A-g2").unwrap());
+        /* the per-owner cap binds first */
+        add(&hub, "A-g2", r#"{"op":"local_add"}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-g2").unwrap()).as_deref(), Some("local_limit"));
+        let (hub, mut rx) = hub_with_clients(big_room(12, 4, 3, false), &["A-host", "A-g1", "A-g2", "A-g3"]).await;
+        for who in ["A-host", "A-g1", "A-g2"] {
+            for _ in 0..3 {
+                add(&hub, who, r#"{"op":"local_add"}"#).await;
+            }
+        }
+        flush(rx.get_mut("A-g3").unwrap());
+        add(&hub, "A-g3", r#"{"op":"local_add"}"#).await;
+        let err = flush(rx.get_mut("A-g3").unwrap()).into_iter().find(|m| m["op"] == "error");
+        assert_eq!(err.unwrap()["code"], "room_full");
+    }
+
+    #[tokio::test]
+    async fn a_match_still_needs_two_computers_however_many_locals() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 1, 3, false), &["A-host"]).await;
+        let state = test_state(hub.clone());
+        for _ in 0..3 {
+            add(&hub, "A-host", r#"{"op":"local_add"}"#).await;
+        }
+        {
+            let g = hub.inner.lock().await;
+            assert_eq!(player_count(&g.lobbies["A"]), 4);
+            assert_eq!(g.lobbies["A"].computer_count(), 1);
+        }
+        drain(rx.get_mut("A-host").unwrap());
+        assert_eq!(start_lobby(&state, "A", None, Some("A-host"), false).await, Err("need_players"));
+    }
+
+    #[tokio::test]
+    async fn local_players_cannot_be_added_while_the_match_runs_or_in_automatch() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 2, 3, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        {
+            hub.inner.lock().await.lobbies.get_mut("A").unwrap().playing = true;
+        }
+        drain(rx.get_mut("A-g1").unwrap());
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("match_running"));
+        handle_local_remove(&hub, "A-g1", op(r#"{"op":"local_remove","slot":2}"#)).await.unwrap();
+        assert_eq!(code_of(rx.get_mut("A-g1").unwrap()).as_deref(), Some("match_running"));
+        assert_eq!(locals(&hub.inner.lock().await.lobbies["A"], "A-g1"), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn a_signal_for_a_local_seat_comes_from_the_owners_connection() {
+        let (hub, mut rx) = hub_with_clients(big_room(12, 2, 3, false), &["A-host", "A-g1"]).await;
+        add(&hub, "A-g1", r#"{"op":"local_add"}"#).await;
+        drain(rx.get_mut("A-host").unwrap());
+        handle_signal(&hub, "A-g1", op(r#"{"op":"signal","type":132,"to_player_id":"A-host","text":"{\"seat\":2}"}"#))
+            .await
+            .unwrap();
+        let got = drain(rx.get_mut("A-host").unwrap());
+        let sig = got.iter().find(|m| m["op"] == "signal").expect("the leader gets it");
+        assert_eq!(sig["from_player_id"], "A-g1");
+    }
 }
 
 #[cfg(test)]
@@ -9306,6 +10796,7 @@ mod hub_lock_tests {
             country: String::new(),
             ice_path: None,
             ice_path_at: None,
+            local_of: None,
         };
         // A seat outside the table leaves the client unseated.
         if let Some(cell) = g.lobbies.get_mut(lid).unwrap().seat_mut(seat) {
@@ -9349,6 +10840,7 @@ mod hub_lock_tests {
                     playing: false,
                     started_at: None,
                     run_kind: None,
+                direct_run: false,
                     refused_why: None,
                     lead_request: None,
                     lead_declined: HashMap::new(),
@@ -9474,6 +10966,68 @@ mod hub_lock_tests {
         assert_eq!(drained(&mut rxs[1]).len(), 1);
         assert_eq!(drained(&mut rxs[2]).len(), 1);
         assert!(drained(&mut rxs[0]).is_empty());
+    }
+
+    /// W2 WebRTC signals (150..=152): seated, addressed to one player,
+    /// player-hosted room, host on one end.
+    #[tokio::test]
+    async fn webrtc_signals_follow_the_host_star_rules() {
+        let (hub, mut rxs) = signal_hub().await;
+        {
+            /* a third player, "c" at seat 2 */
+            let mut g = hub.inner.lock().await;
+            let l = g.lobbies.get_mut("L").unwrap();
+            l.max_slots = 3;
+            l.slots.push(None);
+            rxs.push(seat_for_signal(&mut g, "L", "c", 2));
+        }
+        let (a, b, s, c) = (0, 1, 2, 4);
+        for ty in [150, 151, 152] {
+            /* guest -> host and host -> guest pass */
+            handle_signal(&hub, "b", sig(ty, "sdp", Some("a"))).await.unwrap();
+            assert_eq!(drained(&mut rxs[a]).len(), 1, "type {ty} guest->host");
+            handle_signal(&hub, "a", sig(ty, "sdp", Some("b"))).await.unwrap();
+            assert_eq!(drained(&mut rxs[b]).len(), 1, "type {ty} host->guest");
+            /* guest -> guest refused */
+            handle_signal(&hub, "b", sig(ty, "sdp", Some("c"))).await.unwrap();
+            assert!(drained(&mut rxs[c]).is_empty(), "type {ty} guest->guest");
+            /* broadcast refused, from host and from guest */
+            handle_signal(&hub, "a", sig(ty, "sdp", None)).await.unwrap();
+            handle_signal(&hub, "b", sig(ty, "sdp", None)).await.unwrap();
+            for rx in rxs.iter_mut() {
+                assert!(drained(rx).is_empty(), "type {ty} broadcast");
+            }
+            /* spectator refused, targeted or not, even at the host */
+            handle_signal(&hub, "s", sig(ty, "sdp", Some("a"))).await.unwrap();
+            handle_signal(&hub, "s", sig(ty, "sdp", None)).await.unwrap();
+            /* nobody may address a spectator either */
+            handle_signal(&hub, "a", sig(ty, "sdp", Some("s"))).await.unwrap();
+            for rx in rxs.iter_mut() {
+                assert!(drained(rx).is_empty(), "type {ty} spectator");
+            }
+            let _ = s;
+        }
+        /* the neighbouring types are untouched: broadcast still works */
+        handle_signal(&hub, "b", sig(149, "x", None)).await.unwrap();
+        handle_signal(&hub, "b", sig(153, "x", None)).await.unwrap();
+        assert_eq!(drained(&mut rxs[a]).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn webrtc_signals_are_refused_in_a_server_hosted_room() {
+        let (hub, mut rxs) = signal_hub().await;
+        hub.inner.lock().await.lobbies.get_mut("L").unwrap().match_caps =
+            sanitize_match_caps(Some(json!({"host": "server"})));
+        handle_signal(&hub, "b", sig(150, "sdp", Some("a"))).await.unwrap();
+        handle_signal(&hub, "a", sig(151, "sdp", Some("b"))).await.unwrap();
+        for rx in rxs.iter_mut() {
+            assert!(drained(rx).is_empty());
+        }
+        /* a player-hosted room is fine */
+        hub.inner.lock().await.lobbies.get_mut("L").unwrap().match_caps =
+            sanitize_match_caps(Some(json!({"host": "player"})));
+        handle_signal(&hub, "b", sig(150, "sdp", Some("a"))).await.unwrap();
+        assert_eq!(drained(&mut rxs[0]).len(), 1);
     }
 
     #[tokio::test]

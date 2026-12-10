@@ -85,13 +85,16 @@ function initLeave({ label, question, note, onLeave }) {
 }
 
 // page: 'practice' | 'online' (for measure.js). env: the match's settings.
+// people: one { device, keys, pad } per person at this computer (keys.js initPlayers().launch().people,
+// written by writeKeysIni); without it, one person on keyboard and gamepad.
 // prepare(FS): page files to write before main (keys are written here).
 // onStatus(text, isError): loading messages. pacer: the default when the
 // address has no ?pacer= ('raf' stops with a hidden tab; 'auto' keeps ticking,
 // which an online match needs). measure: extra fields for measure.js.
 // leave: the Leave button's words and what leaving does (initLeave); the
 // default quits practice to a fresh page.
-export function launchGame({ page, env, rom, prepare, onReady, onExit, onStatus = () => {}, pacer = 'raf', measure = {},
+export function launchGame({ page, env, rom, prepare, people = null, direct = null, onReady, onExit, onMatchOver = null, linkOk = null,
+                             onStatus = () => {}, pacer = 'raf', measure = {},
                              leave = { label: 'Quit', question: 'Quit the game?', onLeave: () => location.reload() } }) {
   // Developer knobs from the address only where the page is served locally.
   const q = new URLSearchParams(DEV_HOST ? location.search : '');
@@ -103,15 +106,29 @@ export function launchGame({ page, env, rom, prepare, onReady, onExit, onStatus 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   window.nhl94Boot = {
     rom, env, args: ['/rom/NHL94.bin'],
-    prepare: (FS) => { writeKeysIni(FS); if (prepare) prepare(FS); },
+    prepare: (FS) => { writeKeysIni(FS, people); if (prepare) prepare(FS); },
     onReady: () => { resumeAudio(); if (onReady) onReady(); },
   };
+  // Direct match: { channels: { "<wire slot>": RTCDataChannel } }, open, handed over for the engine.
+  if (direct) window.nhl94Boot.direct = direct;
   window.Module = {
     canvas,
     print: (t) => console.log(t),
     printErr: (t) => console.warn(t),
     setStatus: (t) => { if (t) onStatus(t, false); },
     onExit,
+    // An online match the engine ended (the host left, this player was dropped, ...): the
+    // engine stays loaded (EXIT_RUNTIME=0), so it says so here (runner/main.c web_match_over).
+    // The save file is written to IndexedDB first, then the page hears why.
+    onMatchOver: onMatchOver && ((why) => {
+      let done = false;
+      const go = () => { if (!done) { done = true; onMatchOver(why); } };
+      try { Module.FS.syncfs(false, go); } catch (e) { go(); }
+      setTimeout(go, 2000);
+    }),
+    // A browser-hosted match: whether the page's lobby connection is open, the host's
+    // evidence that a silent guest is that guest's loss (runner/netplay/genesis_netplay.c).
+    nhl94LinkOk: linkOk,
     onHudToggle: (on) => localStorage.setItem('nhl94.hud', on ? '1' : '0'),
     webHostPacer: q.get('pacer') || pacer,     // runner/web_host.js
     webHostLock: q.get('lock') !== '0',        // dev: ?lock=0, no display lock (lever C)

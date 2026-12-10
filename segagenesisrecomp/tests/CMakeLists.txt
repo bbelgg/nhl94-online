@@ -389,6 +389,19 @@ if(TARGET SDL2::SDL2)
     genesisrecomp_runner_target(gamepad_fallback_test)
     add_test(NAME gamepad_fallback COMMAND gamepad_fallback_test)
 
+    add_executable(local_pads_test runtime/local_pads_test.c
+        "${CMAKE_CURRENT_LIST_DIR}/../runner/gamepad.c"
+        "${CMAKE_CURRENT_LIST_DIR}/../runner/input_map.c")
+    target_include_directories(local_pads_test PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/../runner"
+        "${CMAKE_CURRENT_LIST_DIR}/../runner/include"
+        "${CMAKE_CURRENT_LIST_DIR}/../runner/external/clowncommon"
+        ${SDL2_PARENT_INCLUDE_DIRS})
+    target_compile_definitions(local_pads_test PRIVATE OWN_BACKEND=1)
+    target_link_libraries(local_pads_test PRIVATE SDL2::SDL2)
+    genesisrecomp_runner_target(local_pads_test)
+    add_test(NAME local_pads COMMAND local_pads_test)
+
     add_executable(window_events_test runtime/window_events_test.c
         "${CMAKE_CURRENT_LIST_DIR}/../runner/fiber_compat.c")
     target_include_directories(window_events_test PRIVATE

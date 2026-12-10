@@ -44,6 +44,7 @@ void rnet_ih_frame_to_contract(const RNetRbFrame *frame, RNetInputContractFrame 
     out->buttons = frame->buttons;
     out->stick_x = frame->stick_x;
     out->stick_y = frame->stick_y;
+    out->rx = frame->rx;
     out->is_predicted = frame->is_predicted ? 1u : 0u;
 }
 

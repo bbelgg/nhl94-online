@@ -42,7 +42,8 @@
  * A seat's ack trails what it already holds by its RTT (10-30 ticks over a
  * relay), so starting every SEAL at the slowest ack resent the same window of
  * substitutions every tick -- a full 1.2 KB SEAL at 60/s whenever anyone was
- * substituted. SEALs arrive in order; this overlap rides out a lost one or two,
+ * substituted. SEALs may arrive late or out of order (the receiver tolerates
+ * it: rnet_session.c auth_on_seal); this overlap rides out a lost one or two,
  * and a seat that misses more falls past AU_CATCHUP_LAG and is caught up on
  * its own (above). */
 #define AU_SEAL_REDUNDANCY 12u
@@ -100,6 +101,12 @@ static void au_substitute(RNetRbDriver *d, int slot, uint32_t tick, RNetRbFrame 
     if (tick > 0u && rnet_ih_get(&d->ih, slot, tick - 1u, &prev) && prev.is_valid) {
         *out = prev;
         out->buttons = (uint16_t)(prev.buttons & keep);
+        if (d->cfg.auth_hold_stick_x_mask)
+            out->stick_x = (int8_t)((uint8_t)prev.stick_x & d->cfg.auth_hold_stick_x_mask);
+        if (d->cfg.auth_hold_stick_y_mask)
+            out->stick_y = (int8_t)((uint8_t)prev.stick_y & d->cfg.auth_hold_stick_y_mask);
+        if (d->cfg.auth_hold_rx_mask)
+            out->rx = (uint8_t)(prev.rx & d->cfg.auth_hold_rx_mask);
     } else {
         rb_row_neutral(d, slot, tick, out);
     }
@@ -549,8 +556,8 @@ static void au_authority_pump(RNetRbDriver *d)
          * AU_CATCHUP_SEALS per tick. Each range is sent ONCE: the seat's cursor
          * moves past what a SEAL covered, at most AU_CATCHUP_AHEAD ticks past
          * its ack, and rewinds to the ack only when that stalls for
-         * AU_CATCHUP_REWIND_MS (SEALs ride in order over the relay; a lost one
-         * shows as a stalled ack). Resending from the ack every tick flooded
+         * AU_CATCHUP_REWIND_MS (a lost SEAL shows as a stalled ack; arrival
+         * order does not matter). Resending from the ack every tick flooded
          * the uplink: 1.2 KB x 120/s on top of the rows, the browser's send
          * buffer filled and the relay link shed every datagram -- the stall of
          * one guest froze the whole room. Nothing extra while congested. */
@@ -814,9 +821,7 @@ static void au_reconcile(RNetRbDriver *d)
             }
             if (!fin)
                 tick_final = 0;
-            if (!rnet_ih_get(&d->ih, k, t, &used) || !used.is_valid ||
-                known.buttons != used.buttons || known.stick_x != used.stick_x ||
-                known.stick_y != used.stick_y) {
+            if (!rnet_ih_get(&d->ih, k, t, &used) || !used.is_valid || !rb_rows_equal(&known, &used)) {
                 if (t < first)
                     first = t;
             }

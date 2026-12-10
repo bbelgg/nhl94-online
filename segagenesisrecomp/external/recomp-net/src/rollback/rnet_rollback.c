@@ -507,7 +507,8 @@ RNetInputContractDecision rnet_rb_decide_stick_replace(RNetRbSession *s,
     }
     if (s->cfg.strict_inputs &&
         (published->buttons != wire->buttons ||
-         published->stick_x != wire->stick_x || published->stick_y != wire->stick_y))
+         published->stick_x != wire->stick_x || published->stick_y != wire->stick_y ||
+         published->rx != wire->rx))
     {
         return nRNetInputContractRewind;
     }

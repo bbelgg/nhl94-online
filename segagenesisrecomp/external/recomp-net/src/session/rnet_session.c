@@ -1374,15 +1374,36 @@ static void auth_store_sub(RNetSession *s, int slot, rnet_u32 tick, const RNetRb
 }
 
 /* A SEAL is complete for [from, through]: adopt it when it starts at or before
- * the first tick we lack, so the sealed range stays contiguous. */
+ * the first tick we lack, so the sealed range stays contiguous.
+ *
+ * Order tolerance (a datagram carrier may reorder, e.g. an unordered WebRTC
+ * DataChannel; the relay's WebSocket never did). SEALs are cumulative: each
+ * names every substitution in [from, through], and a substitution is final
+ * once sealed. So the sealed range itself is already safe in any order -- an
+ * older SEAL arriving after a newer one has through < auth_next and is
+ * dropped below ("nothing new"); a newer SEAL that arrives first and starts
+ * past our frontier is a gap, dropped until one that reaches back far enough
+ * (the 12-tick redundancy, or a catch-up SEAL) arrives; one that overlaps our
+ * frontier is adopted whole, rewriting the same final rows. The only state
+ * taken from a SEAL regardless of its range is the authority's clock reading
+ * (auth_sim) and the arrival leads; an older SEAL landing late would move both
+ * backwards and the pace controller would steer on a stale reading. So those
+ * follow the newest authority sim seen. A reading far in the past is the
+ * authority having restarted its clock, not a reordered packet: take it. */
 static void auth_on_seal(RNetSession *s, const RNetDecodedPacket *pkt)
 {
     int i;
     if (s->is_sim_authority || pkt->local_slot != 0)
         return;
-    s->auth_sim = pkt->auth_sim;
-    for (i = 0; i < (int)RNET_AUTH_SEATS; ++i)
-        s->auth_lead[i] = pkt->auth_lead[i];
+    {
+        const rnet_s32 d_sim = (rnet_s32)(pkt->auth_sim - s->auth_sim);
+        if (d_sim >= 0 || d_sim < -(rnet_s32)RNET_AUTH_RING)
+        {
+            s->auth_sim = pkt->auth_sim;
+            for (i = 0; i < (int)RNET_AUTH_SEATS; ++i)
+                s->auth_lead[i] = pkt->auth_lead[i];
+        }
+    }
     if ((rnet_s32)(pkt->auth_from - s->auth_next) > 0)
         return; /* a gap: wait for a SEAL that starts early enough */
     if ((rnet_s32)(pkt->auth_through + 1u - s->auth_next) <= 0)
@@ -4922,6 +4943,52 @@ int rnet_session_start_wsrelay(RNetSession *s, const char *url, int is_host)
     {
         return -1;
     }
+    s->phase = RNET_PHASE_LINKING;
+    s->last_hello_ms = 0;
+    return 0;
+}
+
+static void session_ice_reset_transport(RNetSession *s);
+
+/* External carriers (browser DataChannels): no libjuice agents, so nothing to
+ * poll for completion -- the channels are open before the session starts, and
+ * the session goes straight to LINKING as the relay does. */
+int rnet_session_start_ext_hub(RNetSession *s,
+                               int (*send_fn)(void *, const rnet_u8 *, size_t),
+                               int (*recv_fn)(void *, rnet_u8 *, size_t, size_t *),
+                               size_t (*backlog)(void *),
+                               void *const ctx[RNET_HUB_MAX_PEERS])
+{
+    if (s == NULL)
+    {
+        return -1;
+    }
+    session_ice_reset_transport(s);
+    if (rnet_transport_start_ext_hub(&s->transport, send_fn, recv_fn, backlog, ctx) != 0)
+    {
+        return -1;
+    }
+    s->last_peer_rx_ms = 0ULL;
+    s->phase = RNET_PHASE_LINKING;
+    s->last_hello_ms = 0;
+    return 0;
+}
+
+int rnet_session_start_ext_peer(RNetSession *s,
+                                int (*send_fn)(void *, const rnet_u8 *, size_t),
+                                int (*recv_fn)(void *, rnet_u8 *, size_t, size_t *),
+                                size_t (*backlog)(void *), void *ctx)
+{
+    if (s == NULL)
+    {
+        return -1;
+    }
+    session_ice_reset_transport(s);
+    if (rnet_transport_start_ext_peer(&s->transport, send_fn, recv_fn, backlog, ctx) != 0)
+    {
+        return -1;
+    }
+    s->last_peer_rx_ms = 0ULL;
     s->phase = RNET_PHASE_LINKING;
     s->last_hello_ms = 0;
     return 0;

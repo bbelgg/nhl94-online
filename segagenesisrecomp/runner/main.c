@@ -285,6 +285,7 @@ static int run_picker_cmd(const char *cmd, char *out, size_t max_len)
 #include "game_layout.h"
 #include "gamepad.h"
 #include "input_map.h"
+#include "local_people.h"
 #include "app_config.h"
 #if RECOMP_LAUNCHER
 /* Shared recomp-ui launcher C ABI. The header is supplied through the game
@@ -1071,8 +1072,12 @@ static cc_bool input_requested_cb(void *user_data,
                                    GenesisButton button_id)
 {
     (void)user_data;
-    if (player_id > 1)
-        return cc_false;    /* P1 + P2 */
+    if (player_id > 1 && player_id >= input_local_players()
+#if GENESIS_HAS_RECOMP_NET
+        && !(genesis_netplay_active() && genesis_netplay_local_player_of((int)player_id) >= 0)
+#endif
+        )
+        return cc_false;    /* P1 + P2, and the other local people (input_map.h; online: the seat plan) */
 
 #if GENESIS_HAS_RECOMP_NET
     /* During a locked tick the published two-peer input is authoritative.
@@ -1213,6 +1218,47 @@ static uint16_t collect_pad_mask(int player)
     return mask;
 }
 
+/* runner/local_people.h */
+int genesis_local_people(int player[GENESIS_LOCAL_PEOPLE_MAX])
+{
+    int out[GENESIS_LOCAL_PEOPLE_MAX] = { 0, -1, -1, -1 };
+    int n = 1;
+#if GENESIS_HAS_RECOMP_NET
+    if (genesis_netplay_active()) {
+        out[0] = genesis_netplay_local_player();
+        for (int k = 1; k < GENESIS_LOCAL_PEOPLE_MAX; k++) {
+            int extra = genesis_netplay_local_player_of(k);
+            if (extra >= 0) out[n++] = extra;
+        }
+    } else
+#endif
+    if (input_local_players() > 1)
+        for (n = 0; n < input_local_players(); n++) out[n] = input_local_port(n);
+    if (player) memcpy(player, out, sizeof out);
+    return n;
+}
+
+static uint16_t filter_local_pad(int person, uint16_t buttons)
+{
+    int player[GENESIS_LOCAL_PEOPLE_MAX];
+    if (!g_game_spec.local_pad_filter || genesis_local_people(player) < 2) return buttons;
+    return g_game_spec.local_pad_filter(person, player[person], buttons);
+}
+
+#if GENESIS_HAS_RECOMP_NET
+/* The local people's pads for the tick to come (person 0, then the extras this
+ * seat has: genesis_netplay.h), as this computer reads them. */
+static void stage_local_pads(void)
+{
+    uint16_t extra[GENESIS_NETPLAY_EXTRA_MAX] = { 0 };
+    uint16_t first = filter_local_pad(0, collect_pad_mask(genesis_netplay_input_player()));
+    for (int k = 1; k <= GENESIS_NETPLAY_EXTRA_MAX; k++)
+        if (genesis_netplay_local_player_of(k) >= 0)
+            extra[k - 1] = filter_local_pad(k, collect_pad_mask(k));
+    genesis_netplay_stage_local(first, extra);
+}
+#endif
+
 /* The sealed inputs of one tick (sim_step.h), from the same sources the
  * frame loop always used: ports 0/1 through input_requested_cb (published
  * netplay pads, scripts, TCP, live map) plus the 6-button extras; players 2..5
@@ -1228,6 +1274,25 @@ static void collect_sim_input(GenesisSimInput *in)
         GPAD_UP, GPAD_DOWN, GPAD_LEFT, GPAD_RIGHT,
         GPAD_B,  GPAD_C,    GPAD_A,    GPAD_START };
     memset(in, 0, sizeof *in);
+    if (input_local_players() > 1) {
+        /* Offline, several people at this computer: person i (input map i) plays
+         * logical player input_local_port(i), human while its device is not NONE
+         * (pad plugged in or not); the other input maps are never human. */
+        for (int port = 0; port < 2; port++)
+            in->pad_type[port] = g_input_map.p[port].pad_type == PAD_6BUTTON ? 1 : 0;
+        for (int person = 0; person < input_local_players(); person++) {
+            int port = input_local_port(person);
+            uint16_t pad_mask = 0;
+            for (int b = 0; b < 8; b++)
+                if (input_requested_cb(NULL, (cc_u8f)person, own_btns[b])) pad_mask |= own_bits[b];
+            if (g_input_map.p[person].pad_type == PAD_6BUTTON)
+                pad_mask |= input_current_mask(person) & (GPAD_X | GPAD_Y | GPAD_Z | GPAD_MODE);
+            if (port < 2) in->pad_type[port] = g_input_map.p[person].pad_type == PAD_6BUTTON ? 1 : 0;
+            in->pad[port] = filter_local_pad(person, pad_mask);
+            if (input_player_connected(person) || input_script_player_used(person))
+                in->human_mask |= 1u << port;
+        }
+    } else {
     for (int port = 0; port < 2; port++) {
         in->pad_type[port] = g_input_map.p[port].pad_type == PAD_6BUTTON ? 1 : 0;
         uint16_t pad_mask = 0;
@@ -1252,6 +1317,7 @@ static void collect_sim_input(GenesisSimInput *in)
     for (int p = 0; p < GENESIS_SIM_MAX_PLAYERS; p++)
         if (input_player_connected(p) || input_script_player_used(p))
             in->human_mask |= 1u << p;
+    }
     /* TEST ONLY: GENESIS_SIM_TEST_ABSENT="k@tick,k@tick-back,..." -- seat k stops
      * being a human from sim tick `tick` on (human_mask bit cleared, pad zero),
      * exactly what an online room's occupancy schedule seals for a dropped
@@ -2584,6 +2650,17 @@ static const GenesisSessionConfig *local_session_config(void)
  * Play (GENESIS_LOBBY_SELFTEST_THEN_OFFLINE); anything else exits. */
 static int run_recomp_launcher(const char *, const char *, char *, size_t, const char **,
                                const char *, const char *, void *, int);
+/* The page's Module.onMatchOver(why): see the end of main. */
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+EM_JS(void, web_match_over_js, (const char *why), {
+    try { if (Module['onMatchOver']) Module['onMatchOver'](why ? UTF8ToString(why) : ''); } catch (e) { console.error(e); }
+});
+static void web_match_over(const char *why) { web_match_over_js(why); }
+#else
+static void web_match_over(const char *why) { (void)why; }
+#endif
+
 static int netplay_next_session(GenesisNetplayConfig *cfg, int round)
 {
     int role = genesis_host_lobby_selftest_role();
@@ -3998,6 +4075,18 @@ int main(int argc, char *argv[])
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
+    /* Up to four people at this computer (GENESIS_LOCAL_PLAYERS, input_map.h)
+     * before the pads are handed out. */
+    input_local_from_env();
+    if (input_local_players() > 1) {
+        char ports[4 * INPUT_LOCAL_MAX] = "";
+        for (int i = 0; i < input_local_players(); i++)
+            snprintf(ports + strlen(ports), sizeof ports - strlen(ports), "%s%d", i ? "," : "",
+                     input_local_port(i));
+        fprintf(stderr, "[input] %d local players: person i = [input.p<i+1>]; "
+                        "offline ports %s (online the seat plan decides)\n",
+                input_local_players(), ports);
+    }
     gamepad_init_players(g_game_spec.logical_players);
 
     /* Every Genesis game uses a clean title. Backend/build/debug-port identity
@@ -4917,8 +5006,7 @@ session_begin:;
             const GenesisStage net_stage = gstage_enter(GSTAGE_NETPLAY);
             uint32_t desync_tick = 0, local_hash = 0, remote_hash = 0;
             if (genesis_netplay_needs_local_sample())
-                genesis_netplay_stage_local(
-                    collect_pad_mask(genesis_netplay_input_player()));
+                stage_local_pads();
             if (genesis_netplay_input_desync(&desync_tick, &local_hash, &remote_hash)) {
                 fprintf(stderr,
                         "genesis_netplay: input desync tick=%u local=%08X remote=%08X\n",
@@ -5255,8 +5343,7 @@ session_begin:;
              * after vblank. (Rollback runs ahead of the wire by design and
              * admits once per loop at the top.) */
             if (genesis_netplay_needs_local_sample())
-                genesis_netplay_stage_local(
-                    collect_pad_mask(genesis_netplay_input_player()));
+                stage_local_pads();
             (void)genesis_netplay_poll_admit();
             gstage_leave(net_stage);
         }
@@ -5955,6 +6042,10 @@ session_begin:;
             session_round++;
             goto session_begin;
         }
+        /* The browser page: the match is over and nothing else runs in this
+         * page (EXIT_RUNTIME=0, so Module.onExit never fires). It goes back to
+         * the room and shows why. */
+        web_match_over(refusal);
     }
 #endif
 

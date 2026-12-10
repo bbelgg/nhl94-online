@@ -78,24 +78,59 @@ export const seatName = (seat) => {
   return ROLE_NAME[role] ? `${team === 'home' ? 'Home' : 'Away'} ${ROLE_NAME[role]}` : 'Open seat';
 };
 
-// The room modes. Classic = the cartridge's own control (a pad runs a team);
-// Position lock = one position per seat, CPU in the empty ones, line changes off
+// The room modes. The ids are the wire's (room names carry them: "Title [2v2]"); the
+// page shows both Classic modes as "Classic" (docs/LOCAL_PLAYERS_4_PLAN.md: one Classic
+// room with 4 seats, or 2 for a closed 1 vs 1). Classic ('1v1') = the cartridge's own
+// control (a pad runs a team);
+// Classic 4 ('2v2') = the cartridge's own four-player game (EA 4 Way Play):
+// seats 0 and 2 are the home team's pads 1 and 3, seats 1 and 3 the away
+// team's pads 2 and 4, and the CPU plays every empty seat (game session value
+// NHL94_SEATS=classic4, docs/CLASSIC_2V2_PLAN.md). Position lock = one position per seat, CPU in the empty ones, line changes off
 // (game/nhl94_seats.c), and a player pick per seat (docs/BUILDS.md).
 export const MODES = {
-  '1v1': { name: '1 vs 1', control: 'classic', format: '6v6', seats: 2 },
-  '2v2': { name: '2 vs 2', control: 'classic', format: '6v6', seats: 4 },
+  '1v1': { name: 'Classic, 2 seats', control: 'classic', format: '6v6', seats: 2 },
+  '2v2': { name: 'Classic, 4 seats', control: 'classic4', format: '6v6', seats: 4 },
   '4v4': { name: '4 vs 4', control: 'lock', format: '4v4', seats: 8 },
   '6v6': { name: '6 vs 6', control: 'lock', format: '6v6', seats: 12 },
 };
 
+// Classic 4's seats: the pad each is, its team and its star colour.
+export const CLASSIC4_SEATS = ['Home – pad 1', 'Away – pad 2', 'Home – pad 3', 'Away – pad 4'];
+
+// The lobby lists only the occupied seats, each with its seat number in `slot`
+// (lobby_update, joined, launch). Pages and the host index seats by number, so
+// spread the list into a table where entry k is seat k's occupant or null.
+// Before this, a seat table with a gap (a guest who left the middle seat, a
+// player who moved) put everyone after the gap one seat too early.
+export function seatTable(slots) {
+  const list = Array.isArray(slots) ? slots : [];
+  const out = [];
+  list.forEach((s, i) => {
+    if (!s) return;
+    const k = Number.isInteger(s.slot) && s.slot >= 0 && s.slot < 64 ? s.slot : i;
+    while (out.length <= k) out.push(null);
+    out[k] = s;
+  });
+  return out;
+}
+
 // What each kind of mode means to a player (the lobby and the practice page).
 export const CONTROL_HELP = {
-  classic: 'Like playing on one console: each player runs a whole team, and the pad switches to the skater '
-    + 'nearest the puck. Teams, period length and penalties are set in the game’s own menus once the match starts.',
+  classic: 'A closed 1 vs 1 (2 seats): like playing on one console, each player runs a whole team, and the pad '
+    + 'switches to the skater nearest the puck. Teams, period length and penalties are set in the game’s own menus '
+    + 'once the match starts.',
+  classic4: 'Like playing on one console: each player runs a team (or half of one), and the pad switches to the skater '
+    + 'nearest the puck. Up to two per team: B switches to the next-nearest skater (teammates never share one). '
+    + 'The seat you take chooses your team: seats 1 and 3 are home, 2 and 4 are away. The CPU plays every empty seat, '
+    + 'so 2 vs CPU, 2 vs 1 and 1 vs 1 work too, and someone who joins mid-match takes over at the next whistle. '
+    + 'Teams, period length and penalties are set in the game’s own menus once the match starts. Choose 2 seats for '
+    + 'a closed 1 vs 1 that nobody else can enter. Up to three more people can sit at each computer.',
   lock: 'Each player controls one position (center, wing, defense or goalie) for the whole game, and the CPU '
     + 'plays every empty position. Line changes are off: the same players stay on the ice all game. With a '
-    + 'teammate on the puck, B calls for a pass.',
+    + 'teammate on the puck, B calls for a pass. Up to three more people can sit at each computer, each with a '
+    + 'position of their own; two or more people at one computer share one view of the ice.',
 };
+
 
 // A room's nhl94 caps with the mode, format and control filled in (older rooms
 // carried only format/control). The caps come from the room's leader, so the
@@ -103,7 +138,7 @@ export const CONTROL_HELP = {
 // game's environment.
 export function normCaps(c) {
   c = c && typeof c === 'object' ? c : {};
-  const mode = Object.hasOwn(MODES, c.mode) ? c.mode : c.control === 'classic' ? '1v1' : c.format === '4v4' ? '4v4' : '6v6';
+  const mode = Object.hasOwn(MODES, c.mode) ? c.mode : c.control === 'classic4' ? '2v2' : c.control === 'classic' ? '1v1' : c.format === '4v4' ? '4v4' : '6v6';
   return { ...c, mode, format: MODES[mode].format, control: MODES[mode].control };
 }
 
@@ -143,9 +178,91 @@ export function timingEnv({ timing, clock = '60' }) {
   return env;
 }
 
+// The valid local players of a launch message: Map owner seat -> ARRAY of local seats,
+// in seat order (docs/LOCAL_PLAYERS_4_PLAN.md). A row with local_of is another person at its
+// owner's computer, in any mode. Ignored: a row whose owner is not seated (or is itself a
+// local row), the owner's own seat, seats past the room's size, and the fourth and later local
+// rows of one owner (three at most). The message comes from other people, so this is strict.
+export const LOCAL_MAX = 3;
+export const isLocalRow = (s) => !!s && typeof s.local_of === 'string' && s.local_of !== '';
+export function localSeats(m, seats) {
+  const out = new Map();
+  const t = seatTable(m.slots);
+  const ownerSeat = (pid) => t.findIndex((s) => s && s.player_id === pid && !isLocalRow(s));
+  const max = seats == null ? t.length : seats;
+  t.forEach((s, k) => {
+    if (!isLocalRow(s) || !s.player_id || k >= max) return;
+    const o = ownerSeat(s.local_of);
+    if (o < 0 || o === k || o >= max) return;
+    const list = out.get(o) || [];
+    if (list.length >= LOCAL_MAX) return;
+    list.push(k);
+    out.set(o, list);
+  });
+  return out;
+}
+// The people at player `pid`'s computer, as lobby seats: its own, then its local players in
+// seat order. This is the person order: controls cards, GENESIS_LOCAL_PADS, the ports.
+export function peopleSeats(m, pid) {
+  const own = seatTable(m.slots).findIndex((s) => s && s.player_id === pid && !isLocalRow(s));
+  return own < 0 ? [] : [own, ...(localSeats(m, launchSeats(m)).get(own) || [])];
+}
+
+// Classic 4 in a room a player's browser hosts: the leader is lobby seat 0, but may play
+// any pad. caps.lead_place = the logical player (0..3) the leader plays; the lobby seat
+// with that index plays logical player 0 (a swap). Only for Classic 4, only when a
+// player hosts, and only a whole number below the seat count: anything else is 0.
+export function leadPlace(mc, seats, serverHost = false) {
+  const c = normCaps(mc && mc.nhl94);
+  const v = c.lead_place;
+  if (serverHost || (mc && mc.host === 'server') || c.control !== 'classic4') return 0;
+  return Number.isInteger(v) && v > 0 && v < seats && v < 4 ? v : 0;
+}
+// The logical player lobby seat `seat` plays (the swap is its own inverse: it also gives the
+// lobby seat that plays logical player `seat`).
+export const placeOf = (seat, lead) => (seat === 0 ? lead : seat === lead ? 0 : seat);
+
+// A mode's title in lists and rooms: both Classic modes are "Classic".
+export const modeTitle = (mode) => (Object.hasOwn(MODES, mode) ? MODES[mode].name : String(mode));
+
+// ── Position lock signals (room page -> leader) ──
+// "role:home:LW" asks for a position and "1;S=..;G=..;R=<set>" tells the picks, both for the
+// sender's own seat; ";seat=3" at the end speaks for the sender's local player in lobby seat 3.
+// An older leader's pattern is anchored: it ignores the longer text.
+const ROLE_RE = /^role:((?:home|away):(?:C|LW|RW|LD|RD|G))(?:;seat=(\d{1,2}))?$/;
+const PICKS_RE = /^1;S=([0-9A-V]{2}|--);G=([0-9A-V]{2}|--)(?:;R=([a-z0-9]{1,16}))?(?:;seat=(\d{1,2}))?$/;
+export const roleText = (role, seat = null) => `role:${role}${seat == null ? '' : `;seat=${seat}`}`;
+export const picksText = (p, set, seat = null) => `1;S=${p.S};G=${p.G};R=${set}${seat == null ? '' : `;seat=${seat}`}`;
+export function parseRoleSignal(text) {
+  const r = ROLE_RE.exec(text || '');
+  return r ? { role: r[1], seat: r[2] === undefined ? null : Number(r[2]) } : null;
+}
+export function parsePicksSignal(text) {
+  const p = PICKS_RE.exec(text || '');
+  return p ? { S: p[1], G: p[2], R: p[3] || 'original', seat: p[4] === undefined ? null : Number(p[4]) } : null;
+}
+// The seat row a signal from `from` speaks for: its own (no seat), or one of its own local
+// players' (seat = that row's lobby seat, whose local_of must be `from`). -> { seat, pid } or null.
+export function signalTarget(slots, from, seat) {
+  const t = seatTable(slots);
+  if (seat == null) {
+    const i = t.findIndex((s) => s && s.player_id === from);
+    return i < 0 ? null : { seat: i, pid: from };
+  }
+  const s = t[seat];
+  return s && s.player_id && isLocalRow(s) && s.local_of === from ? { seat, pid: s.player_id } : null;
+}
+
 // No player: the server's wire slot plays no logical player (the runner skips
 // ports >= GENESIS_SIM_MAX_PLAYERS).
 const NO_PLAYER = 255;
+
+// How many seats the launch has. Never more than the format has positions (the
+// lobby bounds max_slots to 2-12): Classic 2 pads, Classic 2v2 4 pads.
+export function launchSeats(m) {
+  const c = normCaps(m.match_caps && m.match_caps.nhl94);
+  return Math.min(Number(m.max_slots) || 0, c.control === 'lock' ? PRESET[c.format].length : MODES[c.mode].seats);
+}
 
 // m: the lobby's launch message. slot: this process's wire slot (a human's comes
 // from its relay ticket; the server-hosted authority is 0). relayUrl: the relay
@@ -156,15 +273,28 @@ const NO_PLAYER = 255;
 // headless authority with no player, and lobby seat k is wire slot k + 1 playing
 // logical player k. Seats, positions and picks stay indexed by lobby seat
 // (= logical player), so NHL94_SEATS/NHL94_BUILDS are the same either way.
-export function launchEnv(m, { slot, relayUrl, sessionId }) {
+//
+// transport: the game's carrier. 'wsrelay' (the default, and the only one the
+// server-hosted rooms and the Node host use); a direct match (W2) passes 'dchub'
+// on the host and 'dc' on guests, with the open DataChannels in nhl94Boot.direct.
+// The relay URL stays set either way.
+export function launchEnv(m, { slot, relayUrl, sessionId, transport = 'wsrelay' }) {
   const c = normCaps(m.match_caps && m.match_caps.nhl94);
-  // Never more seats than the format has positions (the lobby bounds max_slots to 2-12).
-  const seats = Math.min(Number(m.max_slots) || 0, c.control === 'lock' ? PRESET[c.format].length : MODES[c.mode].seats);
+  const seats = launchSeats(m);
   let occupied = 0;
-  (m.slots || []).forEach((s, i) => { if (s && s.player_id) occupied |= 1 << i; });
+  // A local player has a wire slot but no connection: it is not occupied.
+  seatTable(m.slots).forEach((s, i) => { if (s && s.player_id && !isLocalRow(s)) occupied |= 1 << i; });
+  // Per wire slot, the logical player its owner's second / third / fourth person plays (255 = none),
+  // people in ascending seat order. A player-hosted Classic 4 room may seat its leader on another pad:
+  // every logical player goes through placeOf.
+  const shift = m.server_host ? 1 : 0;
+  const lead = leadPlace(m.match_caps, seats, m.server_host);
+  const ports = [0, 1, 2].map(() => Array.from({ length: seats + shift }, () => NO_PLAYER));
+  const locals = localSeats(m, seats);
+  for (const [o, list] of locals) list.forEach((k, j) => { ports[j][o + shift] = placeOf(k, lead); });
   const env = {
     GENESIS_NO_LAUNCHER: '1', GENESIS_NETPLAY: '1', GENESIS_NET_MODE: 'auth',
-    GENESIS_NET_TRANSPORT: 'wsrelay', GENESIS_NET_RELAY_URL: relayUrl,
+    GENESIS_NET_TRANSPORT: transport, GENESIS_NET_RELAY_URL: relayUrl,
     GENESIS_NET_SLOT: String(slot), GENESIS_NET_SESSION_ID: String(sessionId),
   };
   if (m.server_host) {
@@ -178,7 +308,11 @@ export function launchEnv(m, { slot, relayUrl, sessionId }) {
   } else {
     env.GENESIS_NET_SLOTS = String(seats);
     env.GENESIS_NET_OCCUPIED = String(occupied);
+    if (lead) env.GENESIS_NET_SLOT_PORTS = Array.from({ length: seats }, (_, i) => placeOf(i, lead)).join(',');
   }
+  ports.forEach((list, j) => {
+    if (locals.size && [...locals.values()].some((l) => l.length > j)) env[`GENESIS_NET_SLOT_PORTS${j + 2}`] = list.join(',');
+  });
   // Every seat runs the room's configuration. (The desktop launcher hands a
   // guest the host's session config image; here the room caps carry it, and the
   // runner refuses the match if any seat's image differs.)
@@ -202,8 +336,31 @@ export function launchEnv(m, { slot, relayUrl, sessionId }) {
     env.NHL94_SEATS = roles.join(',');
     const allow = picksAllowed(c);
     env.NHL94_BUILDS = roles.map((r, i) => `${r}=${allow && /^[0-9A-V]{2}$/.test(builds[i] || '') ? '@' + builds[i] : 'default'}`).join(',');
+  } else if (c.control === 'classic4') {
+    // The cartridge's own 4-player game; the game moves each team's first human onto pad 1 / 2.
+    env.NHL94_SEATS = 'classic4';
   } else {
     env.NHL94_SEATS = 'off';
   }
   return env;
+}
+
+// The room page's hand-over to Practice (practice_plan.js parseHandover; sessionStorage
+// "nhl94.handover"): one computer is all there is in the room, so its people play the room's
+// teams or positions offline. c: the room's caps (normCaps), seats: the room's seat count,
+// lead: leadPlace, people: [{ name, seat (lobby seat), picks: { S, G } }] in person order,
+// valid(tok, goalie): whether the roster has that pick.
+export function handoverOf(c, seats, lead, people, valid, now = Date.now()) {
+  const lock = c.control === 'lock';
+  const roles = lock ? seatRoles(c, seats) : [];
+  return {
+    v: 1, at: now, mode: lock ? 'lock' : 'classic', format: c.format, rosters: rosterSet(c), timing: smoothOn(c) ? 'smooth' : 'original',
+    people: people.map((p) => {
+      const role = roles[p.seat];
+      const goalie = lock && /:G$/.test(role);
+      const tok = lock && picksAllowed(c) ? p.picks[goalie ? 'G' : 'S'] : '--';
+      // Classic: the pads of a team are logical players 0 and 2 (home), 1 and 3 (away).
+      return { name: p.name, seat: lock ? role : placeOf(p.seat, lead) % 2 === 0 ? 'home' : 'away', pick: tok !== '--' && valid(tok, goalie) ? tok : '--' };
+    }),
+  };
 }

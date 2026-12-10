@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "recomp_net/recomp_net.h"
+#include "genesis_netplay.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,10 +29,16 @@ typedef struct GenesisNetplayRbBindings {
     int *input_delay;
     int *input_prediction;
     uint32_t occupied_mask;
-    /* rows by session slot (GPAD_* bits) for the tick about to run;
+    /* session slots whose computer has local person k+1 (SLOT_PORTS2..4): only
+     * their rows carry that pad, in RNetRbFrame.stick_x / stick_y / rx */
+    uint32_t extra_mask[GENESIS_NETPLAY_EXTRA_MAX];
+    /* rows by session slot (GPAD_* bits) for the tick about to run, and the
+     * extra people's pads [k][slot] (8 buttons, 0 for a slot without that person);
      * absent_mask bit i = seat i was dropped by the authority's occupancy
-     * schedule from this tick (its row is zero; the game plays it as CPU) */
-    void (*publish)(uint32_t tick, const uint16_t *rows, int slots, uint32_t absent_mask);
+     * schedule from this tick (its rows are zero; the game plays it as CPU) */
+    void (*publish)(uint32_t tick, const uint16_t *rows,
+                    const uint8_t (*rows_x)[GENESIS_NETPLAY_MAX_SLOTS], int slots,
+                    uint32_t absent_mask);
     /* run one tick on the rows last published (replay) */
     void (*run_tick)(void);
 } GenesisNetplayRbBindings;

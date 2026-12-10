@@ -12,8 +12,16 @@
  * Pad blob, 4 bytes per seat (GENESIS_NETPLAY_PAD_BYTES):
  *   [0..1] LE uint16, GPAD_* bits (genesis_bus.h): 8 standard buttons +
  *          X/Y/Z/Mode, ACTIVE HIGH (1 = pressed); neutral = 0
- *   [2..3] game-defined deterministic sync bytes (slot 0 authoritative);
- *          zero unless a game registers sync hooks
+ *   Up to three more people at the same computer (GENESIS_NET_SLOT_PORTS2 /
+ *   PORTS3 / PORTS4, auth mode only), each the 8 standard buttons in the GPAD_*
+ *   low-byte layout, active high. A byte is exactly 0 for a seat without that
+ *   person and for an absent seat. In the rollback driver's row they travel as
+ *   stick_x / stick_y / rx (signed bytes: always converted through uint8_t,
+ *   0x80 is Start):
+ *   [2]    person 1 (PORTS2), stick_x
+ *   [3]    person 2 (PORTS3), stick_y (nothing else has ever used this byte)
+ *   [1]    person 3 (PORTS4), rx: replaces the X/Y/Z/Mode nibble above, so a
+ *          seat with a person 3 has 8 buttons for person 0
  *
  * Modes: ROLLBACK (default; recomp-net's episode driver bound in
  * genesis_netplay_rb.c) or delay-sync (GENESIS_NET_MODE=delay).
@@ -44,6 +52,8 @@ extern "C" {
 #endif
 
 #define GENESIS_NETPLAY_PAD_BYTES 4
+/* People beyond the first at one computer (SLOT_PORTS2..4). */
+#define GENESIS_NETPLAY_EXTRA_MAX 3
 /* Session slots: the game's 12 logical players, plus one for a server-hosted
  * room's match authority (wire slot 0, mapped to no player: slot_port 255).
  * Every slot -> player use goes through slot_port[] and skips ports past
@@ -59,7 +69,12 @@ typedef enum {
     GENESIS_NET_TRANSPORT_RELAY = 4,
     GENESIS_NET_TRANSPORT_ICE_HUB = 5,
     /* One WebSocket per player to a relay server (recomp_net/relay.h). */
-    GENESIS_NET_TRANSPORT_WSRELAY = 6
+    GENESIS_NET_TRANSPORT_WSRELAY = 6,
+    /* Browser WebRTC DataChannels handed over by the page (recomp_net/dc.h):
+     * DC = a guest, one channel to the host (wire slot 0); DCHUB = the host,
+     * one channel per guest wire slot. */
+    GENESIS_NET_TRANSPORT_DC    = 7,
+    GENESIS_NET_TRANSPORT_DCHUB = 8
 } GenesisNetTransport;
 
 typedef struct GenesisNetplayConfig {
@@ -83,6 +98,13 @@ typedef struct GenesisNetplayConfig {
     uint32_t occupied_mask;    /* session slots with a player (0 = all) */
     uint8_t  slot_port[GENESIS_NETPLAY_MAX_SLOTS]; /* session slot -> player */
     int      slot_port_valid;
+    /* Extra local people of a session slot -> logical player, 255 = none
+     * (GENESIS_NET_SLOT_PORTS2 / PORTS3 / PORTS4 = index 0 / 1 / 2: the same
+     * lists on every peer, sealed into the seat plan). slot_port_x_bad: that
+     * list did not parse; start refuses. */
+    uint8_t  slot_port_x[GENESIS_NETPLAY_EXTRA_MAX][GENESIS_NETPLAY_MAX_SLOTS];
+    int      slot_port_x_set[GENESIS_NETPLAY_EXTRA_MAX];   /* slots that have that person */
+    int      slot_port_x_bad[GENESIS_NETPLAY_EXTRA_MAX];
     /* ice-hub host: session slot -> LOBBY seat (-1 none), to place each
      * waiting-room agent at its guest's session slot. */
     int8_t   lobby_seat[GENESIS_NETPLAY_MAX_SLOTS];
@@ -116,6 +138,10 @@ int      genesis_netplay_local_slot(void);
 int      genesis_netplay_local_player(void);
 int      genesis_netplay_slot_count(void);
 int      genesis_netplay_input_player(void);
+/* Logical player of person 0..3 at this computer (0 = local_player), or -1
+ * (no such person, spectator, offline). The host loop samples a person's pad
+ * only when this is >= 0. */
+int      genesis_netplay_local_player_of(int person);
 int      genesis_netplay_is_host(void);
 uint32_t genesis_netplay_sim_tick(void);
 /* Rollback replays (each follows a remote input that differed from its
@@ -133,7 +159,9 @@ void genesis_netplay_shutdown(void);
  *   poll_admit: 1 = a tick is admitted; run genesis_sim_step with
  *               genesis_netplay_sim_input(), then finish_frame. 0 = stall. */
 int  genesis_netplay_needs_local_sample(void);
-void genesis_netplay_stage_local(uint16_t buttons);
+/* extra[k]: person k+1's 8 standard buttons (ignored for a person this seat
+ * does not have). extra may be NULL. */
+void genesis_netplay_stage_local(uint16_t buttons, const uint16_t extra[GENESIS_NETPLAY_EXTRA_MAX]);
 int  genesis_netplay_poll_admit(void);
 /* Auth mode time sync: ticks to run ahead (> 0) or hold back (< 0); taken. */
 int  genesis_netplay_pace_take(void);

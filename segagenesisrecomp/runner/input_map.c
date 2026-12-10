@@ -5,6 +5,8 @@
 #include "gamepad.h"
 
 #include <SDL2/SDL.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 InputMap g_input_map;
@@ -101,6 +103,53 @@ void input_map_init_defaults(void)
     }
 }
 
+/* ---- several local people (see input_map.h) ------------------------------------ */
+static int s_local_players = 1;
+static int s_local_rank[INPUT_LOCAL_MAX] = { -1, -1, -1, -1 };
+static int s_local_port[INPUT_LOCAL_MAX] = { 0, 1, 2, 3 };
+
+/* "a,b,c,d" -> out[0..INPUT_LOCAL_MAX-1]; a field that is not a number (or "-"),
+ * or one past the end of the list, = def[i]. Returns values only in lo..hi, else def. */
+static void parse_list(const char *text, int *out, const int *def, int lo, int hi)
+{
+    for (int i = 0; i < INPUT_LOCAL_MAX; i++) out[i] = def[i];
+    for (int i = 0; text && *text && i < INPUT_LOCAL_MAX; i++) {
+        char *end = NULL;
+        long n = strtol(text, &end, 10);
+        if (end != text && n >= lo && n <= hi) out[i] = (int)n;
+        text = strchr(text, ',');
+        if (!text) break;
+        text++;
+    }
+}
+
+void input_local_configure(int players, const char *pads, const char *ports)
+{
+    static const int no_pad[INPUT_LOCAL_MAX] = { -1, -1, -1, -1 };
+    static const int own_port[INPUT_LOCAL_MAX] = { 0, 1, 2, 3 };
+    s_local_players = players >= 2 ? (players > INPUT_LOCAL_MAX ? INPUT_LOCAL_MAX : players) : 1;
+    parse_list(pads, s_local_rank, no_pad, 0, 63);
+    parse_list(ports, s_local_port, own_port, 0, 11);
+    /* Two people on one logical player would fight over it: refuse the list. */
+    for (int i = 0; i < s_local_players; i++)
+        for (int j = i + 1; j < s_local_players; j++)
+            if (s_local_port[i] == s_local_port[j]) {
+                fprintf(stderr, "[input] GENESIS_LOCAL_PORTS=\"%s\": logical player %d listed twice "
+                                "-- using 0,1,2,3\n", ports, s_local_port[i]);
+                memcpy(s_local_port, own_port, sizeof s_local_port);
+            }
+}
+
+void input_local_from_env(void)
+{
+    const char *n = getenv("GENESIS_LOCAL_PLAYERS");
+    input_local_configure(n ? atoi(n) : 1, getenv("GENESIS_LOCAL_PADS"), getenv("GENESIS_LOCAL_PORTS"));
+}
+
+int input_local_players(void) { return s_local_players; }
+int input_local_pad_rank(int person) { return person >= 0 && person < INPUT_LOCAL_MAX ? s_local_rank[person] : -1; }
+int input_local_port(int person) { return person >= 0 && person < INPUT_LOCAL_MAX ? s_local_port[person] : person; }
+
 uint16_t input_map_key_mask(int player)
 {
     if (player < 0 || player >= INPUT_MAX_PLAYERS) return 0;
@@ -136,6 +185,10 @@ cc_bool input_player_enabled(int player)
 cc_bool input_player_connected(int player)
 {
     if (player < 0 || player >= INPUT_MAX_PLAYERS) return cc_false;
+    /* Several local people: persons 0..people-1 are human while their device is
+     * not NONE, pad plugged in or not; the other input maps never are. */
+    if (s_local_players > 1)
+        return player < s_local_players && g_input_map.p[player].device != INPUT_DEV_NONE ? cc_true : cc_false;
     int device = g_input_map.p[player].device;
     return ((device & INPUT_DEV_KEYBOARD) ||
         ((device & INPUT_DEV_GAMEPAD) && gamepad_player_connected(player))) ? cc_true : cc_false;

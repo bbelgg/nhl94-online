@@ -101,6 +101,9 @@ static int      s_parsed;
 static char     s_canon[160];
 static char     s_cli[160];
 static int      s_have_cli;
+static int      s_c4;               /* Classic 2v2 ("classic4") is the effective mode */
+static int      s_local_c4;         /* ... the local choice (what this process offers as host) */
+static int      s_adopt_c4;         /* ... the adopted host image says classic4 */
 static unsigned s_trace;            /* NHL94_SEATS_TRACE period, 0 = off */
 static int      s_no_autolc;        /* NHL94_SEATS_NO_AUTOLC=1: TEST ONLY negative control (changes the simulation) */
 static int      s_keep_camrule;     /* NHL94_SEATS_KEEP_CAMERA_RULE=1: negative control */
@@ -351,6 +354,11 @@ static int parse_or_classic(const char *list, Seat *out, int *n, const char *src
     return 1;
 }
 
+/* Classic 2v2: the whole seats value is the word "classic4" (no seat list, no pass-logic marker:
+ * nothing of Position lock runs). An older parse_seats rejects it (no ':' in the item), so an older
+ * build refuses a classic4 host instead of playing the cartridge's two-pad game. */
+static int is_classic4(const char *v) { return v && !strcmp(v, "classic4"); }
+
 static void load(void)
 {
     if (s_parsed) return;
@@ -368,18 +376,31 @@ static void load(void)
     Seat tmp[NHL94_SEATS_MAX];
     int n = 0;
     int fmt = nhl94_format_local();
+    int c4 = 0;
+    s_local_c4 = 0;
+    if (is_classic4(list)) {
+        if (fmt == NHL94_FORMAT_4V4)
+            fprintf(stderr, "nhl94_seats: classic4 (Classic 2v2) is a 6v6 mode; the local format is 4v4 -- "
+                            "Classic control (source: %s)\n", src);
+        else s_local_c4 = c4 = 1;
+        list = "";
+    }
     parse_or_classic(list, tmp, &n, src, fmt);
     canon_of(tmp, n, s_local_canon, sizeof s_local_canon);
     if (s_have_adopt) {
         src = "host's session config";
         fmt = s_adopt_fmt;
+        c4 = s_adopt_c4;
+        n = 0;
         parse_or_classic(s_adopted, tmp, &n, src, fmt);
     }
     memcpy(s_seat, tmp, sizeof tmp[0] * (size_t)n);
     s_nseat = n;
+    s_c4 = c4 && !n;
     canon_of(tmp, n, s_canon, sizeof s_canon);
     char line[256];
-    snprintf(line, sizeof line, "%s%s (source: %s), format %s", n ? "Position lock " : "Classic (cartridge control)",
+    snprintf(line, sizeof line, "%s%s (source: %s), format %s",
+             n ? "Position lock " : s_c4 ? "Classic 2v2 (classic4: four pads, cartridge control)" : "Classic (cartridge control)",
              s_canon, src, nhl94_format_name(fmt));
     if (strcmp(line, s_last_log)) {   /* log each change of the effective mode once */
         snprintf(s_last_log, sizeof s_last_log, "%s", line);
@@ -408,21 +429,28 @@ int nhl94_seats_adopt(const char *image)
     const char *k = image ? strstr(image, "nhl94.seats=") : NULL;
     char list[160] = "", seg[96] = "";
     int fmt = NHL94_FORMAT_6V6;                      /* no key: Classic 6v6 (and old images) */
+    int c4 = 0;
     if (k) {
         k += strlen("nhl94.seats=");
         size_t len = strcspn(k, ";\n");
         if (len >= sizeof list) return 1;
         memcpy(list, k, len); list[len] = 0;
-        split_builds(list, seg, sizeof seg);
-        Seat tmp[NHL94_SEATS_MAX];
-        int n;
-        if (!parse_seats(list, tmp, &n, &fmt)) return 1;   /* cannot run it (or RD/RW in 4v4): refuse */
-        canon_of(tmp, n, list, sizeof list);         /* the compact form names the same list */
+        if (is_classic4(list)) {                     /* Classic 2v2: 6v6, no seats, no builds segment */
+            c4 = 1;
+            list[0] = 0;
+        } else {
+            split_builds(list, seg, sizeof seg);
+            Seat tmp[NHL94_SEATS_MAX];
+            int n;
+            if (!parse_seats(list, tmp, &n, &fmt)) return 1;   /* cannot run it (or RD/RW in 4v4): refuse */
+            canon_of(tmp, n, list, sizeof list);         /* the compact form names the same list */
+        }
     }
     if (nhl94_builds_adopt(seg)) return 1;           /* another roster table, or a bad token: refuse */
     nhl94_format_adopt(fmt);
     s_adopt_fmt = fmt != nhl94_format_local() ? fmt : 0;
-    if (!strcmp(list, s_local_canon) && !s_adopt_fmt) s_have_adopt = 0;
+    s_adopt_c4 = c4;
+    if (!strcmp(list, s_local_canon) && !s_adopt_fmt && c4 == s_local_c4) s_have_adopt = 0;
     else { snprintf(s_adopted, sizeof s_adopted, "%s", list); s_have_adopt = 1; s_adopt_fmt = fmt; }
     s_parsed = 0;
     load();
@@ -437,11 +465,33 @@ void nhl94_seats_reload(void)
 
 /* GameSpec.netplay_seat_label: seat k's role under a host's "game" image, for
  * the waiting room ("Home C"). Reads the image only; adopts nothing. */
+/* The host image's seats value is exactly "classic4" (Classic 2v2). */
+static int image_is_classic4(const char *image)
+{
+    const char *k = image ? strstr(image, "nhl94.seats=") : NULL;
+    char val[24];
+    if (!k) return 0;
+    k += strlen("nhl94.seats=");
+    size_t len = strcspn(k, ";\n");
+    if (len == 0 || len >= sizeof val) return 0;
+    memcpy(val, k, len); val[len] = 0;
+    return is_classic4(val);
+}
+
 int nhl94_seats_label(const char *image, int seat, char *out, size_t cap)
 {
     Seat tmp[NHL94_SEATS_MAX];
     char seg[96], who[64];
     int n = 0, fmt;
+    if (out && cap && seat >= 0 && image_is_classic4(image)) {
+        /* Classic 2v2: seats are the cartridge's pads, not roles. Home = pads 1 + 3, away = pads 2 + 4
+         * (the star colours the cartridge draws); a seat past the four pads controls nobody. */
+        static const char *const pad[4] = { "Home - pad 1 (blue)", "Away - pad 2 (pink)",
+                                            "Home - pad 3 (green)", "Away - pad 4 (yellow)" };
+        if (seat < 4) { snprintf(out, cap, "%s", pad[seat]); return 1; }
+        snprintf(out, cap, "No position");
+        return 2;
+    }
     if (!out || !cap || seat < 0 || !image_seats(image, tmp, &n, &fmt, seg, sizeof seg)) return 0;
     if (seat >= n) {
         /* A room with more seats than the host's Control mode has positions:
@@ -470,6 +520,7 @@ int nhl94_seats_image_role(const char *image, int seat, int *team, int *role)
 }
 
 int nhl94_seats_count(void) { load(); return s_nseat; }
+int nhl94_classic4(void) { load(); return s_c4; }
 
 int nhl94_seats_get(int i, int *team, int *role)
 {
@@ -511,6 +562,10 @@ void nhl94_seats_config_image(char *out, size_t cap)
      * compact one-letter-per-seat form (parse_compact). */
     /* 4v4 rides in the value (parse_seats): "4v4", "4v4,<list>", "*4<letters>". */
     int f4 = nhl94_format_local() == NHL94_FORMAT_4V4;
+    if (s_local_c4 && !s_local_canon[0]) {         /* Classic 2v2 (6v6 only: load() refuses it in 4v4) */
+        snprintf(out + l, cap - l, "%snhl94.seats=classic4", l ? ";" : "");
+        return;
+    }
     if (!s_local_canon[0]) {
         if (f4) snprintf(out + l, cap - l, "%snhl94.seats=4v4", l ? ";" : "");
         return;
@@ -573,13 +628,31 @@ static uint32_t seat_player_addr(int k)
  * seats on virtual pads lost control. */
 enum { CM_OFF, CM_PLAY, CM_PS };
 
-static int ctl_mode(void)
+/* The part of the gate that does not depend on which mode owns the pads. */
+static int rink_mode(void)
 {
-    if (!nhl94_seats_count()) return CM_OFF;
     if (rd16(NHL94_GMODE) & NHL94_GMODE_HL_W) return CM_OFF;          /* other games' highlights */
     if (rd16(NHL94_SFLAGS) & NHL94_SFLAGS_HOR_W) return CM_OFF;       /* scoreboard rink */
     if (rd16(NHL94_BA_PS_FLAGS) & NHL94_BA_PS_ACTIVE_W) return CM_PS; /* attempt live */
     return CM_PLAY;
+}
+
+/* A penalty shot is pending / live or a shootout runs: a stopped clock is not a whistle then. */
+static int ps_excluded(void)
+{
+    return (rd16(NHL94_BA_PS_FLAGS) & (NHL94_BA_PS_ACTIVE_W | 0x0800u)) || (rd8(NHL94_GMODE2) & 1);
+}
+
+/* The clock is stopped or the faceoff line-up is on (the whistle / faceoff condition). */
+static int whistle_now(void)
+{
+    return (rd16(NHL94_GMODE) & NHL94_GMODE_CLOCK_W) || (rd16(NHL94_SFLAGS2) & NHL94_SFLAGS2_FACEOFF_W);
+}
+
+static int ctl_mode(void)
+{
+    if (!nhl94_seats_count()) return CM_OFF;
+    return rink_mode();
 }
 
 static int lock_active(void) { return ctl_mode() != CM_OFF; }
@@ -869,6 +942,9 @@ static int seat_obj(int k)
     return nhl94_seats_control_object(k);
 }
 
+static int c4_in_game(void);
+static int c4_pad_player(int p);
+
 void nhl94_seats_human_objects(int8_t obj_seat[12])
 {
     for (int i = 0; i < 12; i++) obj_seat[i] = -1;
@@ -896,7 +972,9 @@ void nhl94_seats_human_objects(int8_t obj_seat[12])
         uint16_t team = rd16(NHL94_CONT1TEAM + 2u * (unsigned)i);
         int p = (int16_t)rd16(NHL94_C1PLAYERNUM + 2u * (unsigned)i);
         if ((team != 1 && team != 2) || p < 0 || p > 11 || obj_seat[p] >= 0) continue;
-        if (rd8(NHL94_SC_ADDR((unsigned)p) + NHL94_OFF_PFLAGS) & NHL94_PF_JOYCON) obj_seat[p] = (int8_t)i;
+        int seat = i;                               /* Classic 2v2: pad i is the seat the map put there */
+        if (s_c4 && c4_in_game()) { seat = c4_pad_player(i); if (seat < 0) continue; }
+        if (rd8(NHL94_SC_ADDR((unsigned)p) + NHL94_OFF_PFLAGS) & NHL94_PF_JOYCON) obj_seat[p] = (int8_t)seat;
     }
 }
 
@@ -991,6 +1069,366 @@ static uint8_t pad_raw(int k)
  * pause 3/4, whose resume reads the real pad 3/4). */
 static uint8_t vpad_raw(int k) { return (uint8_t)(pad_raw(k) | 0x80u); }
 
+/* ---- Classic 2v2 ("classic4", docs/CLASSIC_2V2_PLAN.md) ----
+ * The cartridge's own four-pad game (EA 4 Way Play) with up to two humans a team. The adaptor is
+ * emulated at the game level: Detect4WayPlay is replaced (FourWayPlay := 1, no port pokes),
+ * ReadJoyData is ours (PadRaw1..4 from the sealed pads, through the seat -> pad map below) and
+ * updateplayers runs c4_enforce(). The cartridge keeps every other rule (B switches to the nearest
+ * free skater, a pass goes to the passer's pad, one-timers, loose puck -> pad 1 / 2, faceoffs).
+ *
+ * Seats 0..3 = lobby seats = the four humans; seat 0, 2 are home, seat 1, 3 away. Pads: 1 / 3 home,
+ * 2 / 4 away. Guest RAM ($FFE310..): PADSEAT[p] = the seat on pad p, ADM = the seats that play.
+ *   - A team's first present human sits on pad 1 (home) / pad 2 (away), the other on pad 3 / 4, because
+ *     the cartridge hands loose pucks and faceoffs only to pads 1 / 2 (collide94 .setd0player2,
+ *     ResetAndSelectPlayers). The map (and ADM) change only at a stoppage (the whistle / faceoff
+ *     condition of drop_join_gate, same penalty-shot exclusion): a seat that comes back mid-play, or
+ *     the survivor of a pad-1 / pad-2 human who left, waits for the next whistle. Both are cleared at a
+ *     game boundary only (GameSetUp / GameOver hooks, c4_new_game), never by a timer.
+ *   - Every frame (not in highlights / the scoreboard rink): a pad with an admitted human gets its
+ *     team (1 home, 2 away); any other pad gets contNteam := 0 and cNplayernum := -1, its skater
+ *     released as restorepl does (clear pfjoycon, set pfna). Skaters follow seats: when the map changes
+ *     at a whistle a pad takes the skater its seat's OLD pad held (a pad-3 human moving to pad 1 keeps
+ *     his skater, the survivor does not inherit the leaver's), together with the pad's own cartridge
+ *     state (c4_padst). A pad admitted at a stoppage without a skater takes the one nearest the puck,
+ *     chgplayer's own choice.
+ * Reads only guest RAM + the tick's sealed input (human_mask), so replays and every peer agree.
+ * Disassembly (cont1team = 0 with cont2team = 2 is safe): collide94 .setd0player2 falls to .3 and
+ * setc2player; ResetAndSelectPlayers skips pad 1; chgplayer takes its team from contNteam of the pad
+ * it serves; passto's h2hor1p picks setc2player; demoread sees cont2team != 0, so no demo. */
+static int c4_mode(void)
+{
+    if (!nhl94_classic4()) return CM_OFF;
+    return rink_mode();
+}
+
+/* The seat on pad p (0..3) under the stored map, -1 nobody. 0 = never set: pad p <- seat p. */
+static int c4_pad_seat(int p)
+{
+    uint8_t v = rd8(NHL94_C4_PADSEAT + (uint32_t)p);
+    if (!v) return p;
+    return v == 0xFFu ? -1 : (int)v - 1;
+}
+
+/* The map is in force while somebody is admitted. ADM changes only at a stoppage (c4_enforce) and is
+ * cleared at a game boundary (c4_new_game: GameSetUp / GameOver), never by a timer: a faceoff set-up
+ * (puckfaceoff2's first call: forceblack fade + rink graphics, ~35 V-blanks inside ONE updateplayers
+ * pass), the pause menu, a replay, the intermission highlights and the scoreboard all run without
+ * updateplayers and must not forget the map. With nobody admitted (the setup menus, the title, the
+ * scoreboard before the first faceoff, everybody gone) pad p is simply seat p, so the first START
+ * reaches the game. */
+static int c4_in_game(void)
+{
+    return rd16(NHL94_C4_ADM) != 0;
+}
+
+/* A game boundary (GameSetUp: the setup screen of the next game; GameOver: the game just ended): forget the
+ * last game's seat -> pad map and admissions. Guest RAM only, so replays and every peer agree. */
+static void c4_new_game(void)
+{
+    if (!nhl94_classic4()) return;
+    int had = rd16(NHL94_C4_ADM) != 0;
+    wr16(NHL94_C4_ADM, 0);
+    for (uint32_t p = 0; p < NHL94_GAME_PADS; p++) wr8(NHL94_C4_PADSEAT + p, 0);
+    if (had && !genesis_multiview_speculating())
+        fprintf(stderr, "nhl94_seats: t=%u classic4 game boundary -- map and admissions cleared\n", genesis_sim_tick_count());
+}
+
+/* The admitted seat on pad p, or -1 (nobody there, or its human has not taken the pad yet). */
+static int c4_pad_player(int p)
+{
+    int seat = c4_pad_seat(p);
+    return seat >= 0 && (rd16(NHL94_C4_ADM) & (1u << seat)) ? seat : -1;
+}
+
+/* chgplayer's pick for a pad that gets a skater: the team's free skater (not the goalie, not boxed /
+ * on the bench, not already on a joystick, not animation-locked) nearest the puck's lead point; ties
+ * go to the later object (cmp.l / bhi). team 0 home, 1 away. */
+static int c4_nearest(int team)
+{
+    int16_t tx = (int16_t)(rd16(NHL94_PUCKX) + ((int16_t)rd16(NHL94_PUCKVX) >> 8));
+    int16_t ty = (int16_t)(rd16(NHL94_PUCKY) + ((int16_t)rd16(NHL94_PUCKVY) >> 8));
+    uint32_t best = 0xFFFFFFFFu;
+    int pick = -1;
+    unsigned first = team ? NHL94_SC_AWAY_FIRST : NHL94_SC_HOME_FIRST;
+    for (unsigned i = first; i < first + 6; i++) {
+        uint32_t b = NHL94_SC_ADDR(i);
+        if ((int16_t)rd16(b + NHL94_OFF_POSITION) <= 0) continue;
+        if (rd8(b + NHL94_OFF_PFLAGS2) & NHL94_PF2_UNAV) continue;
+        if (rd8(b + NHL94_OFF_PFLAGS) & (NHL94_PF_JOYCON | NHL94_PF_ALOCK)) continue;
+        int32_t dx = (int16_t)(tx - (int16_t)rd16(b + NHL94_OFF_XPOS));
+        int32_t dy = (int16_t)(ty - (int16_t)rd16(b + NHL94_OFF_YPOS));
+        uint32_t d = (uint32_t)(dx * dx) + (uint32_t)(dy * dy);
+        if (d > best) continue;
+        best = d;
+        pick = (int)i;
+    }
+    return pick;
+}
+
+/* Diagnostics (host statics, logging only; nothing here is read by the simulation). */
+static unsigned long s_c4_assign, s_c4_release, s_c4_handover, s_c4_remap;
+static unsigned long s_c4_frames, s_c4_shared, s_c4_stray, s_c4_switch, s_c4_passes, s_c4_pass_ok, s_c4_pass_bad;
+static unsigned long s_c4_pad_frames[NHL94_GAME_PADS], s_c4_team_wrong;
+static int s_c4_last[NHL94_GAME_PADS] = { -1, -1, -1, -1 };
+static int s_c4_atexit;
+/* a pass by a pad's skater, checked at the next frame: did the receiver go to the passer's pad? */
+static struct { int pad, recv; unsigned tick; } s_c4_pass = { -1, -1, 0 };
+
+static void c4_summary(void)
+{
+    fprintf(stderr, "nhl94_seats: classic4 summary frames=%lu shared_skater_frames=%lu stray_pfjoycon=%lu "
+                    "team_mismatch=%lu\n", s_c4_frames, s_c4_shared, s_c4_stray, s_c4_team_wrong);
+    fprintf(stderr, "nhl94_seats: classic4 summary assigned=%lu released=%lu handover=%lu remaps=%lu switches=%lu "
+                    "passes=%lu to_passer_pad=%lu elsewhere=%lu\n", s_c4_assign, s_c4_release, s_c4_handover, s_c4_remap,
+            s_c4_switch, s_c4_passes, s_c4_pass_ok, s_c4_pass_bad);
+    fprintf(stderr, "nhl94_seats: classic4 summary frames with a human on pad 1..4: %lu %lu %lu %lu\n",
+            s_c4_pad_frames[0], s_c4_pad_frames[1], s_c4_pad_frames[2], s_c4_pad_frames[3]);
+}
+
+/* dopass picked a receiver for a pad-controlled passer (hook site $00BD5E): remember it, c4_watch checks
+ * the next frame that the receiver now belongs to the passer's pad (passto -> setcNplayer). */
+static void c4_note_pass(void)
+{
+    if (genesis_multiview_speculating() || !nhl94_classic4()) return;
+    int a3 = a3_object();
+    if (a3 < 0 || !(rd8(NHL94_SC_ADDR((unsigned)a3) + NHL94_OFF_PFLAGS) & NHL94_PF_JOYCON)) return;
+    if (g_cpu.D[4] == 0xFFFFFFFFu) return;                      /* nobody to pass to */
+    uint32_t a0 = g_cpu.A[0] & 0xFFFFu;
+    if (a0 < (NHL94_SORTCORDS & 0xFFFFu)) return;
+    unsigned recv = (a0 - (NHL94_SORTCORDS & 0xFFFFu)) / NHL94_SC_STRIDE;
+    int pad = -1;
+    for (int p = 0; p < NHL94_GAME_PADS; p++)
+        if ((int16_t)rd16(NHL94_C1PLAYERNUM + 2u * (unsigned)p) == a3) pad = p;
+    if (pad < 0 || recv > 11) return;
+    s_c4_pass.pad = pad; s_c4_pass.recv = (int)recv; s_c4_pass.tick = genesis_sim_tick_count();
+    s_c4_passes++;
+}
+
+/* Observe the state the game left since the last pass (before c4_enforce changes anything). */
+static void c4_watch(void)
+{
+    if (!s_c4_atexit) { s_c4_atexit = 1; atexit(c4_summary); }
+    s_c4_frames++;
+    int c[NHL94_GAME_PADS];
+    for (int p = 0; p < NHL94_GAME_PADS; p++) {
+        c[p] = (int16_t)rd16(NHL94_C1PLAYERNUM + 2u * (unsigned)p);
+        if (rd16(NHL94_CONT1TEAM + 2u * (unsigned)p)) s_c4_pad_frames[p]++;
+    }
+    for (int p = 0; p < NHL94_GAME_PADS; p++)
+        for (int q = p + 1; q < NHL94_GAME_PADS; q++)
+            if (c[p] >= 0 && c[p] == c[q] && rd16(NHL94_CONT1TEAM + 2u * (unsigned)p) && rd16(NHL94_CONT1TEAM + 2u * (unsigned)q)) s_c4_shared++;
+    for (unsigned i = 0; i < 12; i++) {
+        if (!(rd8(NHL94_SC_ADDR(i) + NHL94_OFF_PFLAGS) & NHL94_PF_JOYCON)) continue;
+        int own = 0;
+        for (int p = 0; p < NHL94_GAME_PADS; p++) if (c[p] == (int)i) own = 1;
+        if (!own) s_c4_stray++;
+    }
+    for (int p = 0; p < NHL94_GAME_PADS; p++) {
+        uint16_t t = rd16(NHL94_CONT1TEAM + 2u * (unsigned)p);
+        if (t && t != (unsigned)((p & 1) + 1)) s_c4_team_wrong++;
+        if (c[p] != s_c4_last[p]) {
+            if (s_c4_last[p] >= 0 && c[p] >= 0) s_c4_switch++;
+            if (s_trace)
+                fprintf(stderr, "nhl94_seats: t=%u classic4 pad %d player SC %d -> %d (puckc %d)\n",
+                        genesis_sim_tick_count(), p + 1, s_c4_last[p], c[p], (int16_t)rd16(NHL94_PUCKC));
+            s_c4_last[p] = c[p];
+        }
+    }
+    if (s_c4_pass.pad >= 0 && genesis_sim_tick_count() > s_c4_pass.tick) {
+        /* the pass is in the air for a while: OK once the passer's pad holds the receiver, a miss after 150 frames */
+        unsigned age = genesis_sim_tick_count() - s_c4_pass.tick;
+        int ok = c[s_c4_pass.pad] == s_c4_pass.recv;
+        if (ok || age > 150) {
+            if (ok) s_c4_pass_ok++; else s_c4_pass_bad++;
+            if (s_trace)
+                fprintf(stderr, "nhl94_seats: t=%u classic4 pass from pad %d to SC %d: pad %d now SC %d %s\n",
+                        genesis_sim_tick_count(), s_c4_pass.pad + 1, s_c4_pass.recv, s_c4_pass.pad + 1, c[s_c4_pass.pad],
+                        ok ? "OK" : "elsewhere (intercepted / pad switched)");
+            s_c4_pass.pad = -1;
+        }
+    }
+}
+
+static void c4_trace_line(const uint32_t map[4], const int active[4])
+{
+    char buf[1024];
+    int l = snprintf(buf, sizeof buf, "nhl94_seats: t=%u classic4 per=%u clk=%u gmode=%04X puckc=%d adm=%X",
+                     genesis_sim_tick_count(), rd16(NHL94_GSP), rd16(NHL94_GAMECLOCK), rd16(NHL94_GMODE),
+                     (int16_t)rd16(NHL94_PUCKC), rd16(NHL94_C4_ADM));
+    for (int p = 0; p < NHL94_GAME_PADS && l < (int)sizeof buf - 120; p++) {
+        int c = (int16_t)rd16(NHL94_C1PLAYERNUM + 2u * (unsigned)p);
+        l += snprintf(buf + l, sizeof buf - (size_t)l, " | p%d s%d %s T%u c=%d", p + 1, (int)map[p],
+                      active[p] ? "on" : "off", rd16(NHL94_CONT1TEAM + 2u * (unsigned)p), c);
+        if (c >= 0 && c < 12) {
+            uint32_t b = NHL94_SC_ADDR((unsigned)c);
+            l += snprintf(buf + l, sizeof buf - (size_t)l, " x=%d y=%d vx=%d vy=%d pf=%02X", (int16_t)rd16(b + NHL94_OFF_XPOS),
+                          (int16_t)rd16(b + NHL94_OFF_YPOS), (int16_t)rd16(b + NHL94_OFF_XVEL), (int16_t)rd16(b + NHL94_OFF_YVEL),
+                          rd8(b + NHL94_OFF_PFLAGS));
+        }
+    }
+    fprintf(stderr, "%s\n", buf);
+}
+
+/* What the cartridge keeps per PAD besides its player and team: the last frame's buttons (ReadJoyN's
+ * edge detection, lj1..4), the B / A hold timers (one byte a pad: pad 1 / 3 the high byte, pad 2 / 4 the low
+ * byte of bholdtimer / aholdtimer, and the 34 words for pads 3 / 4) and the pad's nibble of PadControlBits
+ * / PadControlBits34 (which skater wears its star; $F none). The cartridge's own pad 3 / 4 swap in
+ * updateplayers moves exactly these (plus padword1..4, which nothing else reads) in and out of the pad 1 / 2
+ * slots around doinput, so they are "the pad's". goaliemode1 / 2 are not: doinput picks them by TEAM (d4 = 0
+ * for pads 1 and 3, 2 for pads 2 and 4), so a seat that moves between pads of its team keeps its goalie
+ * mode. When a seat moves to another pad its state goes with it (no spurious press / release edge, a
+ * B / A hold in progress continues, no star left behind on the pad it left); a pad that has no seat, or
+ * a new one, is reset to idle (nothing held, timers as after holdreset, no star). */
+typedef struct { uint16_t lj; uint8_t bhold, ahold, nib; } c4_padst;
+static const c4_padst c4_idle = { 0, 0x11, 0, 0xF };
+
+static void c4_pad_load(int p, c4_padst *s)
+{
+    uint32_t sl = (uint32_t)(p & 1);
+    s->lj = rd16(NHL94_LJ1 + 2u * (uint32_t)p);
+    s->bhold = rd8((p < 2 ? NHL94_BHOLDTIMER : NHL94_BHOLDTIMER34) + sl);
+    s->ahold = rd8((p < 2 ? NHL94_AHOLDTIMER : NHL94_AHOLDTIMER34) + sl);
+    s->nib = (uint8_t)((rd16(p < 2 ? NHL94_PADCONTROLBITS : NHL94_PADCONTROLBITS34) >> (4u * (1u + sl))) & 0xFu);
+}
+
+static void c4_pad_store(int p, const c4_padst *s)
+{
+    uint32_t sl = (uint32_t)(p & 1);
+    wr16(NHL94_LJ1 + 2u * (uint32_t)p, s->lj);
+    wr8((p < 2 ? NHL94_BHOLDTIMER : NHL94_BHOLDTIMER34) + sl, s->bhold);
+    wr8((p < 2 ? NHL94_AHOLDTIMER : NHL94_AHOLDTIMER34) + sl, s->ahold);
+    uint32_t a = p < 2 ? NHL94_PADCONTROLBITS : NHL94_PADCONTROLBITS34;
+    unsigned sh = 4u * (1u + (unsigned)sl);
+    wr16(a, (uint16_t)((rd16(a) & ~(0xFu << sh)) | ((unsigned)(s->nib & 0xFu) << sh)));
+}
+
+static int c4_pad_state_eq(const c4_padst *a, const c4_padst *b)
+{
+    return a->lj == b->lj && a->bhold == b->bhold && a->ahold == b->ahold && a->nib == b->nib;
+}
+
+static void c4_enforce(void)
+{
+    if (c4_mode() == CM_OFF) return;
+    if (rd16(NHL94_OPTNOP) == 0) return;          /* Demo (attract mode): no humans, the cartridge's own */
+    int spec = genesis_multiview_speculating();
+    if (!spec) c4_watch();
+    uint32_t present = genesis_sim_human_mask() & 0xFu;
+    int stop = !ps_excluded() && whistle_now();
+    uint16_t was = rd16(NHL94_C4_ADM), adm = (uint16_t)(was & present);   /* a seat that left stops at once */
+    /* The state before this frame's changes: who sat on which pad (seat -> old pad, whatever its admission:
+     * before the first whistle the cartridge's own pads sit under the identity map), what each pad holds. */
+    int oldmap[NHL94_GAME_PADS], oldpad[NHL94_GAME_PADS] = { -1, -1, -1, -1 }, cur[NHL94_GAME_PADS];
+    c4_padst old_st[NHL94_GAME_PADS];
+    for (int p = 0; p < NHL94_GAME_PADS; p++) {
+        oldmap[p] = c4_pad_seat(p);
+        if (oldmap[p] >= 0) oldpad[oldmap[p]] = p;
+        cur[p] = (int16_t)rd16(NHL94_C1PLAYERNUM + 2u * (unsigned)p);
+        c4_pad_load(p, &old_st[p]);
+    }
+    int map[NHL94_GAME_PADS];
+    for (int p = 0; p < NHL94_GAME_PADS; p++) map[p] = oldmap[p];
+    if (stop) {
+        adm = (uint16_t)present;                  /* joiners take their pad at the whistle */
+        for (int t = 0; t < 2; t++) {             /* a team's first human on pad 1 / 2, the other on 3 / 4 */
+            int first = -1, second = -1;
+            for (int k = t; k < NHL94_GAME_PADS; k += 2)
+                if (present & (1u << k)) { if (first < 0) first = k; else second = k; }
+            map[t] = first;
+            map[t + 2] = second;
+        }
+        for (int p = 0; p < NHL94_GAME_PADS; p++) {
+            uint8_t v = map[p] < 0 ? 0xFFu : (uint8_t)(map[p] + 1);
+            if (rd8(NHL94_C4_PADSEAT + (uint32_t)p) == v) continue;
+            if (!spec && rd8(NHL94_C4_PADSEAT + (uint32_t)p) != 0) s_c4_remap++;
+            wr8(NHL94_C4_PADSEAT + (uint32_t)p, v);
+            if (!spec) {
+                char who[16] = "nobody";
+                if (map[p] >= 0) snprintf(who, sizeof who, "seat %d", map[p]);
+                fprintf(stderr, "nhl94_seats: t=%u classic4 pad %d <- %s\n", genesis_sim_tick_count(), p + 1, who);
+            }
+        }
+    }
+    if (adm != was) {
+        wr16(NHL94_C4_ADM, adm);
+        if (!spec)
+            fprintf(stderr, "nhl94_seats: t=%u classic4 admitted seats %X -> %X (human_mask %X, %s)\n",
+                    genesis_sim_tick_count(), (unsigned)was, (unsigned)adm, (unsigned)present,
+                    stop ? "whistle" : "play");
+    }
+    int active[NHL94_GAME_PADS], src[NHL94_GAME_PADS], want[NHL94_GAME_PADS];
+    for (int p = 0; p < NHL94_GAME_PADS; p++) {
+        active[p] = map[p] >= 0 && (adm & (1u << map[p]));
+        src[p] = active[p] ? oldpad[map[p]] : -1;   /* the pad this pad's seat sat on until now */
+    }
+    /* Skaters follow seats: an active pad takes the skater its seat's old pad held (a remap moves the seat
+     * to another pad, the skater goes along); a skater held by nobody who stays is released. No skater
+     * twice. */
+    unsigned claimed = 0;
+    for (int p = 0; p < NHL94_GAME_PADS; p++) {
+        int c = src[p] >= 0 ? cur[src[p]] : -1;
+        if (c < 0 || c > 11 || (claimed & (1u << c))) c = -1;
+        want[p] = c;
+        if (c >= 0) claimed |= 1u << c;
+    }
+    unsigned freed = 0;
+    for (int q = 0; q < NHL94_GAME_PADS; q++) {   /* skaters of seats that left / pads nobody plays */
+        int c = cur[q];
+        if (c < 0 || c > 11 || (claimed & (1u << c)) || (freed & (1u << c))) continue;
+        freed |= 1u << c;
+        uint32_t b = NHL94_SC_ADDR((unsigned)c);
+        if (!(rd8(b + NHL94_OFF_PFLAGS) & NHL94_PF_JOYCON)) continue;
+        release((unsigned)c);
+        s_c4_release++;
+        if (!spec) fprintf(stderr, "nhl94_seats: t=%u classic4 pad %d released SC %d (no human)\n",
+                           genesis_sim_tick_count(), q + 1, c);
+    }
+    /* Pads nobody plays: no team, no player, idle pad state. Pads with an admitted human: their team and
+     * their seat's skater; a pad that has none at a stoppage takes the one nearest the puck. */
+    c4_padst new_st[NHL94_GAME_PADS];
+    for (int p = 0; p < NHL94_GAME_PADS; p++) {
+        uint32_t ta = NHL94_CONT1TEAM + 2u * (unsigned)p, pa = NHL94_C1PLAYERNUM + 2u * (unsigned)p;
+        if (!active[p]) {
+            if (rd16(ta)) wr16(ta, 0);
+            if ((int16_t)rd16(pa) != -1) wr16(pa, 0xFFFFu);
+            new_st[p] = c4_idle;
+            continue;
+        }
+        uint16_t team = (uint16_t)((p & 1) + 1);
+        if (rd16(ta) != team) wr16(ta, team);
+        if (want[p] >= 0 && src[p] != p) {
+            s_c4_handover++;
+            if (!spec) fprintf(stderr, "nhl94_seats: t=%u classic4 pad %d (seat %d) takes SC %d from pad %d\n",
+                               genesis_sim_tick_count(), p + 1, map[p], want[p], src[p] + 1);
+        }
+        if ((int16_t)rd16(pa) != want[p]) wr16(pa, (uint16_t)want[p]);
+        new_st[p] = src[p] >= 0 ? old_st[src[p]] : c4_idle;   /* the seat's pad state moves with it */
+        if (!spec && src[p] >= 0 && src[p] != p)
+            fprintf(stderr, "nhl94_seats: t=%u classic4 pad %d takes pad %d's state (lj %04X, B hold %02X, A hold %02X)\n",
+                    genesis_sim_tick_count(), p + 1, src[p] + 1, new_st[p].lj, new_st[p].bhold, new_st[p].ahold);
+        if (want[p] >= 0 || !stop) continue;
+        int o = c4_nearest(p & 1);
+        if (o < 0) continue;
+        wr16(pa, (uint16_t)o);
+        uint32_t b = NHL94_SC_ADDR((unsigned)o);
+        wr8(b + NHL94_OFF_PFLAGS, (uint8_t)(rd8(b + NHL94_OFF_PFLAGS) | NHL94_PF_JOYCON));
+        s_c4_assign++;
+        if (!spec) fprintf(stderr, "nhl94_seats: t=%u classic4 pad %d (seat %d) takes SC %d\n",
+                           genesis_sim_tick_count(), p + 1, map[p], o);
+    }
+    for (int p = 0; p < NHL94_GAME_PADS; p++) {
+        if (!c4_pad_state_eq(&new_st[p], &old_st[p])) c4_pad_store(p, &new_st[p]);
+        /* This frame's PadRaw came from the V-blank, read under the old map: a pad that changed hands reads
+         * the new seat's sealed pad now (ReadJoyN follows within this pass), as the next V-blank will. */
+        if (adm && src[p] != p) wr8(NHL94_PADRAW1 + (uint32_t)p, active[p] ? pad_raw(map[p]) : 0xFFu);
+    }
+    if (!spec && s_trace && genesis_sim_tick_count() % s_trace == 0) {
+        uint32_t m[4];
+        for (int p = 0; p < NHL94_GAME_PADS; p++) m[p] = (uint32_t)map[p];
+        c4_trace_line(m, active);
+    }
+}
+
 /* ---- drop-in / drop-out (docs/DROPIN.md) ----
  * A seat that left mid-match is a cleared human_mask bit in the sealed input
  * (enforce() already hands its player to the AI). Two game states still wait
@@ -1010,9 +1448,22 @@ static void drop_pause_orphan(void)
         if (rd16(NHL94_DROP_PAUSE_CTR)) wr16(NHL94_DROP_PAUSE_CTR, 0);
         return;
     }
+    /* Classic 2v2: the intro / intermission scoreboard (horizontal rink) raises the same flag while it polls the
+     * four pads one after the other (pausepad walks 0, 0, 3, 4): not a pause menu, nobody to resume. */
+    if (nhl94_classic4() && (sf & NHL94_SFLAGS_HOR_W)) {
+        if (rd16(NHL94_DROP_PAUSE_CTR)) wr16(NHL94_DROP_PAUSE_CTR, 0);
+        return;
+    }
     uint16_t pp = rd16(NHL94_PAUSEPAD);
     int pad = (rd16(NHL94_FOURWAYPLAY) && pp >= 3) ? (int)pp - 1 : (sf & NHL94_SFLAGS_PAUSEJ_W) ? 1 : 0;
-    if (pad >= NHL94_GAME_PADS || (genesis_sim_human_mask() & (1u << pad))) {
+    int alive = pad < NHL94_GAME_PADS && (genesis_sim_human_mask() & (1u << pad));
+    if (nhl94_classic4() && pad < NHL94_GAME_PADS && c4_in_game()) {
+        /* Classic 2v2: pad -> seat through the map; a seat that has not taken the pad (rejoined during
+         * the pause, waits for a whistle) cannot press START either. */
+        int seat = c4_pad_seat(pad);
+        alive = seat >= 0 && (genesis_sim_human_mask() & (1u << seat)) && (rd16(NHL94_C4_ADM) & (1u << seat));
+    }
+    if (pad >= NHL94_GAME_PADS || alive) {
         if (rd16(NHL94_DROP_PAUSE_CTR)) wr16(NHL94_DROP_PAUSE_CTR, 0);
         return;
     }
@@ -1032,8 +1483,16 @@ static void read_joy_data(void)
 {
     uint16_t vseat = rd16(NHL94_VSWAP_SEAT);
     unsigned vslot = rd16(NHL94_VSWAP_SLOT);
+    int c4 = nhl94_classic4(), mapped = 0;
+    if (c4) {
+        mapped = c4_in_game();
+    }
     for (int k = 0; k < NHL94_GAME_PADS; k++) {
         uint8_t raw = pad_raw(k);
+        if (mapped) {                         /* Classic 2v2: pad k is the seat the map puts there, if it plays */
+            int seat = c4_pad_player(k);
+            raw = seat >= 0 ? pad_raw(seat) : 0xFFu;
+        }
         if (vseat && k == 2 + (int)vslot) {
             /* V-blank inside a virtual-pad swap: the real pad's byte goes to
              * the parked copy, the slot keeps the virtual seat's. */
@@ -1045,7 +1504,7 @@ static void read_joy_data(void)
     drop_pause_orphan();
     /* ReadJoyData leaves the last pad byte read (pad 2 without 4 Way Play)
      * in d0 (ReadPad3Button: moveq #0,d0 ... not.b d0) and restores d1/a0. */
-    g_cpu.D[0] = rd8(NHL94_PADRAW1 + 1u);
+    g_cpu.D[0] = rd8(NHL94_PADRAW1 + (c4 ? 3u : 1u));   /* the last pad read: pad 4 with 4 Way Play */
 }
 
 /* ---- virtual pads (seats 5..12) ----
@@ -1454,8 +1913,8 @@ static int drop_join_gate(int k, uint32_t humans)
      * shootout: a stopped clock is not a whistle then, and a new human would
      * re-deal the shooter / goalie (ps_targets) mid-attempt. It stays held
      * (no pending bit needed) until the attempt ends and play resumes. */
-    if ((rd16(NHL94_BA_PS_FLAGS) & (NHL94_BA_PS_ACTIVE_W | 0x0800u)) || (rd8(NHL94_GMODE2) & 1)) return 0;
-    if ((rd16(NHL94_GMODE) & NHL94_GMODE_CLOCK_W) || (rd16(NHL94_SFLAGS2) & NHL94_SFLAGS2_FACEOFF_W)) {
+    if (ps_excluded()) return 0;
+    if (whistle_now()) {
         if (pend & bit) wr16(NHL94_DROP_JOIN_PEND, (uint16_t)(pend & ~bit));
         return 1;                                                 /* whistle: take it now */
     }
@@ -1602,6 +2061,34 @@ static void enforce(void)
     if (!spec && s_trace && genesis_sim_tick_count() % s_trace == 0) trace_line(target, mode);
 }
 
+/* The tick (+1; 0 = never) of the last doinput remap_input saw for each on-ice
+ * object: host-side, written on the real timeline only, read only by
+ * nhl94_seats_steering (never by the simulation). */
+static uint32_t s_doinput_tick[12];
+
+/* 1 while the d-pad of seat `seat` is steering its skater (the gate of
+ * nhl94_local_pad_filter, nhl94_view.c): exactly where remap_input turns it,
+ * and never where the d-pad moves a cursor. remap_input runs inside doinput,
+ * which the game calls from updateplayers for each pad's player in its game
+ * loop (also at a faceoff and in a penalty shot, when lock_active() holds). The
+ * pause menu (Pausemode: getpzjoy), instant replay (its camera), the setup /
+ * line-up / edit screens, the highlights, the scoreboard rink and the
+ * intermission are other loops that read the pads through ReadJoy and never
+ * reach doinput. So:
+ *   - the lock is active (lock_active(): not highlights, not the scoreboard rink),
+ *   - not paused (sfpz) and no replay (sf2replay): at their first frames the
+ *     last doinput is still recent,
+ *   - doinput ran for the body this seat controls within the last few ticks
+ *     (a game frame can span two or three ticks when the game lags). */
+int nhl94_seats_steering(int seat)
+{
+    if (!lock_active()) return 0;
+    if ((rd16(NHL94_SFLAGS) & NHL94_SFLAGS_PAUSE_W) || (rd16(NHL94_SFLAGS2) & NHL94_SFLAGS2_REPLAY_W)) return 0;
+    int o = nhl94_seats_control_object(seat);
+    uint32_t now = genesis_sim_tick_count();
+    return o >= 0 && s_doinput_tick[o] && now + 1u - s_doinput_tick[o] <= 4u;
+}
+
 /* doinput: d0 = direction code (bits 0-3, 8 = none) | new buttons (4-7),
  * d1 = new presses, d2 = changed, d3 = held (U=0 D=1 L=2 R=3 B C A S). */
 static void remap_input(void)
@@ -1609,6 +2096,7 @@ static void remap_input(void)
     if (!lock_active()) return;
     int i = a3_object();
     if (i < 0) return;
+    if (!genesis_multiview_speculating()) s_doinput_tick[i] = genesis_sim_tick_count() + 1u;   /* see nhl94_seats_steering */
     int tgt;
     int mask = call_active(&tgt, NULL) && tgt == i;   /* B called for the pass: not also a B action */
     if (!mask && !NO_ASSIST()) {
@@ -1673,12 +2161,22 @@ int nhl94_seats_instruction_hook(uint32_t pc, int *mine)
 {
     *mine = 1;
     switch (pc) {
+    case NHL94_ROM_DETECT4WAY:
+        /* Classic 2v2: the 4 Way Play adaptor is emulated at the game level -- found, no port pokes. */
+        if (!nhl94_classic4()) return 0;
+        wr16(NHL94_FOURWAYPLAY, 1);
+        return 1;                                   /* replaces the routine (rts) */
+    case NHL94_ROM_GAMESETUP:
+    case NHL94_ROM_GAMEOVER:
+        c4_new_game();                              /* Classic 2v2: the game boundary clears the map */
+        return 0;
     case NHL94_ROM_READJOYDATA:
-        if (!nhl94_seats_count()) return 0;
+        if (!nhl94_seats_count() && !nhl94_classic4()) return 0;
         read_joy_data();
         return 1;                                   /* replaces the routine (rts) */
     case NHL94_ROM_UPDATEPLAYERS:
-        enforce();
+        if (nhl94_classic4()) c4_enforce();
+        else enforce();
         return 0;
     case NHL94_ROM_SETC1PLAYER:
     case NHL94_ROM_SETC2PLAYER:
@@ -1713,10 +2211,18 @@ int nhl94_seats_instruction_hook(uint32_t pc, int *mine)
          * (InitTeamStructure takes the no-line-change line, no energy drain). */
         if (nhl94_seats_count() && (g_cpu.D[7] & 0xFFFFu) == NHL94_OPT_LINE_OFS)
             g_cpu.D[3] = (g_cpu.D[3] & 0xFFFF0000u) | 1u;
+        /* Classic 2v2: the Players row is stored as "Four" (the pads' teams are ours every frame
+         * anyway, so the menu shows the truth): OptNOP 6 in the regular-season / shootout list, 10 in
+         * the playoff list (7..11 = $B - pojoy; pojoy 1 = Four). */
+        if (nhl94_classic4() && (g_cpu.D[7] & 0xFFFFu) == NHL94_OPT_PLAYERS_OFS) {
+            uint16_t pm = rd16(NHL94_OPTPLAYMODE);
+            g_cpu.D[3] = (g_cpu.D[3] & 0xFFFF0000u) | (pm >= 1 && pm <= 3 ? NHL94_OPTNOP_FOUR_PO : NHL94_OPTNOP_FOUR);
+        }
         return 0;
     case NHL94_ROM_DOPASS_PICKED:
         call_hook(pc);          /* an AI carrier asked by a seat: unchanged */
         aim_pass_hook();        /* a human passer: the teammate at the stick */
+        c4_note_pass();         /* Classic 2v2 diagnostics (host only) */
         return 0;
     default:
         *mine = 0;

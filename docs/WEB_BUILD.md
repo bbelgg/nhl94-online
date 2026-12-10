@@ -37,6 +37,12 @@ Controls are the desktop defaults:
 | X / Y / Z | A / S / D |
 | Mode | Backspace |
 
+Up to four people can share one computer, in Practice and in rooms
+(docs/LOCAL_PLAYERS_4_PLAN.md). Each has a card under Controls with their own
+keyboard or gamepad, layout and buttons, written to `[input.p1]` to `[input.p4]`.
+At most two use the keyboard; the second set of keys is by default I/K/J/L, N/M/Comma
+and Right Shift for Start.
+
 A standard-mapping gamepad (the browser Gamepad API through SDL) works after its
 first button press. Settings, SRAM and states are kept in IDBFS under
 `/persist`, and the page syncs them to IndexedDB every 10 s and when the tab is

@@ -31,6 +31,18 @@ int  nhl94_view_instruction_hook(uint32_t pc);
 /* The team (0 home, 1 away) whose player view `view_index` is, for the name tags;
  * -1 when the view belongs to the local seat (the seat-derived view) or is unknown. */
 int  nhl94_view_team(int view_index);
+/* 1 while the seat view is the shared one (two or more people at this computer). */
+int  nhl94_view_shared(void);
+/* Person 0's seat (what this process presents) and the seats of every person at
+ * this computer (bit k = seat k): the name tags. */
+int  nhl94_view_local_seat(void);
+unsigned nhl94_view_local_mask(void);
+/* Which of two or more people at this computer plays `seat` (0..3, also the pad
+ * whose star marks him), or -1: nobody here, or only one person here. */
+int  nhl94_view_local_person(int seat);
+/* GameSpec.local_pad_filter: the other team's d-pad turned 180 degrees in the
+ * shared view (see nhl94_view.c). */
+uint16_t nhl94_local_pad_filter(int person, int player, uint16_t buttons);
 
 /* Launcher "View zoom" (nhl94_mode.c): quarter steps 4 (1x), 5 (1.25x),
  * 6 (1.5x), 8 (2x); 0 = default (1.5x for position lock, else 1x). */

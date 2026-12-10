@@ -406,7 +406,7 @@ static uint8_t rnet_input_contract_frame_gameplay_equals(const RNetInputContract
                                                          const RNetInputContractFrame *b)
 {
     return ((a->tick == b->tick) && (a->buttons == b->buttons) && (a->stick_x == b->stick_x) &&
-            (a->stick_y == b->stick_y))
+            (a->stick_y == b->stick_y) && (a->rx == b->rx))
                ? RNET_INPUT_CONTRACT_TRUE
                : RNET_INPUT_CONTRACT_FALSE;
 }

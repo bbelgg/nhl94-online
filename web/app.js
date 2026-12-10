@@ -7,19 +7,32 @@
 
 // web-2: Position lock forces line changes off, rooms carry positions and
 // player picks (an older page would run another simulation).
-import { MODES, PRESET, CONTROL_HELP, normCaps, seatRoles, picksAllowed, smoothOn, launchEnv, seatName,
-  ROSTERS, rosterSet, ROSTER_PACK_PATH } from './launch_env.js';
+import { MODES, PRESET, CONTROL_HELP, CLASSIC4_SEATS, seatTable, normCaps, seatRoles, picksAllowed, smoothOn, launchEnv, seatName,
+  ROSTERS, rosterSet, ROSTER_PACK_PATH, isLocalRow, launchSeats, peopleSeats, leadPlace, placeOf, modeTitle, LOCAL_MAX,
+  roleText, picksText, parseRoleSignal, parsePicksSignal, signalTarget, handoverOf } from './launch_env.js';
+import { HAND_KEY } from './practice_plan.js';
 import { myPicks as myPicksIn, storePick, validPick as validPickIn, pickName as pickNameIn, initPicker, loadRosterPack } from './picker.js';
-import { initControls } from './keys.js';
+import { initPlayers, personDot, noControllerLine } from './keys.js';
 import { initRom } from './rom.js';
 import { initMotion, launchGame } from './game.js';
 import { initHeader, DEV_HOST, showDialog } from './site.js';
+import { createDirect } from './direct.js';
 
 // web-3: server-hosted rooms (launch.server_host shifts every seat's wire slot by one).
 // web-4: Smooth play (rooms carry nhl94.timing; every seat sets NHL94_CPU_HEADROOM).
 // web-5: wire v9 (server-hosted rooms forward input through the authority).
 // web-6: roster sets (rooms carry nhl94.rosters; a pack set's seats load NHL94_ROSTER_PACK).
-const GAME = { game_name: 'nhl94-web', game_version: 'web-6' };
+// web-7: direct connections (match_caps.p2p / .direct; signal types 150-152; path_report from guests).
+// web-8: 2 vs 2 rooms run Classic 2v2 (NHL94_SEATS=classic4, four cartridge pads; Take seat = the lobby's seat_move).
+// web-9: local players, one to three more people at a member's computer in any room with more
+//   than two seats (match_caps.local_players; local_add / local_remove / seat_move with slot; seat rows with local_of;
+//   GENESIS_NET_SLOT_PORTS2..4 and GENESIS_LOCAL_PLAYERS / GENESIS_LOCAL_PADS; one controls card per person in keys.js;
+//   Position lock signals carry ;seat=N for a local's position and picks); one Classic room (4 seats = wire mode 2v2,
+//   2 seats = 1v1); nhl94.lead_place (a player-hosted Classic room's leader may play any pad: GENESIS_NET_SLOT_PORTS);
+//   "Play on this computer" (hand-over to offline.html when the room has one computer).
+//   Also: the "Players and controls" panel (one card per person, in-game colours); Module.onMatchOver
+//   brings the page back to the lobby with the reason; Module.nhl94LinkOk lets a browser host play on.
+const GAME = { game_name: 'nhl94-web', game_version: 'web-9' };
 const params = new URLSearchParams(location.search);
 // ?lobby= (another lobby server) only on a dev host; the site's CSP allows no other anyway.
 const LOBBY_URL = (DEV_HOST && params.get('lobby'))
@@ -27,27 +40,32 @@ const LOBBY_URL = (DEV_HOST && params.get('lobby'))
 const RELAY_BASE = LOBBY_URL.replace(/\/ws$/, '') + '/relay?t=';
 
 // Lobby signals between a guest and the host (recomp-net's member-data type).
-const SIG_PICKS = 140;      // "1;S=<tok>;G=<tok>;R=<set>": this player's skater and goalie picks for the room's rosters
-const SIG_ROLE = 141;       // "role:home:LW": this player asks for that position
+const SIG_PICKS = 140;      // "1;S=<tok>;G=<tok>;R=<set>[;seat=N]": this player's (or its local player's) skater and goalie picks for the room's rosters
+const SIG_ROLE = 141;       // "role:home:LW[;seat=N]": this player (or its local player) asks for that position
 
 const $ = (id) => document.getElementById(id);
 const pickName = (tok) => pickNameIn(roomRoster(), tok);
 const validPick = (tok, goalie) => validPickIn(roomRoster(), tok, goalie);
-const myPicks = () => myPicksIn(roomSet());
-const picker = initPicker({ getRoster: () => roomRoster(), getSet: () => roomSet(), onChoose: setPick });
+// The picks of person `person` at this computer (0 = this player, then its local players in seat order).
+const myPicks = (person = 0) => myPicksIn(roomSet(), person);
+let pickPerson = 0;   // whose pick the open dialog sets
+const picker = initPicker({ getRoster: () => roomRoster(), getSet: () => roomSet(), getPerson: () => pickPerson, onChoose: setPick });
 const state = {
   ws: null, playerId: null, rom: null, romFp: '', lobby: null, mySlot: -1,
   launched: false, wantReady: false, leaving: false,
   tries: 0,                 // reconnects since the last good connection (backoff)
   roster: null,             // parsed from the ROM (parseRoster)
   packs: new Map(),         // roster pack id -> { bytes, roster } once loaded, { loading } / { error }
-  picks: new Map(),         // host: player_id -> { S, G } tokens from SIG_PICKS
-  picksSent: '', picksSentAt: 0,
+  picks: new Map(),         // host: seat row's player_id (a local player's own) -> { S, G } tokens from SIG_PICKS
+  picksSent: new Map(), picksSentAt: new Map(),   // guest: person at this computer -> the last SIG_PICKS text and when
   capacity: null,           // lobby_list.capacity: what a new match could start with now
   rows: [],                 // the last room list (leader_idle_s of our own room)
   leadAt: 0,                // when the pending lead request's countdown was read
   invite: params.get('room'),   // ?room=<lobby id>: an invite link, joined once possible
 };
+
+// Direct connections (direct.js): the channels to the host, while a player-hosted room waits.
+const direct = createDirect({ send: (o) => send(o), dev: DEV_HOST, onChange: () => renderPaths() });
 
 // ── messages on the page ────────────────────────────────────────────────────
 // One line at the top of the lobby (errors, "the room was closed"), instead of
@@ -79,7 +97,7 @@ function connect() {
   state.ws = ws;
   ws.onopen = () => { state.tries = 0; setConn('connected', 'on'); };
   ws.onclose = () => {
-    if (state.ws !== ws) return;
+    if (state.ws !== ws || state.handOver) return;
     if (state.launched) {
       // The match runs on its own relay connection; only the room's chat is gone.
       setConn('chat offline', 'warn');
@@ -88,6 +106,7 @@ function connect() {
       return;
     }
     setConn('reconnecting…', 'warn');
+    direct.closeAll(false);
     state.pendingJoin = null;
     if (state.lobby) {
       showLobby();
@@ -132,15 +151,16 @@ function onMessage(m) {
     case 'joined':
       state.mySlot = m.local_slot;
       state.wantReady = false;
+      state.handOver = false;
       state.roomError = null;
       state.pendingJoin = null;
       notice('');
       showRoom();
       // Both carry the seat table; a lobby_update follows only on a change.
-      state.lobby = { ...m, name: m.name || state.roomName };
+      state.lobby = { ...m, slots: seatTable(m.slots), name: m.name || state.roomName };
       state.leadAt = Date.now();
       state.picks.clear();
-      state.picksSent = '';
+      state.picksSent.clear();
       state.hostCaps = null;
       state.hostCapsSent = '';
       renderRoom();
@@ -149,13 +169,16 @@ function onMessage(m) {
     case 'lobby_update': {
       const prev = state.lobby;
       if (!prev) break;   // a late update for a room we already left
-      state.lobby = { ...m, name: m.name || state.roomName };
+      state.lobby = { ...m, slots: seatTable(m.slots), name: m.name || state.roomName };
       state.leadAt = Date.now();
       if (prev.host_player_id !== m.host_player_id) onLeaderChange(prev);
       renderRoom();
       syncRoom();
       break;
     }
+    case 'pong':
+      direct.onPong();
+      break;
     case 'signal':
       onSignal(m);
       break;
@@ -171,7 +194,9 @@ function onMessage(m) {
     case 'left':
     case 'kicked':
     case 'lobby_closed':
+      if (state.handOver) { goPractice(); break; }
       state.lobby = null;
+      if (!state.launched) direct.closeAll(false);
       // In a match: the game stays up (only the page can end it); say so.
       if (state.launched) {
         if (m.op !== 'left') {
@@ -194,7 +219,7 @@ function onMessage(m) {
 const ERRORS = {
   full: 'The room is full.', need_password: 'This room needs a password.', bad_password: 'Wrong password.',
   disc_mismatch: 'Your game file differs from the room’s.', version_mismatch: 'The room runs another version of this page. Reload the page.',
-  need_players: 'At least two players are needed.', gone: 'That room is gone.', already_in_lobby: 'You are already in a room.',
+  need_players: 'A match needs a second computer. Everyone at one computer can play together in Practice.', gone: 'That room is gone.', already_in_lobby: 'You are already in a room.',
   lobby_limit: 'The server has no space for another room. Join one or try again later.',
   game_limit: 'The server is full and can’t start another match of this size now. '
     + 'Your room stays open: Start works again as soon as there is space.',
@@ -215,6 +240,14 @@ const ERRORS = {
   too_many_connections: 'Too many open game tabs from your network. Close some and reload.',
   server_full: 'The server is full right now. The page keeps trying to connect.',
   bad_game_version: 'This page is out of date. Reload it.',
+  local_not_allowed: 'This room doesn’t allow local players.',
+  local_limit: 'You already have as many local players in this room as it allows.',
+  slot_taken: 'That seat is taken.',
+  bad_slot: 'That seat doesn’t exist.',
+  room_full: 'The room is full.',
+  has_local_player: 'Remove your local players first.',
+  is_local_player: 'A local player can’t do that. The person whose computer it is can.',
+  no_local_player: 'That is not one of your local players.',
 };
 // Why the server cannot start more (lobby_list.capacity *_why).
 const CAP_WHY = {
@@ -232,6 +265,14 @@ function onError(m) {
   // A join refused for its password: ask for it (again) in the page.
   if ((m.code === 'need_password' || m.code === 'bad_password') && state.pendingJoin && !state.lobby) {
     askPassword(state.pendingJoin, m.code === 'bad_password');
+    return;
+  }
+  // An older lobby does not know the local-player ops and answers with some other error.
+  if (state.localReq && Date.now() - state.localReq.at < 5000 && !ERRORS[m.code]) {
+    state.noLocal = true;
+    state.localReq = null;
+    state.roomError = { text: 'This server doesn’t support local players yet.', until: Date.now() + 10000 };
+    if (state.lobby) { renderRoom(); renderRoomControl(); }
     return;
   }
   const why = ERRORS[m.code] || m.reason || m.code;
@@ -282,7 +323,7 @@ function splitTitle(name) {
   const m = /^(.*) \[([^\]]+)\]$/.exec(name || '');
   if (!m) return [name, ''];
   const mode = Object.hasOwn(MODES, m[2]) && MODES[m[2]];
-  return [m[1], mode ? `${mode.name}${mode.control === 'lock' ? ', one position each' : ''}` : m[2]];
+  return [m[1], mode ? `${modeTitle(m[2])}${mode.control === 'lock' ? ', one position each' : ''}` : m[2]];
 }
 function joinRoom(r, password) {
   if (!state.rom) { notice('Add your game file first (step 1).'); return; }
@@ -339,18 +380,32 @@ $('invite').onclick = async () => {
 for (const sel of [$('create-form').rosters, $('rosters-sel')])
   for (const [k, r] of Object.entries(ROSTERS)) sel.append(new Option(r.name, k, k === 'original', k === 'original'));
 
+// The wire's mode id for the form: Classic with 4 seats is '2v2', with 2 seats '1v1'
+// (room names, caps and the host script keep those ids).
+const wireMode = (f) => (f.mode.value === 'classic' ? (f.cseats.value === '2' ? '1v1' : '2v2') : f.mode.value);
 function updateCreateHelp() {
   const f = $('create-form');
-  const M = MODES[f.mode.value];
+  const M = MODES[wireMode(f)];
   $('mode-help').textContent = CONTROL_HELP[M.control];
+  $('cseats-row').hidden = f.mode.value !== 'classic';
   $('seats-row').hidden = M.control !== 'lock';
   $('picks-row').hidden = M.control !== 'lock';
   f.seats.max = M.seats;
+  updateP2pRow();
   if (Number(f.seats.value) > M.seats || f.seats.dataset.auto !== '0') f.seats.value = M.seats;
   renderHostStatus();
 }
 $('create-form').mode.addEventListener('change', updateCreateHelp);
+$('create-form').cseats.addEventListener('change', updateCreateHelp);
 $('create-form').host.addEventListener('change', renderHostStatus);
+$('create-form').host.addEventListener('change', updateP2pRow);
+function updateP2pRow() {
+  const f = $('create-form');
+  const srv = state.serverHost && f.host.value === 'server';
+  f.p2p.disabled = srv;
+  if (srv) f.p2p.checked = false;
+  $('p2p-row').classList.toggle('off', srv);
+}
 $('create-form').seats.addEventListener('input', renderHostStatus);
 $('create-form').seats.addEventListener('input', (e) => { e.target.dataset.auto = '0'; });
 $('open-create').onclick = () => {
@@ -364,7 +419,7 @@ $('create-cancel').onclick = () => $('create-dlg').close();
 $('create-form').addEventListener('submit', (e) => {
   if (e.submitter?.value !== 'ok') return;
   const f = e.target;
-  const mode = f.mode.value;
+  const mode = wireMode(f);
   const M = MODES[mode];
   const seats = M.control === 'lock' ? Math.max(2, Math.min(Number(f.seats.value) || 2, M.seats)) : M.seats;
   state.roomName = `${f.title.value.trim().slice(0, 40)} [${mode}]`;
@@ -377,9 +432,14 @@ $('create-form').addEventListener('submit', (e) => {
     nhl94.picks = f.picks.value === 'team' ? 'team' : 'any';
   }
   const caps = { v: 1, relay_via: 'server', nhl94 };
+  // Local players (more people at a member's computer): up to three, in any room with more than two
+  // seats. In a closed 1 vs 1 they would take the seat of the second computer that a match needs.
+  if (seats > 2) caps.local_players = Math.min(LOCAL_MAX, seats - 1);
   // Who runs the match authority: this server (no player's connection or tab
   // can stall the room) or the creator's own browser.
   if (state.serverHost) caps.host = f.host.value === 'server' ? 'server' : 'player';
+  // Direct connections: only when a player's browser hosts the match.
+  if (f.p2p.checked && caps.host !== 'server') caps.p2p = 1;
   send({ op: 'hello', display_name: myName(), ...GAME });
   sendOrSay({
     op: 'create', name: state.roomName, ...GAME, disc_fp: state.romFp,
@@ -442,7 +502,81 @@ function slotOf(pid) {
   return ((state.lobby && state.lobby.slots) || []).findIndex((s) => s && s.player_id === pid);
 }
 const humans = () => ((state.lobby && state.lobby.slots) || []).filter((s) => s && s.player_id);
+// Seats are not computers: a local player (local_of) shares its owner's computer, connection and ready.
+// "Who must be ready", "who do I connect to" (direct connections, path badges), the room's capacity
+// budget and the Start rule count computers; the seat table, "full" and seat moves count seats.
+const computers = () => humans().filter((s) => !isLocalRow(s));
+const computerSlots = (slots) => (slots || []).map((s) => (isLocalRow(s) ? null : s));
+const seatOpen = (i) => { const s = ((state.lobby && state.lobby.slots) || [])[i]; return !(s && s.player_id); };
+// The people at this computer as lobby seats, in person order: mine, then my local players in seat order.
+// The controls cards, the pads, the ports at launch and the stored picks all follow this order.
+const myPeople = () => (state.lobby ? peopleSeats(state.lobby, state.playerId) : []);
+const myLocalSeats = () => myPeople().slice(1);
+// How many local players each member may add (the room's match_caps.local_players, 0..3).
+const localLimit = () => Math.max(0, Math.min(LOCAL_MAX, Math.floor(Number(((state.lobby || {}).match_caps || {}).local_players) || 0)));
+// The room takes local players (the leader's browser creates it with match_caps.local_players) and
+// this server knows the ops.
+const localAllowed = () => {
+  const l = state.lobby;
+  return !!l && !state.noLocal && !state.launched && !l.playing && localLimit() >= 1 && slotOf(state.playerId) >= 0;
+};
+// A player-hosted room's match runs in its leader's browser, which must hold seat 1: a local player can't.
+const localSeatOk = (to) => to >= 0 && to < seatCount() && seatOpen(to) && (serverHosted() || to !== 0);
+const canAddLocal = (to) => localAllowed() && myLocalSeats().length < localLimit() && localSeatOk(to);
+const firstOpenSeat = () => { for (let i = 0; i < seatCount(); i++) if (localSeatOk(i)) return i; return -1; };
+// Classic: one of my local players may move to another open seat (Position lock moves by position).
+const canMoveLocal = (from, to) => localAllowed() && roomCaps().control !== 'lock' && myLocalSeats().includes(from) && to !== from && localSeatOk(to);
+function localOp(o) {
+  state.localReq = { at: Date.now() };
+  sendOrSay(o);
+}
+// Where the leader plays in a player-hosted Classic 4 room (caps.lead_place; the leader's own copy can be ahead of
+// the last lobby_update) and the pad a lobby seat is (launch_env.js placeOf).
+function effLead() {
+  const l = state.lobby;
+  const mc = l.match_caps || {};
+  return leadPlace({ ...mc, nhl94: isLeader() && state.hostCaps ? state.hostCaps : mc.nhl94 }, launchSeats(l));
+}
+// A seat's label in a Classic room: its pad ("Home – pad 3"), else just a seat number.
+function padLabel(i) {
+  if (roomCaps().control !== 'classic4') return `Pad ${i + 1}`;
+  const p = placeOf(i, effLead());
+  return CLASSIC4_SEATS[p] || `Pad ${p + 1}`;
+}
 
+// The lobby seats in the order the table lists them: Classic 4 by pad (a leader on another pad
+// changes which lobby seat is pad 1), every other mode by seat.
+function seatOrder() {
+  const lead = roomCaps().control === 'classic4' ? effLead() : 0;
+  return Array.from({ length: seatCount() }, (_, p) => placeOf(p, lead));
+}
+// Classic: "Move…" on one of my local players' rows, listing the open seats (one select per row, so it is
+// clear which person moves).
+function moveSelect(s, i) {
+  const open = seatOrder().filter((j) => canMoveLocal(i, j));
+  if (!open.length) return null;
+  const sel = document.createElement('select');
+  sel.dataset.act = `move:${s.player_id}`;
+  sel.setAttribute('aria-label', `Move ${youName(myLocalSeats().indexOf(i) + 1)} to another seat`);
+  sel.append(new Option('Move…', ''));
+  for (const j of open) sel.append(new Option(padLabel(j), String(j)));
+  sel.onchange = () => {
+    const to = sel.value === '' ? -1 : Number(sel.value), from = slotOf(s.player_id);
+    sel.value = '';
+    if (to >= 0 && from >= 0) localOp({ op: 'seat_move', slot: from, to_slot: to });
+  };
+  return sel;
+}
+// A person at my computer: "You", then "Player 2"… (a local player's lobby name is "<my name>'s guest").
+const youName = (k) => (k === 0 ? 'You' : `Player ${k + 1}`);
+const GUEST_NAME = /’s guest( \(\d+\))?$|'s guest( \(\d+\))?$/;
+// Who has no controller: one line by Ready / Start (each person's card says it too).
+function showLocalWarn() {
+  const people = myPeople();
+  const line = people.length > 1 ? noControllerLine(people.map((_, k) => youName(k)), controls.launch().missing, roomCaps().control === 'lock') : '';
+  $('local-warn').hidden = !line;
+  $('local-warn').textContent = line;
+}
 function renderRoom() {
   const l = state.lobby;
   if (!l) return;
@@ -450,11 +584,40 @@ function renderRoom() {
   if (l.name) $('room-title').textContent = title;
   const c = roomCaps();
   const lock = c.control === 'lock';
+  const c4 = c.control === 'classic4';
+  const lead = effLead();
+  const n = seatCount();
+  const slots = l.slots || [];
+  const roles = lock ? seatRoles(c, n) : [];
+  const builds = c.builds || [];
   $('room-view').classList.toggle('classic', !lock);
   $('room-help').textContent = CONTROL_HELP[c.control]
     + (lock && c.format === '4v4' ? ' In 4 vs 4 each team has a goalie, a center, a left wing and a left D.' : '')
-    + (smoothOn(c) ? ' Game speed: smooth (no slowdown).' : ' Game speed: original (slows down like the console).');
+    + (smoothOn(c) ? ' Game speed: smooth (no slowdown).' : ' Game speed: original (slows down like the console).')
+    + (localAllowed() ? ` You can seat up to ${plural(localLimit(), 'more person', 'more people')} at your computer: use “Add local player”`
+      + `${lock ? '' : ' on an open seat'}. A match still needs two computers.` : '');
   const isHost = isLeader();
+  // The people at this computer (me, then my local players in seat order): their cards, in the order the game will use.
+  const people = myPeople();
+  const where = (i) => (lock ? seatName(roles[i]) : c4 ? padLabel(i).replace(/ \(.*\)$/, '') : `Seat ${i + 1}`);
+  $('local-box').hidden = !(localAllowed() || people.length > 1);
+  $('add-local').hidden = !lock || !localAllowed();   // Classic adds on an open seat
+  $('add-local').disabled = !canAddLocal(firstOpenSeat());
+  const more = localLimit() - (people.length - 1);
+  $('local-text').textContent = (more > 0 ? `You can add ${plural(more, 'more person', 'more people')} at this computer, each on a gamepad or the keyboard.`
+    : 'That is the most people you can add at this computer.')
+    + (lock && people.length > 1 ? ' You all share one view of the ice that follows the puck; your team attacks up the screen.' : '')
+    + (lock ? '' : ' Use “Add local player” on an open seat in the table.');
+  // On my own computer people are "You" and "Player 2"…; their lobby names ("Amy's guest") only when they say more.
+  controls.setPeople(people.map((i, k) => {
+    const s = slots[i], lobbyName = k && s && !GUEST_NAME.test(s.display_name) ? s.display_name : '';
+    return { name: youName(k), sub: where(i), lobby: lobbyName, action: k && s && !l.playing ? {
+      label: 'Remove', act: `remove:${s.player_id}`,
+      title: `Remove ${youName(k)}, your local player in seat ${(c4 ? placeOf(i, lead) : i) + 1}, from the room`,
+      onClick: () => { const j = slotOf(s.player_id); if (j >= 0) localOp({ op: 'local_remove', slot: j }); },
+    } : null };
+  }), { rich: localAllowed() });
+  showLocalWarn();
   // The host's own copy can be ahead of the last lobby_update.
   const allow = picksAllowed(isHost && state.hostCaps ? state.hostCaps : c);
   // Player picks: the host's setting; the others see what it is.
@@ -469,56 +632,86 @@ function renderRoom() {
   $('rosters-sel').value = set;
   $('rosters-text').textContent = (isHost ? '' : `Rosters: ${ROSTERS[set].name}. `) + rosterProblem();
   const tb = $('seats').querySelector('tbody');
+  // The table is rebuilt on every change: keep the focus on the same button.
+  const focusAct = document.activeElement && tb.contains(document.activeElement) ? document.activeElement.dataset.act : null;
   tb.textContent = '';
   let mine = null;
-  const n = seatCount();
-  const slots = l.slots || [];
-  const roles = lock ? seatRoles(c, n) : [];
-  const builds = c.builds || [];
-  for (let i = 0; i < n; i++) {
+  for (const i of seatOrder()) {
     const s = slots[i] || null;
     const human = !!(s && s.player_id);
     const me = human && s.player_id === state.playerId;
+    const local = human && isLocalRow(s);
+    const person = people.indexOf(i);   // 0 = me, then my local players; -1 = somebody else's
+    const mineLocal = local && s.local_of === state.playerId;
+    const owner = local ? humans().find((x) => x.player_id === s.local_of) : null;
+    const label = padLabel(i);
+    const here = person >= 0 && people.length > 1;   // one of the people at this computer (colour dot, "Player 2")
+    const shown = (j) => { const k = people.indexOf(j); return k >= 0 && people.length > 1 ? youName(k) : slots[j].display_name; };
     const tr = document.createElement('tr');
-    const pos = td(lock ? seatName(roles[i]) : `Pad ${i + 1}`);
+    const pos = td(lock ? seatName(roles[i]) : label);
     const plays = td('');
     plays.className = 'lockcol';
-    if (lock && me) {
-      // Your position: any one a human doesn't hold (a CPU seat's is swapped with yours).
+    if (lock && person >= 0) {
+      // Your position (or your local player's): any one a human doesn't hold (a CPU seat's is swapped with theirs).
       const sel = document.createElement('select');
-      sel.setAttribute('aria-label', 'Your position');
+      sel.dataset.act = `role:${person}`;
+      sel.setAttribute('aria-label', person === 0 ? 'Your position' : `${shown(i)}’s position`);
       for (const r of PRESET[c.format]) {
         const j = roles.indexOf(r);
         const taken = j >= 0 && j !== i && slots[j] && slots[j].player_id;
-        const o = new Option(seatName(r) + (taken ? ` (${slots[j].display_name})` : ''), r, false, r === roles[i]);
+        const o = new Option(seatName(r) + (taken ? ` (${shown(j)})` : ''), r, false, r === roles[i]);
         o.disabled = !!taken;
         sel.append(o);
       }
-      sel.onchange = () => requestRole(sel.value);
+      sel.onchange = () => requestRole(sel.value, slotOf(s.player_id));
       pos.textContent = '';
       pos.append(sel);
       const g = isGoalieRole(roles[i]);
-      const tok = myPicks()[g ? 'G' : 'S'];
+      const tok = myPicks(person)[g ? 'G' : 'S'];
       if (!allow) {
         plays.textContent = 'Team default';
       } else {
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'secondary';
+        b.dataset.act = `pick:${person}`;
         b.textContent = `${(validPick(tok, g) && pickName(tok)) || 'Team default'} ▾`;
+        b.setAttribute('aria-label', `${person === 0 ? 'Your' : `${shown(i)}’s`} ${g ? 'goalie' : 'skater'}: ${b.textContent.slice(0, -2)}`);
         b.disabled = !roomRoster();
-        b.title = roomRoster() ? `Choose the ${g ? 'goalie' : 'skater'} you play as`
+        b.title = roomRoster() ? `Choose the ${g ? 'goalie' : 'skater'} ${person === 0 ? 'you play' : `${shown(i)} plays`} as`
           : rosterProblem() || 'Player picks need the NHL ’94 (USA) rosters in your game file';
-        b.onclick = () => picker.open(g);
+        b.onclick = () => { pickPerson = person; picker.open(g); };
         plays.append(b);
       }
     } else if (lock) {
       plays.textContent = human ? ((allow && pickName(builds[i])) || 'Team default') : '';
     }
     const leaderSeat = human && s.player_id === l.host_player_id;
-    const ready = td(human ? (s.ready || leaderSeat ? '✓ ready' : 'not yet') : '');
-    if (human && (s.ready || leaderSeat)) ready.className = 'ok';
-    const who = td(human ? s.display_name : lock ? 'CPU (open)' : 'open');
+    // The leader's Start is their ready, and their local players'.
+    const isReady = human && (s.ready || leaderSeat || (local && s.local_of === l.host_player_id));
+    const ready = td(human ? (isReady ? '✓ ready' : 'not yet') : '');
+    if (isReady) ready.className = 'ok';
+    const who = td(human ? (here ? '' : s.display_name) : lock || c4 ? 'CPU (open)' : 'open');
+    if (here) {   // the colour is the person's star and name tag in the game
+      const nm = document.createElement('span');
+      nm.textContent = youName(person);
+      who.append(personDot(person), nm);
+      who.title = person ? 'Another person at your computer. They share its connection and ready.' : 'You';
+    } else if (local) {
+      const b = tagEl(`local, with ${owner ? owner.display_name : 'a player'}`);
+      b.title = 'Another person at that computer. They share its connection and ready.';
+      who.append(b);
+    }
+    // Classic 4: taking a seat chooses a team (the leader moves you; seats are only ever moved into empty ones).
+    // The leader of a room its browser hosts takes a pad too (caps.lead_place).
+    if (!human && c4 && canTakeSeat(i)) {
+      who.append(' ', actBtn('Take seat', `Move to this seat: ${label}`, `take:${i}`, () => requestSeat(i)));
+    }
+    // Another person at your computer: put them in this open seat (Position lock: the Add button above).
+    if (!human && !lock && canAddLocal(i)) {
+      who.append(' ', actBtn('Add local player', `Seat another person at your computer in this seat: ${label}`,
+        `add:${i}`, () => localOp({ op: 'local_add', to_slot: i })));
+    }
     if (leaderSeat) {
       const b = tagEl('leader');
       b.className = 'badge';
@@ -528,26 +721,56 @@ function renderRoom() {
     // The leader's tools for another player: hand over the room, or remove them.
     const act = td('');
     act.className = 'act';
-    if (isHost && human && !me && !l.playing) {
+    if (mineLocal && !l.playing) {
+      const mv = lock ? null : moveSelect(s, i);
+      if (mv) act.append(mv, ' ');   // (Remove is on the person's card in the Players panel)
+    } else if (isHost && human && !me && !l.playing) {
       const pid = s.player_id, name = s.display_name;
-      if (l.lead_movable) act.append(seatButton('Make leader', `Hand the room to ${name}?`, 'Make leader',
+      const withLocal = !local ? humans().filter((x) => isLocalRow(x) && x.local_of === pid) : [];
+      // A local player is no computer to hand the room to; removing any seat removes the computer.
+      if (l.lead_movable && !local) act.append(seatButton('Make leader', `Hand the room to ${name}?`, 'Make leader',
         () => send({ op: 'transfer_host', to_player_id: pid })));
-      act.append(seatButton('Remove', `Remove ${name} from the room?`, 'Remove', () => {
+      act.append(seatButton('Remove', local ? `Remove ${name} and ${owner ? owner.display_name : 'their computer'} from the room?`
+        : `Remove ${name} from the room?`, 'Remove', () => {
         // Kick by the seat the player holds now (it may have changed while asking).
         const j = slotOf(pid);
         if (j >= 0) send({ op: 'kick', slot: j });
-      }, 'They can join it again in a couple of minutes.'));
+      }, local ? `${name} is at ${owner ? owner.display_name : 'another player'}’s computer, so everyone at that computer goes. They can join it again in a couple of minutes.`
+        : withLocal.length ? `${withLocal.map((x) => x.display_name).join(', ')} ${withLocal.length > 1 ? 'are' : 'is'} at their computer and go${withLocal.length > 1 ? '' : 'es'} too. They can join it again in a couple of minutes.`
+          : 'They can join it again in a couple of minutes.'));
     }
-    tr.append(td(String(i + 1)), pos, who, plays, ready, act);
-    if (me) {
-      tr.className = 'mine';
-      mine = s;
+    if (human && !local && p2pActive() && !leaderSeat) {
+      const sp = document.createElement('span');
+      sp.className = 'badge muted path';
+      sp.dataset.pid = s.player_id;
+      who.append(sp);
     }
+    tr.append(td(String((c4 ? placeOf(i, lead) : i) + 1)), pos, who, plays, ready, act);
+    tr.setAttribute('aria-label', `Seat ${(c4 ? placeOf(i, lead) : i) + 1}: ${human ? (here ? youName(person) : s.display_name) : 'open'}`);
+    if (person >= 0) tr.className = 'mine';
+    if (me) mine = s;
     tb.append(tr);
   }
+  if (focusAct && !tb.contains(document.activeElement)) {
+    const el = tb.querySelector(`[data-act="${focusAct}"]`) || tb.querySelector('[data-act^="remove:"]') || tb.querySelector('button');
+    if (el) el.focus();
+  }
+  renderPaths();
   // The server clears ready on every join, move and kick: re-arm what the player chose.
   if (mine && state.wantReady && !mine.ready) send({ op: 'set_ready', ready: true });
   renderRoomControl();
+}
+// A button in the seat table; `act` names it so the focus survives the table being rebuilt.
+function actBtn(label, title, act, fn) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'secondary';
+  b.textContent = label;
+  b.title = title;
+  b.dataset.act = act;
+  b.setAttribute('aria-label', title);
+  b.onclick = fn;
+  return b;
 }
 function seatButton(label, question, ok, act, text = '') {
   const b = document.createElement('button');
@@ -589,7 +812,7 @@ function renderHostStatus() {
   const f = $('create-form');
   const el = $('host-status');
   if (!state.serverHost || !state.capacity) { el.textContent = ''; return; }
-  const n = Number(f.seats.value) || MODES[f.mode.value].seats;
+  const n = Number(f.seats.value) || MODES[wireMode(f)].seats;
   let t = '';
   if (f.host.value === 'server' && !fits('server', n)) {
     t = 'The server is busy right now. You can still create the room: at Start it hosts the match if it has space '
@@ -613,15 +836,19 @@ function renderRoomControl() {
   const l = state.lobby;
   if (!l || state.launched) return;
   const isHost = isLeader();
-  const n = l.player_count + (l.spectator_count || 0);
+  const n = computers().length + (l.spectator_count || 0);   // the capacity budget counts computers
   const srv = serverHosted();
   const c = roomCaps();
   $('room-format').textContent = [
-    MODES[c.mode].name, c.control === 'lock' ? 'one position each' : 'each player runs a team',
+    modeTitle(c.mode), c.control === 'lock' ? 'one position each' : c.control === 'classic4' ? 'two per team, CPU fills empty seats' : 'each player runs a team',
     smoothOn(c) ? 'smooth speed' : 'original speed',
     `${ROSTERS[rosterSet(c)].name} rosters`,
     srv ? 'hosted by the server' : `hosted by ${isHost ? 'your' : `${leaderName()}’s`} browser`,
   ].join(' · ');
+  // Seats are the scarce thing: local players take one each.
+  const taken = humans().length, total = seatCount(), locals = taken - computers().length;
+  $('room-seats').textContent = `${taken} of ${plural(total, 'seat', 'seats')} taken${locals ? ` (${locals} local)` : ''}, `
+    + `${total - taken} more can join${localAllowed() ? '; a local player takes a seat too' : ''}.`;
   // Match host: the leader chooses (when this server can host at all).
   $('host-pick').hidden = !isHost || !state.serverHost;
   $('host-sel').value = srv ? 'server' : 'player';
@@ -653,26 +880,106 @@ function renderRoomControl() {
     busy = busy || packErr;
   }
   $('host-note').textContent = note;
+  renderP2p(isHost);
   renderLead(isHost);
   // Ready: the leader's Start counts as their own ready.
   const me = (l.slots || []).find((s) => s && s.player_id === state.playerId);
-  const others = humans().filter((s) => s.player_id !== l.host_player_id);
+  const others = computers().filter((s) => s.player_id !== l.host_player_id);
   const waiting = others.filter((s) => !s.ready).length;
   $('ready').hidden = isHost;
   $('ready').setAttribute('aria-pressed', String(!!(me && me.ready)));
   $('ready').textContent = me && me.ready ? '✓ Ready' : 'I’m ready';
   $('start').hidden = !isHost;
   $('start').disabled = !(others.length >= 1 && waiting === 0 && startable);
+  // Only this computer in the room: a match needs a second one, so the leader may play it offline.
+  const alone = isHost && !l.playing && computers().length === 1;
+  $('play-here').hidden = !alone;   // the room note beside it says what it does
+  $('play-here').disabled = !!rosterProblem();
   const err = state.roomError && state.roomError.until > Date.now() ? state.roomError.text : '';
   const el = $('room-note');
   el.className = `hint ${err ? 'err' : busy ? 'warn' : ''}`;
   el.textContent = err || busy || (isHost
-    ? (others.length < 1 ? 'Waiting for someone to join: send them the invite link.'
+    ? (others.length < 1 ? (humans().length > 1 ? 'A match needs a second computer. To play now with everyone here, use “Play on this computer” '
+        + '(the same teams in Practice, offline: friends can’t join it).'
+      : 'Waiting for someone to join: send them the invite link.')
       : waiting ? `Waiting for ${plural(waiting, 'player', 'players')} to be ready.`
         : 'Everyone is ready: start the match.')
     : me && me.ready ? `Waiting for ${leaderName()} to start the match.`
       : 'Press “I’m ready” when you are.');
 }
+// ── direct connections (direct.js) ──────────────────────────────────────────
+// On in a player-hosted room whose leader (seat 0, the match host) chose it.
+const p2pWanted = () => !!state.lobby && !serverHosted() && Number((state.lobby.match_caps || {}).p2p) === 1;
+const p2pActive = () => p2pWanted() && slotOf(state.lobby.host_player_id) === 0;
+function syncDirect() {
+  const l = state.lobby;
+  if (!l || state.launched) return;
+  direct.sync({
+    on: p2pActive(), lobbyId: l.lobby_id, me: state.playerId, hostId: l.host_player_id,
+    seats: computerSlots(l.slots).map((s) => (s && s.player_id) || null),
+  });
+}
+// The leader's switch, and what direct connections mean for everyone in the room.
+function renderP2p(isHost) {
+  const srv = serverHosted();
+  $('p2p-box').hidden = $('p2p-help').hidden = srv;
+  $('p2p-pick').hidden = !isHost || srv;
+  $('p2p-sel').checked = p2pWanted();
+  const el = $('p2p-status');
+  el.hidden = !p2pWanted();
+  if (!p2pWanted()) { $('p2p-text').textContent = srv ? '' : 'Direct connections: off.'; return; }
+  $('p2p-text').textContent = 'Direct connections (beta): on. Players in the room can see each other’s IP address.';
+  const guests = computers().filter((s) => s.player_id !== (state.lobby.host_player_id));
+  const ok = guests.filter((s) => s.path === 'direct' && s.path_fresh !== false).length;
+  el.className = `hint ${ok === guests.length && guests.length ? 'ok' : ''}`;
+  el.textContent = !guests.length ? 'Direct connections are on: they are set up as players join.'
+    : ok === guests.length ? 'Everyone is connected directly: the match will not go through the server.'
+      : `Direct connections: ${ok} of ${plural(guests.length, 'player', 'players')} connected. `
+        + (isHost ? 'The match goes through the server unless all of them connect directly.' : 'Setting up…');
+}
+// Each guest's path in the seat table, updated in place (the table isn't rebuilt for it).
+function renderPaths() {
+  const l = state.lobby;
+  if (!l) return;
+  for (const el of document.querySelectorAll('#seats .path')) {
+    const pid = el.dataset.pid;
+    const s = (l.slots || []).find((x) => x && x.player_id === pid);
+    let t = 'checking…', cls = 'badge muted path';
+    const ms = (v) => (v == null ? '' : ` ${Math.round(v)} ms`);
+    if (pid === state.playerId) {
+      const m = direct.mine();
+      if (m.path === 'direct') { t = `direct${ms(m.rtt)}`; cls = 'badge path'; }
+      else if (m.path === 'fail') t = `via server${ms(m.relay)}`;
+    } else if (s && s.path && s.path_fresh !== false) {
+      if (s.path === 'direct') { t = `direct${ms(direct.info(pid).rtt)}`; cls = 'badge path'; }
+      else t = 'via server';
+    }
+    el.textContent = t;
+    el.className = cls;
+    el.title = 'How this player reaches the host: straight from their browser, or through the server';
+  }
+}
+$('p2p-sel').addEventListener('change', (e) => {
+  const l = state.lobby;
+  if (!isLeader() || serverHosted()) return;
+  const caps = { ...(l.match_caps || {}) };
+  delete caps.direct;
+  if (e.target.checked) caps.p2p = 1; else delete caps.p2p;
+  if (state.hostCaps) caps.nhl94 = state.hostCaps;
+  state.lobby = { ...l, match_caps: caps };   // shown now; the update follows
+  send({ op: 'set_match_caps', match_caps: caps });
+  renderRoomControl();
+  syncDirect();
+});
+// At Start: every guest has proven the direct path (a fresh "direct" in its seat
+// row, and the channel is open here), and the host is in seat 0.
+function directReady() {
+  const l = state.lobby;
+  if (!l || !isLeader() || !p2pActive()) return false;
+  const guests = computers().filter((s) => s.player_id !== state.playerId);
+  return guests.length > 0 && guests.every((s) => s.path === 'direct' && s.path_fresh !== false && direct.hasOpen(s.player_id));
+}
+
 // Lead requests: any player may ask to lead; the leader answers within the
 // countdown, and no answer passes the lead (an away leader cannot hold a room).
 // Shown only while a request runs, or (to the others) when the leader is idle.
@@ -685,7 +992,7 @@ function renderLead(isHost) {
   const idle = row ? row.leader_idle_s || 0 : 0;
   box.classList.toggle('ask', !!req);
   document.title = req && isHost ? "(!) Lead request – NHL '94 Online" : "NHL '94 Online";
-  if (!l.lead_movable || l.playing || l.player_count < 2 || (!req && (isHost || idle < 60))) { box.hidden = true; return; }
+  if (!l.lead_movable || l.playing || computers().length < 2 || (!req && (isHost || idle < 60))) { box.hidden = true; return; }
   box.hidden = false;
   // Redrawn every second for the countdown: the buttons are replaced only when
   // they change, so a click in progress is never lost to a fresh button.
@@ -732,7 +1039,7 @@ function onLeaderChange(prev) {
     const roles = seatRoles(c, seatCount());
     (prev.slots || []).forEach((s, i) => {
       const tok = (c.builds || [])[i];
-      if (!s || !s.player_id || !tok || tok === '--' || s.player_id === state.playerId) return;
+      if (!s || !s.player_id || !tok || tok === '--' || s.player_id === state.playerId || s.local_of === state.playerId) return;
       state.picks.set(s.player_id, isGoalieRole(roles[i]) ? { S: '--', G: tok } : { S: tok, G: '--' });
     });
     const was = (prev.slots || []).findIndex((s) => s && s.player_id === state.playerId);
@@ -742,7 +1049,7 @@ function onLeaderChange(prev) {
       state.hostCaps = { ...c, roles: r };
     }
   } else {
-    state.picksSent = '';   // the new leader gets them again (syncRoom)
+    state.picksSent.clear();   // the new leader gets them again (syncRoom)
   }
 }
 // The leader switches who hosts the match (the room shows it to everyone).
@@ -751,7 +1058,15 @@ function setMatchHost(host) {
   const l = state.lobby;
   if (!isLeader()) return null;
   const caps = { ...(l.match_caps || {}), host };
+  delete caps.direct;
+  if (host === 'server') delete caps.p2p;
   if (state.hostCaps) caps.nhl94 = state.hostCaps;
+  // A server-hosted Classic room plays any seat already: the leader's pad choice is dropped.
+  if (host === 'server' && caps.nhl94 && caps.nhl94.lead_place !== undefined) {
+    caps.nhl94 = { ...caps.nhl94 };
+    delete caps.nhl94.lead_place;
+    if (state.hostCaps) state.hostCaps = caps.nhl94;
+  }
   state.lobby = { ...l, match_caps: caps };   // shown now; the update follows
   send({ op: 'set_match_caps', match_caps: caps });
   renderRoomControl();
@@ -785,26 +1100,32 @@ for (const type of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstar
 // Called on every room change: the host folds everything into the caps, a
 // guest makes sure the host has its picks.
 function syncRoom() {
+  syncDirect();
   const l = state.lobby;
   if (!l || state.launched || roomCaps().control !== 'lock') return;
   if (isLeader()) hostSync();
   else sendPicks(false);
 }
+// Guest: tell the leader the picks of everyone at this computer (mine as before; a local player's
+// carries its seat). Sent again when stale: the room still shows another pick than the one chosen.
 function sendPicks(force) {
   const l = state.lobby;
-  const i = slotOf(state.playerId);
-  if (!l || i < 0 || isLeader()) return;
+  const people = myPeople();
+  if (!l || !people.length || isLeader()) return;
   const c = roomCaps();
   if (!picksAllowed(c)) return;   // the host ignores them; picks are kept for the next room
-  const p = myPicks();
-  const text = `1;S=${p.S};G=${p.G};R=${roomSet()}`;
-  const want = isGoalieRole(seatRoles(c, seatCount())[i]) ? p.G : p.S;
-  const shown = (c.builds || [])[i] || '--';
-  const stale = shown !== want && Date.now() - state.picksSentAt > 3000;
-  if (!force && text === state.picksSent && !stale) return;
-  state.picksSent = text;
-  state.picksSentAt = Date.now();
-  send({ op: 'signal', lobby_id: l.lobby_id, to_player_id: l.host_player_id, type: SIG_PICKS, flag: 0, text });
+  const roles = seatRoles(c, seatCount());
+  people.forEach((i, person) => {
+    const p = myPicks(person);
+    const text = picksText(p, roomSet(), person ? i : null);
+    const want = isGoalieRole(roles[i]) ? p.G : p.S;
+    const shown = (c.builds || [])[i] || '--';
+    const stale = shown !== want && Date.now() - (state.picksSentAt.get(person) || 0) > 3000;
+    if (!force && text === state.picksSent.get(person) && !stale) return;
+    state.picksSent.set(person, text);
+    state.picksSentAt.set(person, Date.now());
+    send({ op: 'signal', lobby_id: l.lobby_id, to_player_id: l.host_player_id, type: SIG_PICKS, flag: 0, text });
+  });
 }
 // Host: the caps it last sent are the truth (a lobby_update may lag behind them).
 function hostSync(req) {
@@ -825,10 +1146,13 @@ function hostSync(req) {
       roles[req.slot] = req.role;
     }
   }
+  const people = myPeople();
   const builds = roles.map((r, i) => {
     const s = slots[i];
     if (!s || !s.player_id || !picksAllowed(c)) return '--';
-    const p = s.player_id === state.playerId ? myPicks() : state.picks.get(s.player_id);
+    // My own picks (and my local players') are read from this browser; the others' came as signals.
+    const person = people.indexOf(i);
+    const p = person >= 0 ? myPicks(person) : state.picks.get(s.player_id);
     if (p && p.R && p.R !== rosterSet(c)) return '--';   // picks for other rosters: the guest re-sends
     const tok = p && (isGoalieRole(r) ? p.G : p.S);
     return tok && validPick(tok, isGoalieRole(r)) ? tok : '--';
@@ -865,52 +1189,132 @@ $('rosters-sel').addEventListener('change', (e) => {
   renderRoomControl();
 });
 function onSignal(m) {
+  if (direct.onSignal(m)) return;
   if (!isLeader()) return;
+  // A signal speaks for its sender's own seat, or (";seat=N") for one of the sender's local players: the
+  // leader accepts a seat only when that row's local_of is the sender.
   if (m.type === SIG_PICKS) {
-    const p = /^1;S=([0-9A-V]{2}|--);G=([0-9A-V]{2}|--)(?:;R=([a-z0-9]{1,16}))?$/.exec(m.text || '');
-    if (!p) return;
-    state.picks.set(m.from_player_id, { S: p[1], G: p[2], R: p[3] || 'original' });
+    const p = parsePicksSignal(m.text);
+    const t = p && signalTarget(state.lobby.slots, m.from_player_id, p.seat);
+    if (!t) return;
+    state.picks.set(t.pid, { S: p.S, G: p.G, R: p.R });
     hostSync();
   } else if (m.type === SIG_ROLE) {
-    const r = /^role:((?:home|away):(?:C|LW|RW|LD|RD|G))$/.exec(m.text || '');
-    if (r) hostSync({ slot: slotOf(m.from_player_id), role: r[1] });
+    const r = parseRoleSignal(m.text);
+    const t = r && signalTarget(state.lobby.slots, m.from_player_id, r.seat);
+    if (t) hostSync({ slot: t.seat, role: r.role });
   }
 }
-function requestRole(role) {
+// Classic 4: a player moves ITSELF into an empty seat (the lobby's seat_move; taking a seat is choosing
+// a team). The lobby clears every ready and the mover's wire slot changes; the relay ticket is asked again
+// at launch. A browser-hosted room's match runs in the leader's browser, which the lobby only accepts at seat
+// 1 (its relay_ticket refuses a host elsewhere): there the leader stays in lobby seat 1 and takes another pad
+// through the room's caps (lead_place, which swaps the pads of lobby seat 1 and that seat), and the others
+// take the other lobby seats.
+function canTakeSeat(to) {
   const l = state.lobby;
-  if (!l) return;
-  if (isLeader()) hostSync({ slot: slotOf(state.playerId), role });
-  else send({ op: 'signal', lobby_id: l.lobby_id, to_player_id: l.host_player_id, type: SIG_ROLE, flag: 0, text: `role:${role}` });
+  if (!l || state.launched || l.playing || roomCaps().control !== 'classic4') return false;
+  const from = slotOf(state.playerId), slots = l.slots || [];
+  if (from < 0 || to < 0 || to >= seatCount() || to === from || (slots[to] && slots[to].player_id)) return false;
+  if (serverHosted()) return true;
+  if (!isLeader()) return to !== 0;
+  // The leader's new pad changes the pad of lobby seat `to` and of the seat that has pad 0 now: nobody else may sit there.
+  const lead = effLead();
+  return lead === 0 || seatOpen(lead);
+}
+function requestSeat(to) {
+  if (!canTakeSeat(to)) return;
+  if (!isLeader() || serverHosted()) { send({ op: 'seat_move', to_slot: to }); return; }
+  setLeadPlace(placeOf(to, effLead()));
+}
+// Leader: play logical player `q` (0 = the first pad) in a browser-hosted Classic 4 room. The field is sent
+// only when it is not 0: an older page ignores it and would refuse the match.
+function setLeadPlace(q) {
+  const l = state.lobby;
+  if (!isLeader()) return;
+  const next = { ...(state.hostCaps || roomCaps((l.match_caps || {}).nhl94)) };
+  if (q) next.lead_place = q; else delete next.lead_place;
+  sendHostCaps(next);
+  renderRoom();
+}
+// Position lock: ask for a position for the person in lobby seat `seat` (mine, or one of my local players').
+function requestRole(role, seat) {
+  const l = state.lobby;
+  if (!l || seat < 0) return;
+  if (isLeader()) hostSync({ slot: seat, role });
+  else send({ op: 'signal', lobby_id: l.lobby_id, to_player_id: l.host_player_id, type: SIG_ROLE, flag: 0,
+             text: roleText(role, seat === slotOf(state.playerId) ? null : seat) });
 }
 function setPick(cls, tok) {
-  storePick(cls, tok, roomSet());
+  storePick(cls, tok, roomSet(), pickPerson);
   renderRoom();
   if (isLeader()) hostSync();
   else sendPicks(true);
 }
 
 $('ready').addEventListener('click', () => {
-  const me = humans().find((s) => s.player_id === state.playerId);
+  const me = computers().find((s) => s.player_id === state.playerId);
   state.wantReady = !(me && me.ready);
   send({ op: 'set_ready', ready: state.wantReady });
 });
 // The host's own copy of the caps can be ahead of the last lobby_update.
 function startMatch(caps) {
   send({ op: 'set_ready', ready: true });   // the leader's Start is its ready
+  // Direct connections: decided here, once, from what the seat rows show. The
+  // lobby echoes the caps in `launch`, so every seat sees the same decision.
+  // set_match_caps first (same socket, so in order), then start.
+  const want = directReady();
+  const had = Number(((state.lobby && state.lobby.match_caps) || {}).direct) === 1;
+  caps = { ...caps };
+  if (want) caps.direct = 1; else delete caps.direct;
+  if (want || had) send({ op: 'set_match_caps', match_caps: caps });
+  if (p2pWanted()) console.log('[direct] start:', want ? 'direct' : 'through the server');
   send({ op: 'start', match_caps: caps });
 }
 $('start').onclick = () => {
   const l = state.lobby;
   if (!l) return;
   const caps = l.match_caps || {};
-  if (serverHosted() && !fits('server', l.player_count + (l.spectator_count || 0))) {
+  if (serverHosted() && !fits('server', computers().length + (l.spectator_count || 0))) {
     openHostDialog(state.capacity && state.capacity.server_why);
     return;
   }
   // The server checks again and answers server_host_busy if it has filled up meanwhile.
   startMatch(state.hostCaps ? { ...caps, nhl94: state.hostCaps } : caps);
 };
-$('leave').onclick = () => { send({ op: 'leave' }); };
+$('leave').onclick = () => { direct.closeAll(false); send({ op: 'leave' }); };
+// Position lock: another person at my computer, in the first open seat.
+$('add-local').onclick = () => {
+  const to = firstOpenSeat();
+  if (to >= 0 && canAddLocal(to)) localOp({ op: 'local_add', to_slot: to });
+};
+// The room has one computer, so no match can start: the leader plays the same teams offline (practice_plan.js
+// parseHandover reads this once on offline.html). Leaves the room first; friends can't join that game.
+function playHere() {
+  const l = state.lobby;
+  if (!l || !isLeader() || l.playing || computers().length !== 1 || state.handOver) return;
+  const c = state.hostCaps || roomCaps();
+  const slots = l.slots || [];
+  const people = myPeople().map((seat, person) => ({ name: slots[seat].display_name, seat, picks: myPicks(person) }));
+  try {
+    sessionStorage.setItem(HAND_KEY, JSON.stringify(handoverOf(c, seatCount(), effLead(), people, validPick)));
+  } catch (e) {
+    notice('This browser won’t pass the room’s settings on to Practice. Open Practice and set the same teams there.');
+    return;
+  }
+  state.leaving = true;
+  state.handOver = true;
+  if (!send({ op: 'leave' })) goPractice();
+  else setTimeout(goPractice, 1500);   // the lobby's answer normally gets us there first
+}
+let wentPractice = false;
+function goPractice() {
+  if (wentPractice) return;
+  wentPractice = true;
+  direct.closeAll(false);
+  location.href = 'offline.html';
+}
+$('play-here').onclick = playHere;
 $('chat-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const t = $('chat-input').value.trim();
@@ -942,12 +1346,16 @@ function gameBanner(text) {
 }
 
 function showLobby() {
+  $('lobby-view').insertBefore($('controls'), $('create-dlg'));   // the players and controls card lives in the room too
+  $('lobby-view').insertBefore($('display-opts'), $('create-dlg'));
   $('lobby-view').hidden = false;
   $('room-view').hidden = true;
   $('game-view').hidden = true;
   document.title = "NHL '94 Online";
 }
 function showRoom() {
+  $('room-view').insertBefore($('controls'), $('chat-card'));
+  $('room-view').insertBefore($('display-opts'), $('chat-card'));
   $('lobby-view').hidden = true;
   $('room-view').hidden = false;
   $('chat-log').textContent = '';
@@ -962,9 +1370,17 @@ addEventListener('beforeunload', (e) => {
 // ── launch ───────────────────────────────────────────────────────────────────
 function onLaunch(m) {
   if (state.launched) return;   // a repeated launch (late join) for a match already running
+  // A match that runs on direct connections can't be joined once it has started:
+  // the channel to the host is made in the waiting room.
+  if (m.late && isDirectLaunch(m)) {
+    notice('This match runs on direct connections, so it can’t be joined once it has started.');
+    return;
+  }
   state.launch = m;
   send({ op: 'relay_ticket' });
 }
+// A launch that runs on direct connections: player-hosted, and the lobby echoed direct:1.
+const isDirectLaunch = (m) => !m.server_host && (m.match_caps || {}).host !== 'server' && Number((m.match_caps || {}).direct) === 1;
 function onTicket(t) {
   if (state.launched || !state.launch) return;
   if (!t.ok) {
@@ -972,13 +1388,40 @@ function onTicket(t) {
     renderRoomControl();
     return;
   }
-  const env = launchEnv(state.launch, { slot: t.slot, relayUrl: RELAY_BASE + t.ticket, sessionId: t.session_id });
+  // Direct match (the lobby echoed direct:1 to everyone): the engine's transport
+  // is the host's hub or a guest's channel, and the open channels go to the game.
+  let dc = null, transport;
+  if (isDirectLaunch(state.launch)) {
+    transport = t.slot === 0 ? 'dchub' : 'dc';
+    const r = direct.release(computerSlots(seatTable(state.launch.slots)), state.playerId);
+    dc = { channels: r.channels };
+    console.log('[direct] launch:', transport, 'channels', Object.keys(r.channels), r.missing.length ? `missing ${r.missing.join(',')}` : '');
+    if (r.missing.length) {
+      addChat(null, t.slot === 0
+        ? 'Some direct connections are not open: those players will be played by the CPU.'
+        : 'Your direct connection to the host closed before the match started, so you can’t play in this match.');
+    }
+  } else {
+    direct.closeAll(false);
+  }
+  const env = launchEnv(state.launch, { slot: t.slot, relayUrl: RELAY_BASE + t.ticket, sessionId: t.session_id, transport });
+  // Several people at this computer (the launch's seat rows decide, as for everyone, in ascending seat order,
+  // the order of the ports above): who plays which pad is ours alone.
+  state.people = null;
+  const ps = peopleSeats(state.launch, state.playerId);
+  if (ps.length > 1) {
+    controls.setPeople(ps.map((k, i) => youName(i)));   // the cards follow the launch
+    const dv = controls.launch();
+    env.GENESIS_LOCAL_PLAYERS = String(ps.length);
+    env.GENESIS_LOCAL_PADS = dv.pads;
+    state.people = dv.people;
+  }
   state.launched = true;
   // The room's rosters: a pack set's file goes into the game's file system.
   const id = ROSTERS[rosterSet(normCaps(state.launch.match_caps && state.launch.match_caps.nhl94))].pack;
-  if (!id) { startGame(env); return; }
+  if (!id) { startGame(env, undefined, dc); return; }
   ensurePack(id).ready.then((p) => {
-    if (p.bytes) { startGame(env, (FS) => FS.writeFile(ROSTER_PACK_PATH, p.bytes)); return; }
+    if (p.bytes) { startGame(env, (FS) => FS.writeFile(ROSTER_PACK_PATH, p.bytes), dc); return; }
     state.launched = false;
     state.roomError = { text: `Can’t join the match: can’t load the room’s rosters (${p.error}).`, until: Date.now() + 30000 };
     renderRoomControl();
@@ -987,20 +1430,25 @@ function onTicket(t) {
 
 // The game (game.js) with this match's settings; the relay ticket travels in
 // env only (never in a URL).
-function startGame(env, prepare) {
+function startGame(env, prepare, directBoot) {
   $('lobby-view').hidden = true;
   $('room-view').hidden = true;
   $('game-view').hidden = false;
   $('game-status').textContent = 'Loading the game…';
   initGameChat();
   launchGame({
-    page: 'online', env, rom: state.rom, prepare,
+    page: 'online', env, rom: state.rom, prepare, people: state.people, direct: directBoot,
     // 'auto': keep ticking while the tab is hidden (runner/web_host.js); a
     // stopped peer would stall the whole match.
     pacer: 'auto',
     onStatus: (t) => { $('game-status').textContent = t; },
     onReady: () => { gameBanner('Esc: leave the match · Chat: top right'); },
     onExit: () => backToLobby(),
+    onMatchOver: (why) => {
+      if (why) sessionStorage.setItem(MATCH_OVER_KEY, why);
+      backToLobby();
+    },
+    linkOk: () => !!state.ws && state.ws.readyState === 1,
     leave: {
       label: 'Leave match', question: 'Leave the match?',
       // Who keeps the match clock decides what leaving does to the others.
@@ -1009,7 +1457,7 @@ function startGame(env, prepare) {
         : 'Your browser hosts this match: leaving ends it for everyone and closes the room.'),
       onLeave: () => { send({ op: 'leave' }); backToLobby(); },
     },
-    measure: { mode: env.NHL94_SEATS !== 'off' ? 'lock' : 'classic', format: env.NHL94_FORMAT || '',
+    measure: { mode: env.NHL94_SEATS === 'off' ? 'classic' : env.NHL94_SEATS === 'classic4' ? 'classic4' : 'lock', format: env.NHL94_FORMAT || '',
                seats: state.launch.max_slots, server_host: !!state.launch.server_host },
   });
   $('chat-toggle').style.right = `${$('leave-game').offsetWidth + 20}px`;   // beside Leave
@@ -1051,6 +1499,8 @@ function initGameChat() {
     }, true);
   }
 }
+// Why the engine ended the match, shown once the fresh page is up (backToLobby reloads).
+const MATCH_OVER_KEY = 'nhl94.matchover';
 function backToLobby() {
   // A fresh page is the cleanest reset of the game module; the ROM stays in IndexedDB.
   state.leaving = true;
@@ -1067,12 +1517,17 @@ $('name').addEventListener('change', () => {
 });
 {
   const dl = $('modes-help').querySelector('dl');
-  for (const [term, control] of [['1 vs 1', 'classic'], ['4 vs 4 and 6 vs 6', 'lock']]) {
+  for (const [term, control] of [['Classic', 'classic4'], ['4 vs 4 and 6 vs 6', 'lock']]) {
     const dt = document.createElement('dt'), dd = document.createElement('dd');
     dt.textContent = term;
     dd.textContent = CONTROL_HELP[control];
     dl.append(dt, dd);
   }
+}
+{
+  const why = sessionStorage.getItem(MATCH_OVER_KEY);
+  sessionStorage.removeItem(MATCH_OVER_KEY);
+  if (why) notice(`The match ended: ${why}`);
 }
 connect();
 
@@ -1087,10 +1542,7 @@ initRom($('rom'), (r) => {
 
 // Keyboard keys (keys.js): edited here, written into the game's settings.ini at
 // launch. Motion (game.js) is this browser's display setting, shared with practice.
-initControls($('controls'));
-{
-  const label = document.createElement('label');
-  label.className = 'motion-row';
-  $('controls').append(label);
-  initMotion(label);
-}
+// Who plays with what, for a local player at this computer, is on its cards (setPeople in the room);
+// the "add local player" box (#local-box) is the top of the same panel.
+const controls = initPlayers($('controls'), { head: $('local-box'), onChange: () => showLocalWarn() });
+initMotion($('motion-row'));

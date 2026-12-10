@@ -160,6 +160,62 @@ static int add_fallback_mapping(int joystick_index)
 }
 #endif
 
+/* Several local people (GENESIS_LOCAL_PLAYERS=2..4, input_map.h): controllers go
+ * only to persons 0..people-1, and only to one whose device includes the gamepad. At
+ * start GENESIS_LOCAL_PADS names each person's pad by its rank in SDL's device
+ * order; a pad that arrives later, or comes back, goes to the first eligible
+ * person without one -- never to a person whose named pad is present (that pad
+ * is theirs, even if someone else holds it). Without it nothing below runs. */
+static SDL_JoystickID s_named_jid[INPUT_LOCAL_MAX] = { -1, -1, -1, -1 };
+
+static int local_eligible(int person)
+{
+    return person >= 0 && person < input_local_players() && (unsigned)person < s_player_limit &&
+           (g_input_map.p[person].device & INPUT_DEV_GAMEPAD);
+}
+
+static int local_named_present(int person)
+{
+    return s_named_jid[person] >= 0 && SDL_JoystickFromInstanceID(s_named_jid[person]) != NULL;
+}
+
+static int local_free_person(void)
+{
+    for (int p = 0; p < input_local_players(); p++)
+        if (local_eligible(p) && !s_pad[p] && !local_named_present(p)) return p;
+    return -1;
+}
+
+static int pad_usable(int joystick_index)
+{
+    if (SDL_IsGameController(joystick_index)) return 1;
+#if !defined(__EMSCRIPTEN__)
+    return add_fallback_mapping(joystick_index);
+#else
+    return 0;
+#endif
+}
+
+static void open_pad_slot(int joystick_index, int slot);
+
+/* The start-up pass of several local people: each eligible person with a fixed
+ * rank gets the usable pad of that rank. Leftovers follow through
+ * open_pad_index (first eligible person without one). */
+static void local_assign_ranked(int count)
+{
+    int rank = 0;
+    for (int p = 0; p < INPUT_LOCAL_MAX; p++) s_named_jid[p] = -1;
+    for (int i = 0; i < count; i++) {
+        if (!pad_usable(i)) continue;
+        for (int p = 0; p < input_local_players(); p++) {
+            if (!local_eligible(p) || input_local_pad_rank(p) != rank) continue;
+            s_named_jid[p] = SDL_JoystickGetDeviceInstanceID(i);
+            if (!s_pad[p]) open_pad_slot(i, p);
+        }
+        rank++;
+    }
+}
+
 static void open_pad_index(int joystick_index)
 {
     if (!SDL_IsGameController(joystick_index)) {
@@ -172,9 +228,15 @@ static void open_pad_index(int joystick_index)
 
     /* Preserve other assignments on disconnect; fill the first empty slot. */
     int slot = -1;
+    if (input_local_players() > 1) slot = local_free_person();
+    else
     for (unsigned i = 0; i < s_player_limit; i++) if (!s_pad[i]) { slot = (int)i; break; }
     if (slot < 0) return;
+    open_pad_slot(joystick_index, slot);
+}
 
+static void open_pad_slot(int joystick_index, int slot)
+{
     SDL_GameController *c = SDL_GameControllerOpen(joystick_index);
     if (!c) {
         fprintf(stderr, "[gamepad] SDL_GameControllerOpen(%d): %s\n",
@@ -219,8 +281,11 @@ void gamepad_init_players(unsigned logical_players)
     int n = SDL_NumJoysticks();
 #if !defined(__EMSCRIPTEN__)
     load_mapping_db_once();
+    if (input_local_players() > 1) local_assign_ranked(n);
     /* Known pads first, so a generically mapped device never takes P1 from one. */
     for (int i = 0; i < n; i++) if (SDL_IsGameController(i)) open_pad_index(i);
+#else
+    if (input_local_players() > 1) local_assign_ranked(n);
 #endif
     for (int i = 0; i < n; i++) open_pad_index(i);
 }
@@ -235,6 +300,7 @@ void gamepad_shutdown(void)
     s_pending_save = 0;
     s_pending_load = 0;
     s_pending_rewind=0;
+    for (int p = 0; p < INPUT_LOCAL_MAX; p++) s_named_jid[p] = -1;
     s_player_limit = 2;
 }
 
@@ -257,6 +323,10 @@ void gamepad_handle_event(const SDL_Event *ev)
         case SDL_CONTROLLERDEVICEREMOVED:
             /* cdevice.which is an instance id on REMOVED. */
             close_pad_by_jid((SDL_JoystickID)ev->cdevice.which);
+            /* Several local people: a spare pad already plugged in takes the place
+             * of the one that left (first eligible person without one). */
+            if (input_local_players() > 1)
+                for (int i = 0, n = SDL_NumJoysticks(); i < n; i++) open_pad_index(i);
             break;
         case SDL_CONTROLLERBUTTONDOWN:
             /* Quicksave / quickload taps from player 1's shoulders — only when

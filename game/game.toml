@@ -223,6 +223,27 @@ kind = "game_hook"
 addr = 0x0F7ABA
 kind = "game_hook"
 
+# Classic 2v2 (nhl94_seats.c, docs/CLASSIC_2V2_PLAN.md): inert unless the session's mode is
+# "classic4" (NHL94_SEATS=classic4 / --seats classic4 / launcher / the host's image). Then, besides
+# the ReadJoyData / updateplayers / ChangeOption sites above:
+#   $0F6D5E  Detect4WayPlay (fourway94.asm, called from Begin): REPLACED -- FourWayPlay := 1, rts;
+#            the EA 4 Way Play adaptor is emulated at the game level, no port pokes.
+[[widescreen_site]]
+addr = 0x0F6D5E
+kind = "game_hook"
+
+#   $0F739E  GameSetUp (optsetup94.asm, called once from Opening2): the setup screen of every game.
+#   $0172C8  GameOver (setup94.asm, after the last period's Intermission): the game just ended.
+#            Both clear the Classic 2v2 seat -> pad map and admissions: the explicit game boundary
+#            (the map is never cleared by a timer; a faceoff set-up blocks updateplayers for ~35 V-blanks).
+[[widescreen_site]]
+addr = 0x0F739E
+kind = "game_hook"
+
+[[widescreen_site]]
+addr = 0x0172C8
+kind = "game_hook"
+
 # Virtual pads for seats 5..12 (nhl94_seats.c): updateplayers' pad-3/4 block.
 #   $00AD42  .t1 `cmp.w #$B,d6`: when d6 is a seat 5..12's player, its
 #            virtual pad (guest RAM $FFDF20) goes into pad 3's (home) or pad

@@ -4,7 +4,9 @@
 EASHL plays: **every person controls one player on the ice for the whole game**:
 a center, a winger, a defenseman or the goalie. Up to 12 people (6 a side), and
 the computer plays every spot nobody takes, so 1v1, 3v2 or a full 6v6 all work.
-There is no login.
+There is also **Classic**: the cartridge's own game, where you run the whole
+team, 1 vs 1 or the four-player 2 vs 2. Up to four people can play from one
+computer. There is no login.
 
 The game is a static recompilation of the original cartridge: the original game
 logic, translated to C and compiled to WebAssembly for the browser (and to native
@@ -38,24 +40,37 @@ The site has two pages:
 - **The lobby** (`index.html`): pick your ROM once (it is checked and kept in
   your browser's storage), set your name, then create a room or join one. A
   room's **invite link** brings a friend straight into it.
-  - Choose your position and your player "build" in the waiting room, then
-    press Ready. Any position nobody takes is played by the CPU.
+  - Modes: **Classic** (the cartridge's control: you run the whole team; 1 vs
+    1 or 2 vs 2 in one four-seat room), **4 vs 4** and **6 vs 6** (one position
+    each). Choose your seat or position, and in 4 vs 4 / 6 vs 6 your player
+    "build", in the waiting room, then press Ready. Any seat nobody takes is
+    played by the CPU.
+  - **Local players:** **Add local player** seats up to three more people at
+    your computer, each on a gamepad or the keyboard (at most two humans a side
+    in Classic). A match still needs a second computer; alone in a room,
+    **Play on this computer** opens the same teams in Practice.
   - The room creator chooses the **rosters** (below) and who runs the match:
     **this server** (no player is the host, best for big rooms) or **my
     browser**. The page shows how busy the server is; when it is full, a room
-    can wait or be hosted by its leader's browser.
+    can wait or be hosted by its leader's browser. A browser-hosted room can
+    use **direct connections (beta)**: each guest's browser connects straight
+    to the host's over WebRTC instead of through the server's relay, falling
+    back to the relay when that does not work. Players in such a room can see
+    each other's IP address.
   - The room's leader can hand the lead to another player, and the others can
     ask for it (it passes if the leader does not answer in 30 seconds). The
     leader can also remove a player from the room.
   - In a match the room's chat stays beside the game (it can be hidden), and
     **Esc** or **Leave match** goes back to the lobby.
-- **Practice vs CPU** (`offline.html`): the same game mode on your own, with
-  any position, any player and either rosters, no room needed.
+- **Practice vs CPU** (`offline.html`): any mode against the CPU, with any
+  position, any player and either rosters, for one to four people at the
+  computer, no room needed.
 - **Testing** (`test.html`): a checklist for testers. While you play, the page
   keeps the frame timing and sound numbers in your browser; when you send a
   test from this page, they go with your answers.
 
-Controls: the keyboard or a gamepad, both changeable on the page, including the
+Controls: the keyboard or a gamepad, both changeable on the page in the
+**Players and controls** panel (one card per person at the computer), including the
 camera and zoom keys. A gamepad shows up after its first button press; for one
 the browser has no layout for (many Sega-style USB pads), **Set up gamepad** asks
 for A, B, C, Start and Up once, and **Three-button layout** sets A, B and C to
@@ -103,8 +118,28 @@ pick a position and play that skater or goalie all game.
   puck, the pass button calls for a pass from a CPU teammate. Teammates calling
   for the puck show a ring and an icon.
 - **Drop out:** a player who disconnects is replaced by the CPU and the match
-  goes on. In the desktop version, new players can also join a running match,
+  goes on, also when the room is hosted by a browser (only the host leaving
+  ends it; the others go back to the lobby and are told why). In the desktop version, new players can also join a running match,
   and players can swap positions in the waiting room.
+
+### Classic 2 vs 2
+
+The cartridge's four-player game (its 4 Way Play adapter): pads 1 and 3 play
+for home, 2 and 4 for away, and each human controls whoever is nearest the puck
+on their team, as on one console. Online, the room's four seats are those four
+pads; an empty pad is played by the CPU, so the same room also covers 2 vs CPU,
+2 vs 1, 1 vs 1 and 1 vs CPU. Details: `docs/CLASSIC_2V2_PLAN.md`.
+
+### Several people at one computer
+
+Up to four people at one computer, in every mode and in Practice, each on their
+own gamepad (or the keyboard). Online, all the people at a computer travel in
+that computer's one input row, so a room with local players costs no more
+network traffic than one without. In 4 vs 4 and 6 vs 6, two or more people at
+one computer share one view that follows the puck with the normal zooms; the
+ends stay fixed (the first person's team attacks up), and the other team's d-pad is turned at the
+computer so everyone steers by the screen. Each person's name tag has the
+colour of their star. Details: `docs/LOCAL_PLAYERS_4_PLAN.md`.
 
 ### Other seasons' rosters
 
@@ -130,8 +165,8 @@ the server must load the same one.
 
 - A camera that follows your own player, turned so your team always attacks up
   the screen, like modern hockey games. A key switches it to follow the puck.
-- Name tags above every human-controlled player, with arrows for players off
-  screen.
+- Name tags above every human-controlled player (in a small font of their
+  own), with arrows for players off screen.
 - Each player's view is drawn by running a throwaway copy of the game's next
   frame with that player's camera, so it costs some extra CPU. It is display
   only: the shared game is the same for everyone.
@@ -144,7 +179,9 @@ the server must load the same one.
 - The browser build and the desktop build compute exactly the same game: a test
   runs the same long scripted game in both and compares the final state.
 - Rooms go through the lobby server's WebSocket relay, so no player needs open
-  ports.
+  ports, or, in browser-hosted rooms with direct connections on, over WebRTC
+  DataChannels between the guests and the host (signaled through the lobby;
+  `docs/W2_DIRECT_PLAN.md`).
 - **Server-hosted rooms:** the lobby server can run a room's match authority
   itself, as a headless copy of the browser build under Node. Then no player's
   connection or computer holds the room up. The server's copy draws nothing
@@ -303,7 +340,8 @@ The ROM: the USA/EU *NHL Hockey '94* cartridge dump, 1,048,576 bytes, CRC32
 - `docs/`: design notes. `PLAYER_LOCK.md` (positions, substitutes, penalty
   shots), `BUILDS.md`, `DROPIN.md` (disconnects, late join, Ready/Swap),
   `VIEW_RESEARCH.md` (per-player camera), `WEB_BUILD.md`, `HOST_AUTHORITY_PLAN.md`,
-  `SMOOTH_PLAY_PLAN.md`, `ROSTER_SETS.md`.
+  `SMOOTH_PLAY_PLAN.md`, `ROSTER_SETS.md`, `CLASSIC_2V2_PLAN.md`,
+  `LOCAL_PLAYERS_4_PLAN.md`, `W2_DIRECT_PLAN.md`.
 
 ## Credits
 

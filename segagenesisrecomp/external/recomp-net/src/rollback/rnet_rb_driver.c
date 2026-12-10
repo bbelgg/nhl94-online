@@ -730,7 +730,7 @@ static void rb_row_neutral(RNetRbDriver *d, int slot, uint32_t tick, RNetRbFrame
 static int rb_rows_equal(const RNetRbFrame *a, const RNetRbFrame *b)
 {
     return a->buttons == b->buttons && a->stick_x == b->stick_x &&
-           a->stick_y == b->stick_y;
+           a->stick_y == b->stick_y && a->rx == b->rx;
 }
 
 /* ── corrections owed ────────────────────────────────────────────────── */

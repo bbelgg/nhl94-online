@@ -21,6 +21,11 @@
 /* Parsed seat list (NHL94_SEATS or --seats). 0 = player lock off (the game
  * runs exactly as the ROM does). */
 int  nhl94_seats_count(void);
+/* Classic 2v2 ("classic4", docs/CLASSIC_2V2_PLAN.md): the cartridge's own four-pad
+ * control (EA 4 Way Play emulated at the game level, up to two humans per team)
+ * instead of a seat list. 1 while the session's mode is classic4 (6v6 format
+ * only). nhl94_seats_count() stays 0 in this mode: no Position lock hook acts. */
+int  nhl94_classic4(void);
 /* Waiting-room label of seat `seat` under a host "game" image ("Home C"); 0 = none. */
 int  nhl94_seats_label(const char *image, int seat, char *out, size_t cap);
 /* The seat's team side (0 home / 1 away) and role under a host "game" image
@@ -34,6 +39,10 @@ int  nhl94_seats_get(int i, int *team, int *role);
 /* The seat this process presents (its own view): the netplay local player
  * online, NHL94_LOCAL_SEAT (default 0) offline; -1 = none (spectator). */
 int  nhl94_seats_local_seat(void);
+/* Presentation / pad reading (nhl94_view.c, the shared view's pad filter): 1 while
+ * seat `seat`'s d-pad is steering its skater through doinput -- where remap_input
+ * turns it and no menu, pause or replay reads it. Host-side state only. */
+int  nhl94_seats_steering(int seat);
 
 /* The launcher's Control mode (nhl94_mode.c): a seat list, "" = Classic.
  * Lowest precedence: NHL94_SEATS env > --seats > launcher. */

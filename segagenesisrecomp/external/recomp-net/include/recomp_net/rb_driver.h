@@ -257,6 +257,12 @@ typedef struct RNetRbDriverConfig
     /* Bits a SUBSTITUTED row keeps from the seat's previous row (the stick);
      * everything else is released. 0 = keep all (hold-last). */
     uint16_t auth_hold_mask;
+    /* The same for RNetRbFrame.stick_x, which a host may use as a second pad
+     * (the low 8 bits, through uint8_t: it is signed). 0 = keep all. */
+    uint8_t auth_hold_stick_x_mask;
+    /* The same for stick_y and rx (a third and fourth pad). 0 = keep all. */
+    uint8_t auth_hold_stick_y_mask;
+    uint8_t auth_hold_rx_mask;
     /* Auth mode: this seat picks its own input delay from its measured link
      * once, ~3 s into the session (rnet_session_set_local_delay). 0 = keep the
      * configured delay (the host pinned it). */

@@ -29,6 +29,7 @@ typedef struct RNetInputContractFrame
     int8_t stick_x;
     int8_t stick_y;
     uint8_t is_predicted;
+    uint8_t rx;   /* host-defined like the sticks (a third pad); compared exactly, never by deadband */
 } RNetInputContractFrame;
 
 typedef struct RNetInputContractParams

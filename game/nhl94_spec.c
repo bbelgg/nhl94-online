@@ -243,4 +243,7 @@ const GameSpec g_game_spec = {
     .hv_counter_line_phase  = 1,   /* fatigue rolls on $C00008's H byte */
     /* Zoomed position-lock view: extra columns / rows (nhl94_view.c). */
     .view_geometry          = nhl94_view_geometry,
+    /* Two or more people at this computer: the other team's d-pad turned in the
+     * shared view (nhl94_view.c). */
+    .local_pad_filter       = nhl94_local_pad_filter,
 };

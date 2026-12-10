@@ -1,8 +1,12 @@
 /* offline.html: page-specific bits on top of style.css. */
-.settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+.settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .settings select, .settings button { width: 100%; min-width: 0; text-overflow: ellipsis; }
 #play { font-size: 16px; padding: 9px 28px; }
 #status:empty { display: none; }
 /* Until Play, no canvas; then only the canvas (style.css: body.playing #canvas fills the window). */
 body:not(.playing) #canvas { display: none; }
 body.playing main { display: none; }
+/* One person's position / team and "plays as", inside their card in the Players panel (keys.js extras). */
+.person-extra { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px 12px; }
+.person-extra label { font-size: 13px; color: var(--muted); min-width: 0; }
+.person-extra select, .person-extra button { width: 100%; min-width: 0; text-overflow: ellipsis; color: var(--fg); font-size: 14px; }

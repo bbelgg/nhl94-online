@@ -192,6 +192,12 @@ fullscreen, filters) stay local. Optional `mods` is the host’s required
 package list (`[{id,ver,n,f,b,size},…]`); the match runs those packages
 and enabled features, not vanilla.
 
+`match_caps.direct` (W2): the host's page sets `1` (or `true`) when every guest
+has a browser-to-browser link, right before `start`. It is normalised to the
+number `1` or removed, and removed in a server-hosted room. A direct room is
+admitted at `start` as an ICE match (cost `ice`, see Match capacity) although
+it starts with `relay_via: "server"`; relay tickets stay available to it.
+
 Success:
 
 ```json
@@ -627,6 +633,13 @@ reply) and counts (`recomp_ws_signals_dropped_total{reason}`) a signal when:
 
 - the sender holds no seat in the lobby (`not_seated`); a spectator may not
   send the ICE types 130..136 (inclusive) either;
+- a WebRTC type (150 offer, 151 answer, 152 close; browser-to-browser, W2)
+  is sent by a spectator (`webrtc_spectator`), has no `to_player_id`
+  (`webrtc_broadcast`, never broadcast), is sent in a server-hosted room
+  (`match_caps.host == "server"`, `webrtc_server_hosted`), is addressed to a
+  non-player (`webrtc_bad_target`), or has neither end in seat 0, the match
+  host (`webrtc_not_host`: guest-to-guest is refused, so the topology is a
+  star around the host);
 - `text` is longer than 4096 bytes (`too_big`);
 - the sender exceeds its rate cap (`rate`): a token bucket of 60 signals,
   refilled at 60 per second, per connection.
@@ -843,6 +856,14 @@ runs now and what the machine measures, never at `create`:
   On the one-core VPS: two full 6v6 rooms fit, a third does not; four 1v1
   server-hosted rooms fit. Every number has an env override (capacity.rs
   `CapacityConfig::from_env`); the startup log prints the budget.
+* A **direct room** (`match_caps.direct: 1`, player-hosted) is budgeted as ICE
+  (cost `1`; it still counts toward `MATCH_MAX_RUNNING`), not as a relay
+  match. `relay_ticket` still works for it. Safeguard: as soon as anyone is
+  connected to its relay it is costed as a relay match, and at the next
+  1 Hz tick its running kind becomes relay for good (a later `lobby_tick`
+  does not undo it), so it then follows the normal relay rules (including the
+  60 s idle release). This promotion cannot be refused, so it may take the
+  load past the budget; only new starts are gated.
 * A room counts while it is `playing` (set by `start`) **or** its authority
   process runs **or** anyone is connected to its relay. So a client cannot
   free its place with `match_state running:false` while its match still
@@ -913,3 +934,90 @@ in `lobby_update`; not automatch, not ICE/host-hub rooms) the lead can move:
   the gallery is full -- a `join` would answer `full`).
 * A gallery joiner (or leaver) of a late-join room does not touch
   `guest_endpoint` nor the guests' `path_report` proofs.
+
+## Local players (up to four people at one computer)
+
+A member of a room may seat up to three **local players**: further people at
+its own computer, each in a player seat of their own. A local player is a seat,
+not a connection. The lobby does not know teams, positions or picks, so any
+room size (up to 12 seats, Position lock included) takes them.
+
+`match_caps.local_players` (integer) says how many local players each member
+may add: `0..3`. The page sets it when it creates a room; `0`, absent or
+anything else means none, and any value above 3 is clamped to `3`
+(`sanitize_match_caps`). A room without it (desktop launcher rooms, automatch)
+answers `local_not_allowed`. Lowering it in `set_match_caps`, or in the caps of
+a `start`, removes the surplus: each owner keeps its **lowest-numbered** local
+seats up to the new limit and the rest leave (`0` removes them all); a `start`
+that carries `match_caps` without the key therefore removes them all too.
+
+```json
+{ "op": "local_add", "to_slot": 2, "display_name": "Sam" }
+{ "op": "local_remove", "slot": 3 }
+{ "op": "seat_move", "slot": 2, "to_slot": 3 }
+```
+
+* `local_add`: seats a local player of the sender in empty seat `to_slot`, else
+  in the first empty player seat. `display_name` goes through the same cleaning,
+  refusal (`name_rejected`) and uniqueness (`Sam (2)`) as any display name;
+  default `"<owner>'s guest"`. The sender must hold a player seat (not the
+  gallery). Waiting room only.
+* `local_remove`: with `slot`, the owner frees that one local player's seat;
+  without, all of its local players. A `slot` that is not the sender's own
+  local seat (someone else's, a computer, empty, out of range, the gallery)
+  answers `no_local_player` and changes nothing.
+* `seat_move` with `slot`: the owner moves **one of its own local players**
+  (`slot` is that seat) onto an empty player seat. Without `slot`, the sender moves
+  itself, as before.
+* The leader's `move` may move any seat, a local one included.
+
+All three clear every Ready flag (a roster change). No answer is sent besides
+the errors; the new state arrives as `lobby_update`.
+
+The local player gets its own generated `player_id` (`"local-<uuid>"`): random,
+never a connection id, and no connection can act as it (the actor of every op
+is the connection that sent it). Its seat row, in `joined`, `lobby_update` and
+`launch` `slots`, carries `"local_of": "<owner player_id>"`; its `ready` is the
+owner's. Ordinary rows have no `local_of`, so rooms without local players read
+exactly as before.
+
+Counts: `player_count` counts **seats** (local players included, and what sizes
+the match). New additive `computer_count` (in `lobby_update`, `joined` and
+`launch`) is the seated players without the local ones. A match needs two
+computers: `start` answers `need_players` with fewer, and `all_ready` needs two
+computers, every one of them ready. Capacity ("members") and broadcasts count
+computers.
+
+Rules the server keeps after every op:
+
+* Each local player's owner is seated as a player in the same room; at most
+  `local_players` per owner (`local_limit`, at most 3). A member cannot take
+  more than its own three seats, however fast it asks (a burst of adds fits the
+  op rate cap), and nothing keeps them after the owner leaves.
+* A local player is never the leader (`transfer_host` to one answers
+  `is_local_player`; a leader who leaves passes the room to a real player, or
+  the room closes), never in the gallery, never holds a relay ticket or a
+  `path_report`, and is skipped by signal routing.
+* In a player-hosted room (`match_caps.host` is not `"server"`) a local player
+  is never in seat 0, which the leader runs the match hub from. Turning server
+  hosting off while one sits there swaps the leader into seat 0 and the local
+  player into the leader's old seat (else the first free seat, else it leaves).
+  Only one seat is seat 0, so at most one local player is moved this way.
+* Leaving, a dropped connection, and a kick of **either** seat remove the owner
+  and its local players together. A kick bans the owner's keys only; kicking a
+  leader's own local player is `cannot_kick`.
+* An owner who has a local player may not move into the gallery
+  (`has_local_player`); a local player may not (`is_local_player`), nor may a
+  `seat_swap_request` target one.
+* Waiting room only: `local_add`, `local_remove` and any move of a local seat
+  answer `match_running` while the room plays. A running match keeps the seats
+  as they are until the owner leaves.
+
+`signal` messages (position / pick signals for a local seat) are sent from the
+**owner's** connection to the leader and pass as any signal does
+(`from_player_id` = the owner); a local seat has no connection of its own.
+
+Errors (`{"op":"error","code":…}`): `local_not_allowed`, `local_limit`,
+`slot_taken`, `bad_slot`, `room_full`, `match_running`, `has_local_player`,
+`is_local_player`, `no_local_player` (the sender has none, or `slot` is not one
+of its own local seats), `not_in_lobby`, `need_players` (`start`, fewer than two computers).
