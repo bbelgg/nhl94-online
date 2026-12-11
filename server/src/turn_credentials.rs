@@ -14,7 +14,9 @@ type HmacSha1 = Hmac<Sha1>;
 const DEFAULT_STUN_PORT: u16 = 3478;
 const DEFAULT_TURN_PORT: u16 = 3478;
 const DEFAULT_TURNS_PORT: u16 = 5349;
-const DEFAULT_TTL_SECS: u64 = 86400;
+/// One hour: long enough for a match (a client re-asks when they near
+/// expiry), short enough that leaked credentials stop working soon.
+const DEFAULT_TTL_SECS: u64 = 3600;
 
 pub struct TurnCredentialConfig {
     pub secret: String,

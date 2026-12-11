@@ -19,6 +19,13 @@ pub const DEFAULT_PROTOCOL_MAGIC: u32 = 0x524E_4554;
 #[cfg_attr(test, derive(Default))]
 pub struct Config {
     pub bind_addr: String,
+    /// Loopback listener for /health, /stats, /stats/ui, /metrics and the
+    /// /v1 HTTP room API (ADMIN_BIND_ADDR, default 127.0.0.1:8767; "off"
+    /// disables it). None of those is served on BIND_ADDR.
+    pub admin_bind_addr: Option<String>,
+    /// Most TCP connections one non-loopback address may hold open on
+    /// BIND_ADDR (PUBLIC_CONNS_PER_IP, default 64). Loopback (nginx) is exempt.
+    pub public_conns_per_ip: usize,
     pub database_url: Option<String>,
     /// When true, JWT signing must be configured or startup fails.
     pub require_auth: bool,
@@ -159,6 +166,16 @@ impl Config {
         // host, and one that should listen on every interface (a LAN server)
         // says so with BIND_ADDR=0.0.0.0:8765.
         let bind_addr = env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8765".to_string());
+        let admin_bind_addr = match env::var("ADMIN_BIND_ADDR") {
+            Ok(v) if v.trim().eq_ignore_ascii_case("off") || v.trim().is_empty() => None,
+            Ok(v) => Some(v.trim().to_string()),
+            Err(_) => Some("127.0.0.1:8767".to_string()),
+        };
+        let public_conns_per_ip = env::var("PUBLIC_CONNS_PER_IP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(64);
         let database_url = env::var("DATABASE_URL").ok().filter(|s| !s.is_empty());
         let require_auth = parse_bool_env(&env::var("REQUIRE_AUTH").unwrap_or_default());
         let discord_client_id = env::var("DISCORD_CLIENT_ID").ok().filter(|s| !s.trim().is_empty());
@@ -371,6 +388,8 @@ impl Config {
             chat_filter_enabled,
             chat_filter_extra_path,
             bind_addr,
+            admin_bind_addr,
+            public_conns_per_ip,
             database_url,
             require_auth,
             discord_client_id,

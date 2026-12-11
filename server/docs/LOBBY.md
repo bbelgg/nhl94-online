@@ -7,6 +7,12 @@ Related: [SECURITY.md](SECURITY.md). Peers use the open `recomp-net` library for
 delay-sync INPUT exchange after this server hands out `RNetConfig` fields and
 (optionally) relays ICE signals.
 
+> **Listeners (2026-12-11).** `BIND_ADDR` serves only `/ws`, `/relay` and `/auth/*`.
+> `/health`, `/stats`, `/stats/ui`, `/metrics` and every `/v1/*` route below are served on
+> `ADMIN_BIND_ADDR` (default `127.0.0.1:8767`, `off` to disable): they have no per-address
+> limits. `PUBLIC_CONNS_PER_IP` (default 64) caps open TCP connections per non-loopback
+> address on `BIND_ADDR`, and a request head must arrive within 10 s.
+
 ## Trust boundaries
 
 | Signal | Trust | Use |

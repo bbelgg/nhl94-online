@@ -122,8 +122,8 @@
           <div id="p2p-row">
             <label class="check"><input type="checkbox" name="p2p"> Direct connections (beta)</label>
             <p class="hint">For matches hosted by your browser. Gives a lower ping when the players are near
-              each other. Players in the room can see each other’s IP address. If a direct connection does not
-              work, the match goes through the server instead.</p>
+              each other. Each player chooses whether to connect directly; you and those who do can see each
+              other’s IP address. Anyone else plays through the server.</p>
           </div>
         </div>
       </details>
@@ -167,11 +167,13 @@
         <p id="host-note"></p>
         <div id="p2p-box" class="row">
           <label id="p2p-pick" class="check"><input type="checkbox" id="p2p-sel"> Direct connections (beta)</label>
+          <label id="p2p-consent" class="check" hidden><input type="checkbox" id="p2p-consent-sel"> Connect directly to the leader (shares your IP address with them)</label>
           <span id="p2p-text"></span>
         </div>
         <p id="p2p-help" class="hint">Direct connections: each player connects straight to the host’s browser, so the ping is
-          lower when the players are near each other. Players in the room can see each other’s IP address. If
-          someone can’t connect, the match goes through the server instead.</p>
+          lower when the players are near each other. Each player chooses whether to connect directly: the leader and a
+          player who connects directly can see each other’s IP address. If someone doesn’t or can’t connect, the
+          match goes through the server instead.</p>
       </div>
     </details>
   </section>

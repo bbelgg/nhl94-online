@@ -10,7 +10,7 @@
 use anyhow::Context;
 use axum::response::Html;
 use axum::{routing::get, Json, Router};
-use axum_prometheus::PrometheusMetricLayer;
+use axum_prometheus::{EndpointLabel, PrometheusMetricLayerBuilder};
 use recomp_net_server::config::Config;
 use recomp_net_server::metrics::{self, StatsSnapshot};
 use recomp_net_server::rooms::RoomRegistry;
@@ -154,12 +154,13 @@ const STATS_UI_HTML: &str = r#"<!DOCTYPE html>
     const startsEl = document.getElementById('starts');
     const totalsEl = document.getElementById('totals');
     const updatedEl = document.getElementById('updated');
+    const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     function card(label, n) {
-      return `<div class="card"><div class="n">${n}</div><div class="l">${label}</div></div>`;
+      return `<div class="card"><div class="n">${esc(n)}</div><div class="l">${esc(label)}</div></div>`;
     }
     function rows(surface, map) {
       return Object.entries(map || {}).map(([g, n]) =>
-        `<tr><td>${surface}</td><td>${g}</td><td>${n}</td></tr>`).join('');
+        `<tr><td>${esc(surface)}</td><td>${esc(g)}</td><td>${esc(n)}</td></tr>`).join('');
     }
     function startRows(surface, map) {
       return Object.entries(map || {})
@@ -167,7 +168,7 @@ const STATS_UI_HTML: &str = r#"<!DOCTYPE html>
         .map(([g, t]) => {
           const starts = t.starts || 0, players = t.players || 0;
           const avg = starts ? (players / starts).toFixed(1) : '0.0';
-          return `<tr><td>${surface}</td><td>${g}</td><td>${starts}</td><td>${players}</td><td>${avg}</td></tr>`;
+          return `<tr><td>${esc(surface)}</td><td>${esc(g)}</td><td>${esc(starts)}</td><td>${esc(players)}</td><td>${esc(avg)}</td></tr>`;
         }).join('');
     }
     async function tick() {
@@ -203,7 +204,7 @@ const STATS_UI_HTML: &str = r#"<!DOCTYPE html>
         ].map(([l, n]) => card(l, n ?? 0)).join('');
         updatedEl.textContent = 'Updated ' + new Date().toLocaleTimeString();
       } catch (e) {
-        updatedEl.innerHTML = '<span class="err">' + e + '</span>';
+        updatedEl.innerHTML = '<span class="err">' + esc(e) + '</span>';
       }
     }
     tick();
@@ -356,7 +357,15 @@ async fn main() -> anyhow::Result<()> {
 
     metrics::describe();
     metrics::init_game_labels(&config.game_allowlist, config.metrics_game_label_limit);
-    let (prometheus_layer, metric_handle) = PrometheusMetricLayer::pair();
+    /* A path no route matched is labelled "unmatched", never by its text:
+     * the exact-path fallback kept one set of series per distinct 404 path
+     * forever (unbounded memory, and a /metrics page that grew with it). */
+    let (prometheus_layer, metric_handle) = PrometheusMetricLayerBuilder::new()
+        .with_endpoint_label_type(EndpointLabel::MatchedPathWithFallbackFn(|_| {
+            "unmatched".to_string()
+        }))
+        .with_default_metrics()
+        .build_pair();
 
     info!(
         bind = %config.bind_addr,
@@ -372,7 +381,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let cfg_clone = config.clone();
-    let mut app = Router::new()
+    /* Operator and legacy routes: loopback only (ADMIN_BIND_ADDR). They
+     * have no per-IP limits, and /stats, /metrics and /health describe the
+     * deployment. */
+    let admin_app = Router::new()
         .route(
             "/health",
             get(move || async move {
@@ -400,7 +412,14 @@ async fn main() -> anyhow::Result<()> {
                 }
             }),
         )
-        .merge(routes::api_router())
+        .merge(routes::v1_router())
+        .layer(prometheus_layer.clone())
+        .with_state(state.clone());
+
+    /* Public: the lobby, the match relay and device sign-in -- what players'
+     * clients call. Nothing else. */
+    let mut app = Router::new()
+        .merge(routes::auth_router())
         .merge(recomp_net_server::ws_lobby::ws_router())
         .merge(recomp_net_server::ws_relay::relay_router())
         .layer(prometheus_layer)
@@ -419,20 +438,104 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
 
+    if let Some(admin) = config.admin_bind_addr.as_deref() {
+        let admin_addr: SocketAddr = admin
+            .parse()
+            .with_context(|| format!("invalid ADMIN_BIND_ADDR: {admin}"))?;
+        if !admin_addr.ip().is_loopback() {
+            tracing::warn!(%admin_addr, "ADMIN_BIND_ADDR is not loopback: /stats, /metrics and /v1 are reachable from the network");
+        }
+        let admin_listener = tokio::net::TcpListener::bind(admin_addr)
+            .await
+            .with_context(|| format!("failed to bind {admin_addr}"))?;
+        info!(%admin_addr, "admin listening: GET /health /stats /stats/ui /metrics, /v1");
+        tokio::spawn(serve_hardened(admin_listener, admin_app, usize::MAX));
+    } else {
+        info!("admin listener off (ADMIN_BIND_ADDR=off)");
+    }
+
     info!(%addr, "listening");
-    info!("usage: GET /stats  GET /stats/ui  GET /metrics");
-    /* No Nagle: the match relay (ws_relay.rs) moves one small frame per
-     * datagram, and a 40 ms coalescing delay is most of an input deadline. */
-    use axum::serve::ListenerExt;
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .context("server error")?;
+    serve_hardened(listener, app, config.public_conns_per_ip).await;
 
     Ok(())
 }
+
+/// Accept loop for a listener: what `axum::serve` does, plus what it lacks.
+///
+/// - A request head must arrive within [`HEADER_READ_TIMEOUT`] (axum::serve
+///   runs hyper with no timer, so its header timeout never fired and a
+///   client sending nothing held a socket and a file descriptor forever).
+/// - One non-loopback address holds at most `per_ip` connections (nginx
+///   connects from loopback and has its own per-address limits).
+/// - No Nagle: the match relay (ws_relay.rs) moves one small frame per
+///   datagram, and a 40 ms coalescing delay is most of an input deadline.
+async fn serve_hardened(listener: tokio::net::TcpListener, app: Router, per_ip: usize) {
+    use axum::extract::ConnectInfo;
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use hyper_util::server::conn::auto::Builder;
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use tower::ServiceExt;
+
+    const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct ConnSlot {
+        ip: IpAddr,
+        counts: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+    }
+    impl Drop for ConnSlot {
+        fn drop(&mut self) {
+            let mut g = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = g.get_mut(&self.ip) {
+                *n -= 1;
+                if *n == 0 {
+                    g.remove(&self.ip);
+                }
+            }
+        }
+    }
+
+    let counts: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>> = Arc::default();
+    loop {
+        let (tcp, peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                /* EMFILE and friends: back off instead of spinning. */
+                tracing::warn!(error = %e, "accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let ip = peer.ip();
+        let slot = if ip.is_loopback() {
+            None
+        } else {
+            let mut g = counts.lock().unwrap_or_else(|e| e.into_inner());
+            let n = g.entry(ip).or_insert(0);
+            if *n >= per_ip {
+                drop(g);
+                drop(tcp);
+                continue;
+            }
+            *n += 1;
+            Some(ConnSlot { ip, counts: counts.clone() })
+        };
+        let _ = tcp.set_nodelay(true);
+        let svc = app.clone().layer(axum::Extension(ConnectInfo(peer)));
+        tokio::spawn(async move {
+            let _slot = slot;
+            let hyper_svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                svc.clone().oneshot(req.map(axum::body::Body::new))
+            });
+            let mut builder = Builder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT);
+            let _ = builder
+                .serve_connection_with_upgrades(TokioIo::new(tcp), hyper_svc)
+                .await;
+        });
+    }
+}
+

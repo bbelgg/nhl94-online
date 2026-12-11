@@ -88,14 +88,23 @@ pub struct ChallengeStore {
 }
 
 const NONCE_TTL: Duration = Duration::from_secs(60);
+/// Most live nonces / pending logins held at once. Both are issued to anyone
+/// who asks, so without a ceiling a request flood grows memory (and the sweep
+/// each insert runs) without limit. Far above real use.
+const MAX_NONCES: usize = 10_000;
+const MAX_PENDING_LOGINS: usize = 2_000;
 
 impl ChallengeStore {
-    pub async fn issue(&self) -> String {
+    /// `None` while the store is full (the caller answers 503).
+    pub async fn issue(&self) -> Option<String> {
         let mut g = self.inner.lock().await;
         g.retain(|_, t| t.elapsed() < NONCE_TTL);
+        if g.len() >= MAX_NONCES {
+            return None;
+        }
         let n = random_code();
         g.insert(n.clone(), Instant::now());
-        n
+        Some(n)
     }
 
     /// True once per nonce. Taking it here is what makes a captured proof
@@ -115,20 +124,33 @@ pub struct LoginStore {
 }
 
 impl LoginStore {
-    pub async fn begin(&self) -> String {
+    /// `None` while the store is full (the caller answers 503).
+    pub async fn begin(&self) -> Option<String> {
         let mut g = self.inner.lock().await;
         g.retain(|_, p| p.started.elapsed() < PENDING_TTL);
+        if g.len() >= MAX_PENDING_LOGINS {
+            return None;
+        }
         let code = random_code();
         g.insert(
             code.clone(),
             Pending { started: Instant::now(), outcome: None },
         );
-        code
+        Some(code)
+    }
+
+    /// True for a code that is waiting for its callback and has not aged out.
+    pub async fn is_pending(&self, code: &str) -> bool {
+        let g = self.inner.lock().await;
+        g.get(code)
+            .is_some_and(|p| p.outcome.is_none() && p.started.elapsed() < PENDING_TTL)
     }
 
     /// Public form of [`Self::finish`] for the callback's early exits.
     pub async fn fail(&self, code: &str, why: &str) {
-        self.finish(code, Err(why.to_string())).await;
+        /* `why` can be the provider's `error=` query value: keep it short. */
+        let why: String = why.chars().take(200).collect();
+        self.finish(code, Err(why)).await;
     }
 
     async fn finish(&self, code: &str, outcome: std::result::Result<Completed, String>) {
@@ -320,6 +342,12 @@ pub async fn on_callback(
     state: &str,
     code: &str,
 ) -> std::result::Result<Completed, String> {
+    /* An unknown or finished state never reaches Discord or the database:
+     * without this, any authorisation code minted a device key row that no
+     * launcher would ever collect. */
+    if !store.is_pending(state).await {
+        return Err("unknown or expired login".into());
+    }
     let result = complete(cfg, pool, http, code)
         .await
         .map_err(|e| e.to_string());
@@ -334,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn a_pairing_code_is_pending_until_it_is_finished() {
         let s = LoginStore::default();
-        let code = s.begin().await;
+        let code = s.begin().await.unwrap();
         assert!(s.take(&code).await.is_none(), "still waiting");
         s.finish(&code, Err("nope".into())).await;
         assert!(matches!(s.take(&code).await, Some(Err(_))));
@@ -345,7 +373,7 @@ mod tests {
         /* A leaked or shoulder-surfed code must not be replayable into a
          * second session. */
         let s = LoginStore::default();
-        let code = s.begin().await;
+        let code = s.begin().await.unwrap();
         s.finish(
             &code,
             Ok(Completed {
@@ -364,7 +392,7 @@ mod tests {
     #[tokio::test]
     async fn a_nonce_works_exactly_once() {
         let c = ChallengeStore::default();
-        let n = c.issue().await;
+        let n = c.issue().await.unwrap();
         assert!(c.take(&n).await);
         assert!(!c.take(&n).await, "spent: a captured proof is worthless");
         assert!(!c.take("never-issued").await);

@@ -291,6 +291,10 @@ fn relays_to_guests(from_host: bool, input_fwd: bool, ty: u16) -> bool {
     from_host || !(ty == PKT_AUTH_ACK || (input_fwd && ty == PKT_INPUT))
 }
 
+/// Relay frames one connection may send per second, and its burst.
+const RELAY_FRAMES_PER_SEC: u64 = 1200;
+const RELAY_FRAME_BURST: u32 = 2400;
+
 #[derive(Deserialize)]
 struct RelayQuery {
     t: String,
@@ -313,7 +317,10 @@ async fn relay_upgrade(
         return (StatusCode::FORBIDDEN, "unknown or expired relay ticket").into_response();
     };
     let hub = state.ws_relay.clone();
+    /* A frame is refused at the size of one datagram, not after buffering
+     * the 16 MB tungstenite would otherwise accept. */
     ws.max_message_size(MAX_DATAGRAM + 16)
+        .max_frame_size(MAX_DATAGRAM + 16)
         .on_upgrade(move |socket| relay_socket(socket, ticket, hub))
         .into_response()
 }
@@ -354,12 +361,31 @@ async fn relay_socket(socket: WebSocket, ticket: Ticket, hub: RelayHub) {
     });
 
     let slot = ticket.slot;
+    /* Per-connection frame budget, checked before the hub lock that every
+     * room shares: a flooding member loses its own excess frames and cannot
+     * hold the lock for the other rooms. Far above any real sender (a 60 Hz
+     * match plus catch-up bursts). */
+    let mut budget = RELAY_FRAME_BURST;
+    let mut refill_at = Instant::now();
     while let Some(Ok(msg)) = stream.next().await {
         let data = match msg {
             Message::Binary(b) => b,
             Message::Close(_) => break,
             _ => continue, /* text, ping, pong: nothing to relay */
         };
+        if !(MIN_PACKET..=MAX_DATAGRAM).contains(&data.len()) {
+            continue; /* not a whole datagram: never take the lock for it */
+        }
+        let now = Instant::now();
+        let refill = (now.duration_since(refill_at).as_millis() as u64 * RELAY_FRAMES_PER_SEC / 1000) as u32;
+        if refill > 0 {
+            budget = budget.saturating_add(refill).min(RELAY_FRAME_BURST);
+            refill_at = now;
+        }
+        if budget == 0 {
+            continue;
+        }
+        budget -= 1;
         let mut g = hub.lock();
         let Some(room) = g.rooms.get(&key) else {
             break; /* the lobby was dropped */

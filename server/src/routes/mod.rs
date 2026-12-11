@@ -14,7 +14,15 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Every HTTP route: [`v1_router`] plus [`auth_router`].
 pub fn api_router() -> Router<AppState> {
+    v1_router().merge(auth_router())
+}
+
+/// The older HTTP room API (players, rooms, signal mailboxes, TURN). No
+/// shipped client uses it (they use the /ws lobby); main.rs serves it on the
+/// loopback admin listener only, because it has no per-IP limits.
+pub fn v1_router() -> Router<AppState> {
     Router::new()
         .route("/v1/players", post(create_player))
         .route("/v1/games", get(list_games))
@@ -28,6 +36,11 @@ pub fn api_router() -> Router<AppState> {
         .route("/v1/rooms/{room_id}/signal", post(post_signal))
         .route("/v1/rooms/{room_id}/signals", get(get_signals))
         .route("/v1/turn-credentials", get(turn_creds))
+}
+
+/// Device and Discord sign-in: what desktop launchers call on the public port.
+pub fn auth_router() -> Router<AppState> {
+    Router::new()
         /* Discord login. Three endpoints, no cookies and no browser session on
          * our side: the pairing code carries the whole flow. */
         .route("/auth/discord/start", post(discord_start))
@@ -67,11 +80,11 @@ struct ChallengeIssued {
 async fn auth_challenge(
     State(state): State<AppState>,
     Json(_req): Json<ChallengeReq>,
-) -> Json<ChallengeIssued> {
-    Json(ChallengeIssued {
-        nonce: state.discord_challenges.issue().await,
-        expires_in: 60,
-    })
+) -> Result<Json<ChallengeIssued>, ApiError> {
+    let nonce = state.discord_challenges.issue().await.ok_or_else(|| {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy, try again shortly")
+    })?;
+    Ok(Json(ChallengeIssued { nonce, expires_in: 60 }))
 }
 
 #[derive(Deserialize)]
@@ -199,7 +212,12 @@ struct DiscordStart {
 /// Begin a login. 503 when the operator has not configured Discord, which is
 /// also how a launcher discovers that this server does not offer logins.
 async fn discord_start(State(state): State<AppState>) -> Result<Json<DiscordStart>, ApiError> {
-    let code = state.discord_logins.begin().await;
+    /* Configuration first: an unconfigured server holds no pairing code. */
+    crate::discord_auth::authorize_url(&state.config, "")
+        .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    let code = state.discord_logins.begin().await.ok_or_else(|| {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy, try again shortly")
+    })?;
     let url = crate::discord_auth::authorize_url(&state.config, &code)
         .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
     Ok(Json(DiscordStart { code, url }))

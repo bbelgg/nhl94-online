@@ -151,6 +151,7 @@ function onMessage(m) {
     case 'joined':
       state.mySlot = m.local_slot;
       state.wantReady = false;
+      state.p2pConsent = false;   // per room: a guest opts in to direct connections
       state.handOver = false;
       state.roomError = null;
       state.pendingJoin = null;
@@ -911,11 +912,14 @@ function renderRoomControl() {
 // On in a player-hosted room whose leader (seat 0, the match host) chose it.
 const p2pWanted = () => !!state.lobby && !serverHosted() && Number((state.lobby.match_caps || {}).p2p) === 1;
 const p2pActive = () => p2pWanted() && slotOf(state.lobby.host_player_id) === 0;
+// A guest's browser offers a direct connection (which shows the host its IP
+// address) only after the guest ticked “Connect directly”; the leader chose it.
+const p2pMine = () => p2pActive() && (isLeader() || !!state.p2pConsent);
 function syncDirect() {
   const l = state.lobby;
   if (!l || state.launched) return;
   direct.sync({
-    on: p2pActive(), lobbyId: l.lobby_id, me: state.playerId, hostId: l.host_player_id,
+    on: p2pMine(), lobbyId: l.lobby_id, me: state.playerId, hostId: l.host_player_id,
     seats: computerSlots(l.slots).map((s) => (s && s.player_id) || null),
   });
 }
@@ -925,13 +929,18 @@ function renderP2p(isHost) {
   $('p2p-box').hidden = $('p2p-help').hidden = srv;
   $('p2p-pick').hidden = !isHost || srv;
   $('p2p-sel').checked = p2pWanted();
+  $('p2p-consent').hidden = isHost || srv || !p2pWanted();
+  $('p2p-consent-sel').checked = !!state.p2pConsent;
   const el = $('p2p-status');
   el.hidden = !p2pWanted();
   if (!p2pWanted()) { $('p2p-text').textContent = srv ? '' : 'Direct connections: off.'; return; }
-  $('p2p-text').textContent = 'Direct connections (beta): on. Players in the room can see each other’s IP address.';
+  $('p2p-text').textContent = isHost
+    ? 'Direct connections (beta): on. Players who connect directly see your IP address, and you see theirs.'
+    : 'The leader turned on direct connections (beta). Connecting directly shows the leader your IP address; without it you play through the server.';
   const guests = computers().filter((s) => s.player_id !== (state.lobby.host_player_id));
   const ok = guests.filter((s) => s.path === 'direct' && s.path_fresh !== false).length;
   el.className = `hint ${ok === guests.length && guests.length ? 'ok' : ''}`;
+  if (!isHost && !state.p2pConsent) { el.className = 'hint'; el.textContent = 'You are not connected directly: your match goes through the server.'; return; }
   el.textContent = !guests.length ? 'Direct connections are on: they are set up as players join.'
     : ok === guests.length ? 'Everyone is connected directly: the match will not go through the server.'
       : `Direct connections: ${ok} of ${plural(guests.length, 'player', 'players')} connected. `
@@ -959,6 +968,11 @@ function renderPaths() {
     el.title = 'How this player reaches the host: straight from their browser, or through the server';
   }
 }
+$('p2p-consent-sel').addEventListener('change', (e) => {
+  state.p2pConsent = e.target.checked;
+  renderRoomControl();
+  syncDirect();
+});
 $('p2p-sel').addEventListener('change', (e) => {
   const l = state.lobby;
   if (!isLeader() || serverHosted()) return;
