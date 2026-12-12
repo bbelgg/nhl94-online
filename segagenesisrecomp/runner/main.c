@@ -1114,7 +1114,7 @@ static cc_bool input_requested_cb(void *user_data,
      * ADD buttons, never mask a live press. Timeline scripts address both
      * native ports; enhanced actors can read the independent P3/P4 masks. */
     if (input_script_active()) {
-        uint8_t mask = input_script_player_mask(player_id);
+        uint16_t mask = input_script_player_mask(player_id);
         switch (button_id) {
             case GB_UP:    if (mask & 0x01) return cc_true; break;
             case GB_DOWN:  if (mask & 0x02) return cc_true; break;
@@ -1210,8 +1210,9 @@ static uint16_t collect_pad_mask(int player)
 #endif
     for (i = 0; i < 8; ++i)
         if (input_requested_cb(NULL, (cc_u8f)player, buttons[i])) mask |= bits[i];
-    if (g_input_map.p[player].pad_type == PAD_6BUTTON)
-        mask |= input_current_mask(player) & (GPAD_X | GPAD_Y | GPAD_Z | GPAD_MODE);
+    if (input_pad_reads_extras(&g_input_map.p[player]))
+        mask |= (input_current_mask(player) | input_script_player_mask(player))
+                & (GPAD_X | GPAD_Y | GPAD_Z | GPAD_MODE);
 #if GENESIS_HAS_RECOMP_NET
     s_sampling_netplay_local = 0;
 #endif
@@ -1285,8 +1286,9 @@ static void collect_sim_input(GenesisSimInput *in)
             uint16_t pad_mask = 0;
             for (int b = 0; b < 8; b++)
                 if (input_requested_cb(NULL, (cc_u8f)person, own_btns[b])) pad_mask |= own_bits[b];
-            if (g_input_map.p[person].pad_type == PAD_6BUTTON)
-                pad_mask |= input_current_mask(person) & (GPAD_X | GPAD_Y | GPAD_Z | GPAD_MODE);
+            if (input_pad_reads_extras(&g_input_map.p[person]))
+                pad_mask |= (input_current_mask(person) | input_script_player_mask(person))
+                            & (GPAD_X | GPAD_Y | GPAD_Z | GPAD_MODE);
             if (port < 2) in->pad_type[port] = g_input_map.p[person].pad_type == PAD_6BUTTON ? 1 : 0;
             in->pad[port] = filter_local_pad(person, pad_mask);
             if (input_player_connected(person) || input_script_player_used(person))
@@ -1299,14 +1301,14 @@ static void collect_sim_input(GenesisSimInput *in)
         for (int b = 0; b < 8; b++)
             if (input_requested_cb(NULL, (cc_u8f)port, own_btns[b]))
                 pad_mask |= own_bits[b];
-        if (g_input_map.p[port].pad_type == PAD_6BUTTON)
+        if (input_pad_reads_extras(&g_input_map.p[port]))
 #if GENESIS_HAS_RECOMP_NET
             pad_mask |= (genesis_netplay_active()
                              ? genesis_netplay_published_pad(port)
-                             : input_current_mask(port)) &
+                             : input_current_mask(port) | input_script_player_mask(port)) &
                         (GPAD_X | GPAD_Y | GPAD_Z | GPAD_MODE);
 #else
-            pad_mask |= input_current_mask(port) &
+            pad_mask |= (input_current_mask(port) | input_script_player_mask(port)) &
                         (GPAD_X | GPAD_Y | GPAD_Z | GPAD_MODE);
 #endif
         in->pad[port] = pad_mask;
@@ -2972,7 +2974,9 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
                     g_input_map.p[p].device = (src == 1) ? INPUT_DEV_KEYBOARD
                                                 : (src == 2) ? INPUT_DEV_GAMEPAD
                                                 : INPUT_DEV_NONE;
-                g_input_map.p[p].pad_type     = (ls.pad_mode[p] == 1) ? PAD_6BUTTON : PAD_3BUTTON;
+                g_input_map.p[p].pad_type     = (ls.pad_mode[p] == 1) ? PAD_6BUTTON
+                                              : g_input_map.p[p].pad_type == PAD_3BUTTON_EXTRAS ? PAD_3BUTTON_EXTRAS
+                                              : PAD_3BUTTON;
                 g_input_map.p[p].deadzone_pct = ls.deadzone[p];
             }
             app_config_save(settings_ini);
@@ -3980,19 +3984,14 @@ int main(int argc, char *argv[])
      * variant can boot far enough to look plausible while executing the wrong
      * data and code addresses, so enforce identity on CLI/headless paths too
      * (the launcher already exposes the expected CRC to its picker). */
+    /* A mismatching image may still run interpreted when the game accepts it
+     * (game_spec.accept_interpreted_rom): no recompiled code runs then. */
+    char rom_refusal[160] = "";
     if (g_game_spec.expected_rom_size &&
         rom_raw_len != g_game_spec.expected_rom_size) {
-        fprintf(stderr,
-                "ROM identity mismatch for %s: size=%u, expected=%u. "
-                "Refusing to execute address-specific recompiled code.\n",
-                g_game_spec.display_name ? g_game_spec.display_name : "game",
-                (unsigned)rom_raw_len,
-                (unsigned)g_game_spec.expected_rom_size);
-        free(rom_buf);
-        free(rom_raw);
-        return 1;
-    }
-    if (g_game_spec.expected_rom_crc32) {
+        snprintf(rom_refusal, sizeof rom_refusal, "size=%u, expected=%u",
+                 (unsigned)rom_raw_len, (unsigned)g_game_spec.expected_rom_size);
+    } else if (g_game_spec.expected_rom_crc32) {
         uint32_t actual_crc = rom_crc32(rom_raw, rom_raw_len);
         int accepted = actual_crc == g_game_spec.expected_rom_crc32;
         if (!accepted && g_game_spec.rom_aliases &&
@@ -4006,13 +4005,25 @@ int main(int argc, char *argv[])
                     break;
                 }
         }
-        if (!accepted) {
+        if (!accepted)
+            snprintf(rom_refusal, sizeof rom_refusal, "CRC32=%08X, expected=%08X",
+                     (unsigned)actual_crc, (unsigned)g_game_spec.expected_rom_crc32);
+    }
+    if (rom_refusal[0]) {
+        char why[200] = "";
+        if (g_game_spec.accept_interpreted_rom &&
+            g_game_spec.accept_interpreted_rom(rom_raw, (uint32_t)rom_raw_len, why, sizeof why)) {
+            genesis_set_rom_interpreted(1);
             fprintf(stderr,
-                    "ROM identity mismatch for %s: CRC32=%08X, expected=%08X. "
+                    "ROM: not the original %s (%s, %u bytes): running it interpreted%s%s\n",
+                    g_game_spec.display_name ? g_game_spec.display_name : "game",
+                    rom_refusal, (unsigned)rom_raw_len, why[0] ? ": " : "", why);
+        } else {
+            fprintf(stderr,
+                    "ROM identity mismatch for %s: %s.%s%s "
                     "Refusing to execute address-specific recompiled code.\n",
                     g_game_spec.display_name ? g_game_spec.display_name : "game",
-                    (unsigned)actual_crc,
-                    (unsigned)g_game_spec.expected_rom_crc32);
+                    rom_refusal, why[0] ? " " : "", why);
             free(rom_buf);
             free(rom_raw);
             return 1;
@@ -4344,6 +4355,16 @@ int main(int argc, char *argv[])
 
 #if GENESIS_HAS_RECOMP_NET
     genesis_identity_sha256(rom_raw, rom_raw_len, s_rom_sha256);
+    if (genesis_force_interp()) {
+        /* Interpreted and recompiled runs of one image are different
+         * simulations (cycle accounting differs): never put them in one room.
+         * The original image in the default build keeps its plain SHA-256. */
+        static const char tag[] = "genesis-execution:interpreted:v1";
+        uint8_t mix[32 + sizeof tag];
+        memcpy(mix, s_rom_sha256, 32);
+        memcpy(mix + 32, tag, sizeof tag);
+        genesis_identity_sha256(mix, sizeof mix, s_rom_sha256);
+    }
 #endif
     if(!genesis_mod_initialize(g_game_spec.short_name,rom_raw,rom_raw_len)) {
         fputs("Cannot bind guarded mods to the verified original ROM\n",stderr);return 1;

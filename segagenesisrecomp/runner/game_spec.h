@@ -107,6 +107,16 @@ typedef struct GameSpec {
     const GameRomAlias *rom_aliases;
     size_t num_rom_aliases;
 
+    /* Optional: a ROM that fails the identity check above (a hack or
+     * expansion of the original) may still run in INTERPRETED mode: every
+     * 68000 instruction goes through the interpreter and no recompiled code
+     * runs, so changed or relocated code is executed as written. Return 1 to
+     * accept the image that way, 0 to refuse it (write a one-line reason into
+     * `why`). Called once, before boot, with the raw image. It must be a pure
+     * function of the bytes: every netplay peer has to decide the same. */
+    int (*accept_interpreted_rom)(const uint8_t *rom, uint32_t len,
+                                  char *why, size_t why_len);
+
     /* Run V-int/H-int handlers INTERLEAVED on the game fiber even when the
      * game is not parked at a recognized WaitForVBlank yield (0 = only when
      * parked; mid-run interrupts stay atomic). Required by games whose

@@ -30,13 +30,16 @@
  *   DUMP_VRAM   <path>   dump the VDP's raw 64KB VRAM
  *   EXIT [code]          exit cleanly with optional status code
  *
- * BUTTON names: UP DOWN LEFT RIGHT A B C START
+ * BUTTON names: UP DOWN LEFT RIGHT A B C START, and the 6-button X Y Z MODE
+ * (they reach players 1-2 only when that port's pad type is 6-button; the
+ * adapter-only players 3-12 carry them as given)
  *
  * Loaded once at startup via input_script_load(). Each wall frame
  * the runner calls input_script_tick(frame). Held-button state is
- * exposed as an 8-bit mask matching the Genesis layout
- * (Up=bit0, Down=1, Left=2, Right=3, B=4, C=5, A=6, Start=7) for
- * the input callback to OR into the joypad read.
+ * exposed as a 12-bit mask matching the Genesis layout
+ * (Up=bit0, Down=1, Left=2, Right=3, B=4, C=5, A=6, Start=7, then the
+ * 6-button X=8, Y=9, Z=10, Mode=11: GPAD_*) for the input callback to OR
+ * into the joypad read.
  */
 #pragma once
 
@@ -72,14 +75,14 @@ void input_script_tick(uint64_t frame,
                        input_script_write16_fn w16,
                        input_script_write32_fn w32);
 
-/* Currently-held buttons as an 8-bit mask:
- *   bit 0 UP    bit 4 B
- *   bit 1 DOWN  bit 5 C
- *   bit 2 LEFT  bit 6 A
- *   bit 3 RIGHT bit 7 START
+/* Currently-held buttons as a 12-bit mask (GPAD_* bits):
+ *   bit 0 UP    bit 4 B      bit 8  X
+ *   bit 1 DOWN  bit 5 C      bit 9  Y
+ *   bit 2 LEFT  bit 6 A      bit 10 Z
+ *   bit 3 RIGHT bit 7 START  bit 11 MODE
  */
-uint8_t input_script_held_mask(void);
-uint8_t input_script_player_mask(int player);
+uint16_t input_script_held_mask(void);
+uint16_t input_script_player_mask(int player);
 bool input_script_player_used(int player);
 
 /* True iff the script ran an EXIT directive. The caller should

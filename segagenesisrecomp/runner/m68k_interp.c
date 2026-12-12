@@ -1477,24 +1477,30 @@ M68kiStatus m68k_interp_run_framed(uint32_t entry_pc, uint32_t *out_exit_pc) {
  * mailbox writes) with the caller's save/restore around it. The RTE is PEEKED,
  * not executed: glue set A7 = intr_stack with no real exception frame pushed
  * (matching the recomp model), and discards g_cpu afterward, so popping would
- * read garbage. Net call depth (JSR/BSR +1, RTS/RTR -1) keeps a nested
- * subroutine's RTE-free returns from ending the run early.
+ * read garbage.
+ *
+ * The handler's own RTE is found by STACK POSITION, as in the framed capsule:
+ * it is the RTE executed with A7 back at the entry stack pointer. Counting
+ * JSR/RTS cannot tell a return from a computed jump: EA titles dispatch inside
+ * the V-int handler with `move.l (table),-(sp); rts`, a depth-0 RTS that
+ * transfers control and leaves the handler running (NHL94's handler ran away
+ * under the counter). An RTE deeper on the stack closes a TRAP taken inside
+ * the handler and is executed normally.
  * ------------------------------------------------------------------------- */
 M68kiStatus m68k_interp_run_handler(uint32_t entry_pc) {
     g_cpu.PC = entry_pc & 0xFFFFFFu;
     g_m68ki_insn_count = 0;
     g_m68ki_discover_count = 0;
 
-    int depth = 0;
-    int trap_depth = 0;   /* TRAPs taken inside the handler, not yet RTE'd */
+    const uint32_t entry_sp = g_cpu.A[7] & 0xFFFFFFu;
     for (;;) {
         uint32_t pc = g_cpu.PC & 0xFFFFFFu;
         if (pc >= ROM_SIZE) { g_m68ki_bad_pc = pc; return M68KI_HALT_BADADDR; }
         if (interp_game_hook(pc)) {
-            /* Implicit RTS; at depth 0 it ends the handler body like RTE. */
-            if (depth == 0) return M68KI_OK;
+            /* Implicit RTS; at the entry frame (the hook replaces the handler
+             * itself) it ends the handler body like RTE. */
+            if ((g_cpu.A[7] & 0xFFFFFFu) >= entry_sp) return M68KI_OK;
             g_cpu.PC = pop32_rts() & 0xFFFFFFu;
-            depth--;
             continue;
         }
 
@@ -1507,10 +1513,9 @@ M68kiStatus m68k_interp_run_handler(uint32_t entry_pc) {
             return M68KI_HALT_UNIMPL;
         }
 
-        /* An RTE that closes a TRAP taken inside this handler is executed
-         * normally (it pops the frame the TRAP pushed); only the handler's
-         * own RTE ends the run. */
-        if (depth == 0 && trap_depth == 0 && ins.mnemonic == MN_RTE) {
+        /* Only the handler's own RTE, at the entry stack position, ends the
+         * run; an RTE closing a TRAP taken inside the handler pops that frame. */
+        if (ins.mnemonic == MN_RTE && (g_cpu.A[7] & 0xFFFFFFu) >= entry_sp) {
             interp_account_cycles(&ins);
             return M68KI_OK;                 /* handler's own return — stop, don't pop */
         }
@@ -1525,14 +1530,6 @@ M68kiStatus m68k_interp_run_handler(uint32_t entry_pc) {
         }
         g_cpu.PC = next & 0xFFFFFFu;
         interp_account_cycles(&ins);
-        if (ins.mnemonic == MN_JSR || ins.mnemonic == MN_BSR)
-            depth++;
-        else if (ins.mnemonic == MN_RTS || ins.mnemonic == MN_RTR)
-            depth--;
-        else if (ins.mnemonic == MN_TRAP)
-            trap_depth++;
-        else if (ins.mnemonic == MN_RTE && trap_depth > 0)
-            trap_depth--;
 
         if (++g_m68ki_insn_count > M68KI_INSN_GUARD) {
             g_m68ki_bad_pc = g_cpu.PC; return M68KI_HALT_GUARD;

@@ -1,7 +1,8 @@
 // offline.js -- the offline.html page (kept out of the HTML for the Content-Security-Policy).
 import { myPicks, storePick, validPick, pickName, initPicker, loadRosterPack } from './picker.js';
 import { initPlayers, setIniKeys, noControllerLine } from './keys.js';
-import { initRom } from './rom.js';
+import { initRom, romBytes } from './rom.js';
+import { F } from './rom_profile.js';
 import { initMotion, launchGame } from './game.js';
 import { initHeader, loadJson } from './site.js';
 import { PRESET, seatName, timingEnv, ROSTERS, ROSTER_PACK_PATH } from './launch_env.js';
@@ -9,7 +10,11 @@ import { HAND_KEY, PEOPLE_MAX, normalizeSettings, practicePlan, parseHandover, f
 initHeader('practice');
 const $ = (id) => document.getElementById(id);
 const status = (msg, cls) => { const s = $('status'); s.textContent = msg; s.className = cls || ''; };
-let rom = null, romRoster = null;   // the cartridge image (rom.js) and its own rosters
+let rom = null, romRoster = null;   // the original cartridge image (rom.js) and its own rosters
+let library = [];                   // the custom ROMs (rom.js library: metadata)
+// The cartridge practice runs: '' = the original, or a custom ROM's SHA-256 (this browser's choice).
+const CART_KEY = 'nhl94.practice.cart';
+const custom = () => library.find((m) => m.sha === $('cart').value) || null;
 const packs = {};                   // pack id -> { bytes, roster } or { error } (picker.js loadRosterPack)
 
 // ---- Settings (localStorage); written into nhl94-control.ini at launch ----
@@ -39,10 +44,23 @@ const n = () => settings.players;
 const packId = () => ROSTERS[settings.rosters].pack;
 // The rosters the picker lists: null while a pack loads or when it can't be had.
 function roster() {
+  if (custom()) return null;   // player picks need the original's rosters (decision D5)
   const id = packId();
   return id ? (packs[id] && packs[id].roster) || null : romRoster;
 }
 function rosterProblem() {
+  const c = custom();
+  if (c) {
+    // What the plan needs of the ROM (rom_profile.js): Position lock, 4 vs 4, the four-pad Classic.
+    const p = plan(), a = c.profile.avail;
+    if (p.mode === 'lock' && !(a & F.LOCK)) return `${c.name} can’t play 4 vs 4 or 6 vs 6 with one position each.`;
+    if (p.mode === 'lock' && p.format === '4v4' && !(a & F.FMT4V4)) return `${c.name} can’t play 4 vs 4.`;
+    // The four-pad Classic also seats two people on one team, or two at 6 vs 6 (practice_plan.js).
+    if (p.mode === 'classic4' && !(a & F.CLASSIC4)) {
+      return `${c.name} can’t seat two players on one team. With 2 players, put them on different teams and set Skaters to 4 on 4.`;
+    }
+    return '';
+  }
   const id = packId();
   if (!id) return '';
   return !packs[id] ? 'Loading the rosters…' : packs[id].error ? `Can’t load the rosters (${packs[id].error}).` : '';
@@ -54,8 +72,10 @@ function loadRosters() {
 }
 function showRosters() {
   const bad = rosterProblem();
-  $('play').disabled = !rom || !!bad;
-  status(bad, bad && !bad.startsWith('Loading') ? 'err' : '');
+  $('rosters').closest('label').hidden = !!custom();   // a custom ROM plays its own rosters
+  $('play').disabled = (!rom && !custom()) || !!bad;
+  const none = !rom && !custom() ? 'Add your game file or import a custom ROM above.' : '';
+  status(bad || none, bad && !bad.startsWith('Loading') ? 'err' : '');
   showPicks();
 }
 for (const [k, r] of Object.entries(ROSTERS)) $('rosters').add(new Option(r.name, k));
@@ -152,6 +172,7 @@ function showPlayers() {
   // The Players panel: opens with several people, or in Position lock (the position and "plays as" are in it).
   controls.setPeople(names.slice(0, n()).map((name, i) => ({ name, sub: lock() ? '' : seatText(p, i) })), { rich: lock() });
   showWarn();
+  if (custom()) showRosters();   // what a custom ROM allows depends on the mode and the line-up
 }
 // Who has no controller: one short line by Play (each person's card says it too); the game still starts.
 function showWarn() {
@@ -206,7 +227,7 @@ function showPicks() {
     b.textContent = `${(tok !== '--' && pickName(roster(), tok)) || 'Team default'} ▾`;
     b.disabled = !roster();
     b.title = roster() ? `Choose the ${g ? 'goalie' : 'skater'} ${n() > 1 ? names[i] + ' plays' : 'you play'} as`
-      : rosterProblem() || 'Player picks need the NHL ’94 (USA) rosters in your ROM';
+      : custom() ? 'Player picks are off with custom ROMs.' : rosterProblem() || 'Player picks need the NHL ’94 (USA) rosters in your ROM';
   });
 }
 const picker = initPicker({ getRoster: () => roster(), getSet: () => settings.rosters, getPerson: () => pickPerson,
@@ -231,9 +252,12 @@ function writeControlIni(FS, p) {
 }
 
 // ---- Launch (game.js): the Play click is the user gesture that lets sound start ----
-$('play').addEventListener('click', () => {
-  const id = packId();
-  if (!rom || (id && !(packs[id] && packs[id].bytes))) return;
+$('play').addEventListener('click', async () => {
+  const c = custom();
+  const id = c ? undefined : packId();   // a custom ROM plays its own rosters
+  if ((!rom && !c) || (id && !(packs[id] && packs[id].bytes)) || rosterProblem()) return;
+  const bytes = c ? await romBytes(c.sha) : rom;
+  if (!bytes) { status('That custom ROM is no longer in this browser.', 'err'); return; }
   const env = {};
   const p = plan();
   // A pack set: the game maps the pack beside the cartridge (docs/ROSTER_SETS.md).
@@ -250,7 +274,7 @@ $('play').addEventListener('click', () => {
   }
   Object.assign(env, timingEnv({ timing: settings.timing, clock: localStorage.getItem('nhl94.clock') || '60' }));
   const prepare = (FS) => { writeControlIni(FS, p); if (id) FS.writeFile(ROSTER_PACK_PATH, packs[id].bytes); };
-  launchGame({ page: 'practice', env, rom, prepare, people: dv.people, pacer: 'raf',
+  launchGame({ page: 'practice', env, rom: bytes, prepare, people: dv.people, pacer: 'raf',
                onStatus: (t, err) => status(t, err ? 'err' : ''), measure: { mode: p.mode, format: p.format } });
 });
 
@@ -260,4 +284,18 @@ if (fromRoom) {
   $('handover').textContent = 'These settings came from your room.';
 }
 showPlayers();
-initRom($('rom'), (r) => { rom = r.bytes; romRoster = r.roster; loadRosters(); });
+// The chosen custom ROM gives the 6-button Y a job: the controls show the Y row (keys.js setY).
+const syncY = () => controls.setY(!!(custom() && custom().profile.sixY));
+$('cart').addEventListener('change', () => { localStorage.setItem(CART_KEY, $('cart').value); syncY(); loadRosters(); });
+// The choice is the stored one (the change handler and a room's "Play on this computer" keep it): the
+// original and the library arrive separately, so the list is filled more than once.
+function showCarts() {
+  const sel = $('cart'), want = localStorage.getItem(CART_KEY) || '';
+  sel.textContent = '';
+  if (rom) sel.add(new Option('NHL ’94 (original)', ''));
+  for (const m of library) sel.add(new Option(`${m.name} (custom ROM)`, m.sha));
+  sel.value = library.some((m) => m.sha === want) ? want : rom || !library.length ? '' : library[0].sha;
+  $('cart-row').hidden = !library.length;
+  syncY();
+}
+initRom($('rom'), (r) => { rom = r.bytes; romRoster = r.roster; library = r.library || []; showCarts(); loadRosters(); });

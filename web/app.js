@@ -8,12 +8,13 @@
 // web-2: Position lock forces line changes off, rooms carry positions and
 // player picks (an older page would run another simulation).
 import { MODES, PRESET, CONTROL_HELP, CLASSIC4_SEATS, seatTable, normCaps, seatRoles, picksAllowed, smoothOn, launchEnv, seatName,
-  ROSTERS, rosterSet, ROSTER_PACK_PATH, isLocalRow, launchSeats, peopleSeats, leadPlace, placeOf, modeTitle, LOCAL_MAX,
+  ROSTERS, rosterSet, customRom, ROSTER_PACK_PATH, isLocalRow, launchSeats, peopleSeats, leadPlace, placeOf, modeTitle, LOCAL_MAX,
   roleText, picksText, parseRoleSignal, parsePicksSignal, signalTarget, handoverOf } from './launch_env.js';
 import { HAND_KEY } from './practice_plan.js';
 import { myPicks as myPicksIn, storePick, validPick as validPickIn, pickName as pickNameIn, initPicker, loadRosterPack } from './picker.js';
 import { initPlayers, personDot, noControllerLine } from './keys.js';
-import { initRom } from './rom.js';
+import { initRom, keepRom, romBytes, sizeText, profileText, missingModes } from './rom.js';
+import { modeAllowed, sha256Hex, sixButtonY } from './rom_profile.js';
 import { initMotion, launchGame } from './game.js';
 import { initHeader, DEV_HOST, showDialog } from './site.js';
 import { createDirect } from './direct.js';
@@ -32,12 +33,17 @@ import { createDirect } from './direct.js';
 //   "Play on this computer" (hand-over to offline.html when the room has one computer).
 //   Also: the "Players and controls" panel (one card per person, in-game colours); Module.onMatchOver
 //   brings the page back to the lobby with the reason; Module.nhl94LinkOk lets a browser host play on.
-const GAME = { game_name: 'nhl94-web', game_version: 'web-9' };
+// web-10: custom ROMs (docs/CUSTOM_ROMS_PLAN.md §2.5): a room may run a hack of the game (caps nhl94.rom,
+//   disc_fp = its SHA-256); its leader uploads it (op rom_ticket, PUT /rom) and members who lack it download it
+//   (GET /rom) before they can be ready; no roster packs and no player picks on a custom ROM.
+const GAME = { game_name: 'nhl94-web', game_version: 'web-10' };
 const params = new URLSearchParams(location.search);
 // ?lobby= (another lobby server) only on a dev host; the site's CSP allows no other anyway.
 const LOBBY_URL = (DEV_HOST && params.get('lobby'))
   || (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
 const RELAY_BASE = LOBBY_URL.replace(/\/ws$/, '') + '/relay?t=';
+// The lobby server's HTTP side (custom ROM upload and download): the same host as the lobby.
+const HTTP_BASE = LOBBY_URL.replace(/^ws/, 'http').replace(/\/ws$/, '');
 
 // Lobby signals between a guest and the host (recomp-net's member-data type).
 const SIG_PICKS = 140;      // "1;S=<tok>;G=<tok>;R=<set>[;seat=N]": this player's (or its local player's) skater and goalie picks for the room's rosters
@@ -55,6 +61,8 @@ const state = {
   launched: false, wantReady: false, leaving: false,
   tries: 0,                 // reconnects since the last good connection (backoff)
   roster: null,             // parsed from the ROM (parseRoster)
+  library: [],              // the custom ROMs in this browser (rom.js: metadata, no bytes)
+  roomRom: null,            // the room's custom ROM here: { sha, name, bytes, phase, error, tries } (null: the original)
   packs: new Map(),         // roster pack id -> { bytes, roster } once loaded, { loading } / { error }
   picks: new Map(),         // host: seat row's player_id (a local player's own) -> { S, G } tokens from SIG_PICKS
   picksSent: new Map(), picksSentAt: new Map(),   // guest: person at this computer -> the last SIG_PICKS text and when
@@ -132,7 +140,10 @@ function onMessage(m) {
       state.playerId = m.player_id;
       // Whether this server can host a room's match itself (a headless authority).
       state.serverHost = !!m.server_host;
+      // Whether it passes custom ROMs on (rom_cache.rs): without it, rooms are on the original only.
+      state.customRoms = !!m.custom_roms;
       $('host-row').hidden = !state.serverHost;
+      $('open-create').disabled = !state.rom && !(state.customRoms && state.library.length);
       send({ op: 'hello', display_name: myName(), ...GAME });
       break;
     case 'hello_ok':
@@ -164,6 +175,8 @@ function onMessage(m) {
       state.picksSent.clear();
       state.hostCaps = null;
       state.hostCapsSent = '';
+      state.roomRom = null;   // this room's ROM: found or fetched again (syncRoomRom)
+      syncRoomRom();          // before the first render: Ready waits for the ROM from the start
       renderRoom();
       syncRoom();
       break;
@@ -188,6 +201,9 @@ function onMessage(m) {
       break;
     case 'relay_ticket':
       onTicket(m);
+      break;
+    case 'rom_ticket':
+      onRomTicket(m);
       break;
     case 'chat':
       addChat(m.system ? null : m.from, m.text);
@@ -249,6 +265,9 @@ const ERRORS = {
   has_local_player: 'Remove your local players first.',
   is_local_player: 'A local player can’t do that. The person whose computer it is can.',
   no_local_player: 'That is not one of your local players.',
+  rom_not_uploaded: 'The room’s ROM isn’t on the server: sending it again. Start when it’s there.',
+  rom_mismatch: 'This room’s ROM setting is broken. Leave and create the room again.',
+  rom_off: 'This server doesn’t take custom ROMs right now. Leave and create the room with the original game.',
 };
 // Why the server cannot start more (lobby_list.capacity *_why).
 const CAP_WHY = {
@@ -276,6 +295,12 @@ function onError(m) {
     if (state.lobby) { renderRoom(); renderRoomControl(); }
     return;
   }
+  // Start refused: the server lost the room's ROM (or never got it). The leader sends it again.
+  if (m.code === 'rom_not_uploaded' && state.roomRom && state.roomRom.bytes) {
+    state.roomRom.uploaded = false;
+    state.roomRom.retry = 0;
+    romAsk(state.roomRom);
+  }
   const why = ERRORS[m.code] || m.reason || m.code;
   state.pendingJoin = null;
   if (state.lobby) {
@@ -295,12 +320,19 @@ function renderRooms() {
     const [title, tag] = splitTitle(r.name);
     const name = td(title);
     if (r.has_password) name.append(tagEl('password'));
+    if (r.rom) {
+      const t = tagEl(`custom ROM: ${r.rom.name || 'unnamed'}`);
+      t.classList.add('rom');
+      t.title = t.textContent;
+      name.append(t);
+    }
     tr.append(name, td(tag), td(`${r.player_count} / ${r.max_slots}`));
     const b = document.createElement('button');
     const busy = r.in_progress || r.playing, full = r.player_count >= r.max_slots;
     // playing: a match is running there (its seats are taken until it ends).
     b.textContent = busy ? 'In match' : full ? 'Full' : 'Join';
-    b.disabled = busy || full || !state.rom;
+    // A custom ROM room: the ROM comes from the room when this browser lacks it.
+    b.disabled = busy || full || (!r.rom && !state.rom);
     b.onclick = () => joinRoom(r);
     const c = td('');
     c.append(b);
@@ -326,12 +358,23 @@ function splitTitle(name) {
   const mode = Object.hasOwn(MODES, m[2]) && MODES[m[2]];
   return [m[1], mode ? `${modeTitle(m[2])}${mode.control === 'lock' ? ', one position each' : ''}` : m[2]];
 }
-function joinRoom(r, password) {
-  if (!state.rom) { notice('Add your game file first (step 1).'); return; }
+async function joinRoom(r, password) {
+  const rom = r.rom && /^[0-9a-f]{64}$/.test(r.rom.sha) ? r.rom : null;
+  if (!rom && !state.rom) { notice('Add your game file first (step 1).'); return; }
+  // A custom ROM room: join with its fingerprint; a ROM this browser lacks comes from the room (after joining).
+  if (rom && !password && !state.library.some((m) => m.sha === rom.sha)) {
+    const ok = await showDialog({
+      title: 'This room plays a custom ROM',
+      text: `${rom.name || 'A custom ROM'}${rom.size ? ` (${sizeText(rom.size)})` : ''} is a fan-made hack of NHL ’94. `
+        + 'Joining downloads it from this server and keeps it in this browser (you can remove it under step 1).',
+      ok: 'Download and join', cancel: 'Cancel',
+    });
+    if (!ok || state.lobby) return;
+  }
   state.pendingJoin = r;
   state.roomName = r.name;
   send({ op: 'hello', display_name: myName(), ...GAME });
-  sendOrSay({ op: 'join', lobby_id: r.lobby_id, disc_fp: state.romFp, display_name: myName(), password, ...GAME });
+  sendOrSay({ op: 'join', lobby_id: r.lobby_id, disc_fp: rom ? rom.sha : state.romFp, display_name: myName(), password, ...GAME });
 }
 async function askPassword(r, wrong) {
   const pw = await showDialog({
@@ -345,7 +388,8 @@ async function askPassword(r, wrong) {
 // An invite link (?room=<id>): join that room once the list and the ROM are here.
 function followInvite() {
   if (!state.invite || !state.listed || state.lobby || state.pendingJoin) return;
-  if (!state.rom) {
+  const inv = state.rows.find((x) => x.lobby_id === state.invite);
+  if (!state.rom && !(inv && inv.rom)) {
     // Once: the list comes every second, and the notice must stay dismissible.
     if (!state.inviteNoted) notice('You were invited to a room: add your game file (step 1) to join it.');
     state.inviteNoted = true;
@@ -384,19 +428,52 @@ for (const sel of [$('create-form').rosters, $('rosters-sel')])
 // The wire's mode id for the form: Classic with 4 seats is '2v2', with 2 seats '1v1'
 // (room names, caps and the host script keep those ids).
 const wireMode = (f) => (f.mode.value === 'classic' ? (f.cseats.value === '2' ? '1v1' : '2v2') : f.mode.value);
+// The create form's custom ROM ('' = the original), its library entry, and what it allows.
+const createRom = () => state.library.find((m) => m.sha === $('create-form').cart.value) || null;
+function fillCarts() {
+  const sel = $('create-form').cart, want = sel.value || localStorage.getItem('nhl94.room.cart') || '';
+  sel.textContent = '';
+  if (state.rom) sel.add(new Option('NHL ’94 (original)', ''));
+  // A server that doesn't pass custom ROMs on (no ROM cache) gets rooms on the original only.
+  const lib = state.customRoms ? state.library : [];
+  for (const m of lib) sel.add(new Option(`${m.name} (custom ROM)`, m.sha));
+  sel.value = [...sel.options].some((o) => o.value === want) ? want : sel.options.length ? sel.options[0].value : '';
+  $('cart-row').hidden = !lib.length;
+}
 function updateCreateHelp() {
   const f = $('create-form');
+  // A custom ROM: only the modes its profile allows (rom_profile.js), its own rosters, no player picks.
+  const cr = createRom();
+  // A choice the ROM can't play stays listed, greyed and saying why.
+  const offFor = (o, off) => {
+    if (!o.dataset.text) o.dataset.text = o.textContent;
+    o.disabled = off;
+    o.textContent = off ? `${o.dataset.text} (not with this ROM)` : o.dataset.text;
+  };
+  for (const o of f.mode.options) offFor(o, !!cr && !modeAllowed(o.value === 'classic' ? '1v1' : o.value, cr.profile.avail));
+  if (f.mode.selectedOptions[0] && f.mode.selectedOptions[0].disabled) f.mode.value = 'classic';
+  for (const o of f.cseats.options) offFor(o, !!cr && o.value === '4' && !modeAllowed('2v2', cr.profile.avail));
+  if (f.cseats.selectedOptions[0] && f.cseats.selectedOptions[0].disabled) f.cseats.value = '2';
+  // A custom ROM plays its own rosters: no roster choice.
+  $('create-rosters-row').hidden = !!cr;
+  if (cr) f.rosters.value = 'original';
+  $('cart-help').hidden = !cr;
+  const missing = cr ? missingModes(cr.profile) : '';
+  $('cart-help').textContent = cr ? `${sizeText(cr.profile.size)} · ${profileText(cr.profile)}.`
+    + `${missing ? ` Not with this ROM: ${missing}.` : ''} Players who join without it download it from this server; `
+    + 'share only ROMs you may share.' : '';
   const M = MODES[wireMode(f)];
   $('mode-help').textContent = CONTROL_HELP[M.control];
   $('cseats-row').hidden = f.mode.value !== 'classic';
   $('seats-row').hidden = M.control !== 'lock';
-  $('picks-row').hidden = M.control !== 'lock';
+  $('picks-row').hidden = M.control !== 'lock' || !!cr;
   f.seats.max = M.seats;
   updateP2pRow();
   if (Number(f.seats.value) > M.seats || f.seats.dataset.auto !== '0') f.seats.value = M.seats;
   renderHostStatus();
 }
 $('create-form').mode.addEventListener('change', updateCreateHelp);
+$('create-form').cart.addEventListener('change', () => { localStorage.setItem('nhl94.room.cart', $('create-form').cart.value); updateCreateHelp(); });
 $('create-form').cseats.addEventListener('change', updateCreateHelp);
 $('create-form').host.addEventListener('change', renderHostStatus);
 $('create-form').host.addEventListener('change', updateP2pRow);
@@ -410,8 +487,9 @@ function updateP2pRow() {
 $('create-form').seats.addEventListener('input', renderHostStatus);
 $('create-form').seats.addEventListener('input', (e) => { e.target.dataset.auto = '0'; });
 $('open-create').onclick = () => {
-  if (!state.rom) { notice('Add your game file first (step 1).'); return; }
+  if (!state.rom && !(state.customRoms && state.library.length)) { notice('Add your game file first (step 1).'); return; }
   const f = $('create-form');
+  fillCarts();
   if (!f.title.value) f.title.value = `${myName()}’s room`;
   updateCreateHelp();
   $('create-dlg').showModal();
@@ -427,10 +505,17 @@ $('create-form').addEventListener('submit', (e) => {
   const nhl94 = { mode, format: M.format, control: M.control, seats };
   nhl94.timing = f.timing.value === 'original' ? 'original' : 'smooth';
   nhl94.rosters = rosterSet({ rosters: f.rosters.value });
+  // A custom ROM: the room names it (the server and every member check the SHA-256), and plays its own rosters.
+  const cr = createRom();
+  if (cr) {
+    if (!modeAllowed(mode, cr.profile.avail)) { notice(`${cr.name} doesn’t work with that mode.`); return; }
+    nhl94.rom = { sha: cr.sha, name: cr.name, size: cr.profile.size, teams: cr.profile.teams };
+    nhl94.rosters = 'original';
+  } else if (!state.rom) { notice('Add your game file first (step 1).'); return; }
   if (M.control === 'lock') {
     nhl94.roles = PRESET[M.format].slice(0, seats);
     nhl94.builds = nhl94.roles.map(() => '--');
-    nhl94.picks = f.picks.value === 'team' ? 'team' : 'any';
+    nhl94.picks = f.picks.value === 'team' || cr ? 'team' : 'any';
   }
   const caps = { v: 1, relay_via: 'server', nhl94 };
   // Local players (more people at a member's computer): up to three, in any room with more than two
@@ -443,10 +528,169 @@ $('create-form').addEventListener('submit', (e) => {
   if (f.p2p.checked && caps.host !== 'server') caps.p2p = 1;
   send({ op: 'hello', display_name: myName(), ...GAME });
   sendOrSay({
-    op: 'create', name: state.roomName, ...GAME, disc_fp: state.romFp,
+    op: 'create', name: state.roomName, ...GAME, disc_fp: cr ? cr.sha : state.romFp,
     max_slots: seats, password: f.password.value || undefined, match_caps: caps, display_name: myName(),
   });
 });
+
+// ── the room's custom ROM (docs/CUSTOM_ROMS_PLAN.md §2.5) ────────────────────
+// A room on a custom ROM names it in its caps (launch_env.js customRom); every member joined with its
+// SHA-256 as the disc fingerprint. The leader's browser uploads it once (rom_ticket "upload", PUT /rom);
+// a member without it downloads it (rom_ticket "download", GET /rom), checks the SHA-256 and keeps it
+// (rom.js keepRom). Until then the member can't be ready, and the leader can't start until the upload is in.
+// phase: 'load' (from this browser's library), 'get' (downloading), 'put' (uploading), 'ready', 'error'.
+const ROM_ASK_WAIT = 10000;   // no answer to a rom_ticket ask in this long: ask again
+const ROM_RETRIES = 12;        // transient failures in a row before the page stops and offers "Try again"
+// What a server answer means for the player: the words, and whether asking again may help.
+// (Codes: rom_cache.rs and handle_rom_ticket in recomp-net-server; HTTP statuses from nginx.)
+function romErrorText(code) {
+  const busy = ['the server is busy', true];
+  const T = {
+    rom_off: ['this server doesn’t take custom ROMs right now. Leave and create the room with the original game', false],
+    busy, cache_full: busy, 429: busy, 503: busy,
+    bad_ticket: ['the server’s go-ahead ran out', true], 403: ['the server’s go-ahead ran out', true],
+    timeout: ['it was too slow to arrive', true], 408: ['it was too slow to arrive', true],
+    rom_missing: ['the file is no longer on the server. Ask the leader to leave and create the room again', false],
+    404: ['the file is no longer on the server. Ask the leader to leave and create the room again', false],
+    bad_size: ['the server refused the file (it isn’t a valid NHL ’94 ROM)', false],
+    not_a_rom: ['the server refused the file (it isn’t a valid NHL ’94 ROM)', false],
+    sha_mismatch: ['the file changed on the way', true],
+    too_big: ['the server refused the file (it is too big)', false], 413: ['the server refused the file (it is too big)', false],
+    original_rom: ['that is the original NHL ’94, which every player brings: create the room with “NHL ’94 (original)”', false],
+    rom_quota: ['the server already keeps as many ROMs from your address as it allows. Close your other custom ROM rooms, then try again', false],
+    network: ['the connection dropped', true],
+    noanswer: ['the server didn’t answer', true],
+    damaged: ['the file that arrived isn’t the room’s ROM (it was damaged on the way)', true],
+  };
+  if (T[code]) return T[code];
+  if (Number(code) >= 500) return ['a server error', true];
+  return [`something went wrong (code ${code}). Leave and join the room again`, false];
+}
+function syncRoomRom() {
+  const meta = state.lobby ? customRom(roomCaps()) : null;
+  if (!meta) { if (state.roomRom) clearTimeout(state.roomRom.timer); state.roomRom = null; return; }
+  const r = state.roomRom;
+  if (r && r.sha === meta.sha) {
+    // A new leader (the lead moved to this player) sends it: the server answers "have" when this room's is there.
+    if (r.bytes && isLeader() && !r.uploaded && r.phase === 'ready') romAsk(r);
+    return;
+  }
+  if (r) clearTimeout(r.timer);
+  state.roomRom = { sha: meta.sha, name: meta.name || 'Custom ROM', size: meta.size || 0, bytes: null, phase: 'load',
+                    error: '', note: '', retry: 0, waiting: false, uploaded: false, timer: 0, asked: 0 };
+  const mine = state.roomRom;
+  romBytes(meta.sha).then((b) => {
+    if (state.roomRom !== mine) return;
+    if (b) { mine.bytes = b; mine.phase = 'ready'; syncY(); }
+    romAsk(mine);
+  }).catch((e) => { console.warn('nhl94: IndexedDB:', e); if (state.roomRom === mine) romAsk(mine); });
+}
+// Ask the server for what this page still needs: to send the ROM (the leader, until this room's upload is
+// in) or to get it (a member without it). Nothing when neither.
+function romAsk(r) {
+  if (state.roomRom !== r || !state.lobby) return;
+  clearTimeout(r.timer);
+  const want = !r.bytes ? 'download' : isLeader() && !r.uploaded ? 'upload' : '';
+  if (!want) { r.phase = 'ready'; renderRoomControl(); return; }
+  r.phase = want === 'upload' ? 'put' : 'get';
+  r.asked = Date.now();
+  const asked = r.asked;
+  send({ op: 'rom_ticket', want });
+  // An older server (unknown_op), the rate limiter or a lost reply: ask again rather than wait forever.
+  r.timer = setTimeout(() => { if (state.roomRom === r && r.asked === asked) romFailed(r, 'noanswer'); }, ROM_ASK_WAIT);
+  renderRoomControl();
+}
+// A failure: try again by itself (with a growing pause) when that may help, else stop with "Try again".
+function romFailed(r, code) {
+  if (state.roomRom !== r) return;
+  clearTimeout(r.timer);
+  r.asked = 0;
+  const [text, again] = romErrorText(code);
+  if (again && ++r.retry <= ROM_RETRIES) {
+    r.note = text;
+    r.timer = setTimeout(() => romAsk(r), Math.min(30000, 2000 * 2 ** Math.min(r.retry - 1, 4)));
+  } else {
+    r.phase = 'error';
+    r.error = text;
+  }
+  renderRoomControl();
+}
+$('rom-retry').onclick = () => {
+  const r = state.roomRom;
+  if (!r) return;
+  r.retry = 0; r.error = ''; r.note = '';
+  romAsk(r);
+};
+async function onRomTicket(m) {
+  const r = state.roomRom;
+  if (!r || !state.lobby || !r.asked) return;
+  clearTimeout(r.timer);
+  r.asked = 0;
+  if (!m.ok) {
+    if (m.error === 'rom_pending' && m.want === 'download') {
+      // The leader's upload isn't in yet: keep asking while the room names this ROM.
+      r.waiting = true;
+      r.timer = setTimeout(() => romAsk(r), 3000);
+      renderRoomControl();
+      return;
+    }
+    if (m.want === 'upload' && m.error === 'not_host') { r.phase = 'ready'; renderRoomControl(); return; }   // not the leader any more
+    romFailed(r, m.error);
+    return;
+  }
+  if (m.sha !== r.sha) return;
+  r.waiting = false;
+  const url = `${HTTP_BASE}${m.path || '/rom'}?t=${encodeURIComponent(m.ticket || '')}`;
+  let res;
+  try {
+    if (m.want === 'upload') {
+      if (!m.have) {
+        res = await fetch(url, { method: 'PUT', body: r.bytes, headers: { 'Content-Type': 'application/octet-stream' } });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok || !j.ok) { romFailed(r, j.error || res.status); return; }
+      }
+      r.uploaded = true;
+    } else {
+      res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok) { const j = await res.json().catch(() => ({})); romFailed(r, j.error || res.status); return; }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (state.roomRom !== r) return;
+      if (await sha256Hex(bytes) !== r.sha) { romFailed(r, 'damaged'); return; }
+      r.bytes = bytes;
+      syncY();
+      // Kept in this browser for next time; the match runs from these bytes either way.
+      keepRom(bytes, r.name, r.sha).then((got) => {
+        if (got.error) console.warn('nhl94: the room’s ROM was not kept:', got.error);
+        else romUi.refresh();
+      }).catch((e) => console.warn('nhl94: the room’s ROM was not kept:', e));
+    }
+  } catch (e) {
+    console.warn('nhl94: ROM transfer:', e);
+    romFailed(r, 'network');
+    return;
+  }
+  if (state.roomRom !== r) return;
+  r.retry = 0; r.note = ''; r.error = '';
+  r.phase = 'ready';
+  // A member who became the leader while downloading: the server answers "have" (nothing moves).
+  if (isLeader() && !r.uploaded) { romAsk(r); return; }
+  renderRoomControl();
+}
+// Why this page can't play the room's ROM yet ('' when it can, or the room plays the original).
+function romProblem() {
+  const r = state.roomRom;
+  if (!r) return '';
+  const lead = isLeader();
+  if (r.phase === 'error') return lead && r.bytes ? `Couldn’t send ${r.name} to the server: ${r.error}. Start needs it there.`
+    : `Couldn’t download ${r.name}: ${r.error}.`;
+  const again = r.note ? ` (${r.note}; trying again…)` : '';
+  if (!r.bytes) {
+    if (r.waiting) return `Waiting for ${leaderName()} to send ${r.name} to the server…${again}`;
+    return `Downloading ${r.name}${r.size ? ` (${sizeText(r.size)})` : ''}…${again}`;
+  }
+  if (lead && !r.uploaded) return `Sending ${r.name} to the server…${again}`;
+  return '';
+}
 
 // ── waiting room ────────────────────────────────────────────────────────────
 // A room's nhl94 caps: mode / format / control, and for Position lock `roles`
@@ -468,6 +712,7 @@ function roomSet() {
 // The roster the room's picks name: the cartridge's own, or the room's pack
 // once loaded (null until then, or when it can't be had).
 function roomRoster() {
+  if (customRom(isLeader() && state.hostCaps ? state.hostCaps : roomCaps())) return null;   // picks need the original's rosters
   const id = ROSTERS[roomSet()].pack;
   if (!id) return state.roster;
   const p = ensurePack(id);
@@ -578,8 +823,15 @@ function showLocalWarn() {
   $('local-warn').hidden = !line;
   $('local-warn').textContent = line;
 }
+// The room's custom ROM gives the 6-button Y a job: the controls show the Y row (keys.js setY).
+function syncY() {
+  const r = state.lobby && state.roomRom;
+  if (r && r.bytes && r.sixY === undefined) r.sixY = sixButtonY(r.bytes);
+  controls.setY(!!(r && r.sixY));
+}
 function renderRoom() {
   const l = state.lobby;
+  syncY();
   if (!l) return;
   const [title] = splitTitle(l.name || $('room-title').textContent);
   if (l.name) $('room-title').textContent = title;
@@ -629,9 +881,13 @@ function renderRoom() {
     : allow ? 'Player picks: any player in the room’s rosters.' : 'Player picks: off (team defaults).';
   // Rosters: the host's setting; the others see which set it is.
   const set = roomSet();
-  $('rosters-sel').closest('label').hidden = !isHost;
+  const cr = customRom(c);
+  $('rosters-sel').closest('label').hidden = !isHost || !!cr;
   $('rosters-sel').value = set;
-  $('rosters-text').textContent = (isHost ? '' : `Rosters: ${ROSTERS[set].name}. `) + rosterProblem();
+  $('rosters-text').textContent = cr ? `Rosters: ${cr.name}’s own.`
+    : (isHost ? '' : `Rosters: ${ROSTERS[set].name}. `) + rosterProblem();
+  $('picks-sel').closest('label').hidden = !isHost || !!cr;
+  if (cr) $('picks-text').textContent = 'Player picks: off (custom ROMs use their own rosters).';
   const tb = $('seats').querySelector('tbody');
   // The table is rebuilt on every change: keep the focus on the same button.
   const focusAct = document.activeElement && tb.contains(document.activeElement) ? document.activeElement.dataset.act : null;
@@ -786,13 +1042,21 @@ function seatButton(label, question, ok, act, text = '') {
 // The server budgets running matches by CPU and memory (lobby_list.capacity,
 // pushed every second): server_max / player_max are the most players a new
 // match could start with now, hosted by the server / by a room's leader.
+// server_max_rom: the same for a custom ROM room (its server authority costs more).
 // Waiting rooms cost nothing; only Start is checked, so these are live hints.
-const capMax = (kind) => {
+const capMax = (kind, rom = false) => {
   const c = state.capacity;
   if (!c) return 99;
-  return Math.min(12, kind === 'server' ? (state.serverHost ? c.server_max : 0) : c.player_max);
+  if (kind !== 'server') return Math.min(12, c.player_max);
+  if (!state.serverHost) return 0;
+  return Math.min(12, rom && c.server_max_rom !== undefined ? c.server_max_rom : c.server_max);
 };
-const fits = (kind, n) => capMax(kind) >= Math.max(2, n);
+const fits = (kind, n, rom = false) => capMax(kind, rom) >= Math.max(2, n);
+// Why the server can't host more: for a custom ROM room, the custom-ROM reason.
+const serverWhy = (rom) => {
+  const c = state.capacity || {};
+  return rom && c.server_max_rom !== undefined ? c.server_why_rom : c.server_why;
+};
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 function renderServerStatus() {
   const c = state.capacity;
@@ -815,7 +1079,7 @@ function renderHostStatus() {
   if (!state.serverHost || !state.capacity) { el.textContent = ''; return; }
   const n = Number(f.seats.value) || MODES[wireMode(f)].seats;
   let t = '';
-  if (f.host.value === 'server' && !fits('server', n)) {
+  if (f.host.value === 'server' && !fits('server', n, !!createRom())) {
     t = 'The server is busy right now. You can still create the room: at Start it hosts the match if it has space '
       + 'by then, otherwise you can host it from your browser or wait.';
   } else if (f.host.value !== 'server' && !fits('player', n)) {
@@ -843,7 +1107,7 @@ function renderRoomControl() {
   $('room-format').textContent = [
     modeTitle(c.mode), c.control === 'lock' ? 'one position each' : c.control === 'classic4' ? 'two per team, CPU fills empty seats' : 'each player runs a team',
     smoothOn(c) ? 'smooth speed' : 'original speed',
-    `${ROSTERS[rosterSet(c)].name} rosters`,
+    customRom(c) ? `custom ROM: ${customRom(c).name}` : `${ROSTERS[rosterSet(c)].name} rosters`,
     srv ? 'hosted by the server' : `hosted by ${isHost ? 'your' : `${leaderName()}’s`} browser`,
   ].join(' · ');
   // Seats are the scarce thing: local players take one each.
@@ -861,7 +1125,7 @@ function renderRoomControl() {
       + `or ${isHost ? 'your' : 'their'} connection drops, the match ends for everyone.`;
   let busy = '', startable = true;
   if (state.capacity && !l.playing) {
-    if (srv && !fits('server', n)) {
+    if (srv && !fits('server', n, !!customRom(c))) {
       if (fits('player', n)) {
         busy = isHost ? 'The server is busy: at Start you can host from your browser instead, or wait.'
           : 'The server is busy: the leader can wait or host from their browser.';
@@ -880,6 +1144,12 @@ function renderRoomControl() {
     if (isHost) startable = false;
     busy = busy || packErr;
   }
+  // A custom ROM room: this browser needs the ROM (a member) or has to have sent it (the leader).
+  const romErr = romProblem();
+  if (romErr && !l.playing) {
+    if (isHost) startable = false;
+    busy = romErr + (busy ? ` ${busy}` : '');
+  }
   $('host-note').textContent = note;
   renderP2p(isHost);
   renderLead(isHost);
@@ -890,12 +1160,14 @@ function renderRoomControl() {
   $('ready').hidden = isHost;
   $('ready').setAttribute('aria-pressed', String(!!(me && me.ready)));
   $('ready').textContent = me && me.ready ? '✓ Ready' : 'I’m ready';
+  $('ready').disabled = !!romErr && !(me && me.ready);
+  $('rom-retry').hidden = !(state.roomRom && state.roomRom.phase === 'error') || !!l.playing;
   $('start').hidden = !isHost;
   $('start').disabled = !(others.length >= 1 && waiting === 0 && startable);
   // Only this computer in the room: a match needs a second one, so the leader may play it offline.
   const alone = isHost && !l.playing && computers().length === 1;
   $('play-here').hidden = !alone;   // the room note beside it says what it does
-  $('play-here').disabled = !!rosterProblem();
+  $('play-here').disabled = !!rosterProblem() || !!(state.roomRom && !state.roomRom.bytes);
   const err = state.roomError && state.roomError.until > Date.now() ? state.roomError.text : '';
   const el = $('room-note');
   el.className = `hint ${err ? 'err' : busy ? 'warn' : ''}`;
@@ -1114,6 +1386,7 @@ for (const type of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstar
 // Called on every room change: the host folds everything into the caps, a
 // guest makes sure the host has its picks.
 function syncRoom() {
+  syncRoomRom();
   syncDirect();
   const l = state.lobby;
   if (!l || state.launched || roomCaps().control !== 'lock') return;
@@ -1289,8 +1562,9 @@ $('start').onclick = () => {
   const l = state.lobby;
   if (!l) return;
   const caps = l.match_caps || {};
-  if (serverHosted() && !fits('server', computers().length + (l.spectator_count || 0))) {
-    openHostDialog(state.capacity && state.capacity.server_why);
+  const rom = !!customRom(roomCaps());
+  if (serverHosted() && !fits('server', computers().length + (l.spectator_count || 0), rom)) {
+    openHostDialog(serverWhy(rom));
     return;
   }
   // The server checks again and answers server_host_busy if it has filled up meanwhile.
@@ -1312,6 +1586,9 @@ function playHere() {
   const people = myPeople().map((seat, person) => ({ name: slots[seat].display_name, seat, picks: myPicks(person) }));
   try {
     sessionStorage.setItem(HAND_KEY, JSON.stringify(handoverOf(c, seatCount(), effLead(), people, validPick)));
+    // Practice runs the room's cartridge: a custom ROM is in this browser's library by now.
+    const cr = customRom(c);
+    localStorage.setItem('nhl94.practice.cart', cr ? cr.sha : '');
   } catch (e) {
     notice('This browser won’t pass the room’s settings on to Practice. Open Practice and set the same teams there.');
     return;
@@ -1364,6 +1641,7 @@ function showLobby() {
   $('lobby-view').insertBefore($('display-opts'), $('create-dlg'));
   $('lobby-view').hidden = false;
   $('room-view').hidden = true;
+  syncY();
   $('game-view').hidden = true;
   document.title = "NHL '94 Online";
 }
@@ -1430,6 +1708,14 @@ function onTicket(t) {
     env.GENESIS_LOCAL_PADS = dv.pads;
     state.people = dv.people;
   }
+  // A custom ROM room: this computer runs the room's ROM (checked by SHA-256 when it was kept).
+  const meta = customRom(normCaps(state.launch.match_caps && state.launch.match_caps.nhl94));
+  if (meta && !(state.roomRom && state.roomRom.sha === meta.sha && state.roomRom.bytes)) {
+    state.roomError = { text: `Can’t join the match: ${meta.name || 'the room’s ROM'} hasn’t finished downloading. Try again when it has.`, until: Date.now() + 30000 };
+    renderRoomControl();
+    return;
+  }
+  state.launchRom = meta ? state.roomRom.bytes : state.rom;
   state.launched = true;
   // The room's rosters: a pack set's file goes into the game's file system.
   const id = ROSTERS[rosterSet(normCaps(state.launch.match_caps && state.launch.match_caps.nhl94))].pack;
@@ -1451,7 +1737,7 @@ function startGame(env, prepare, directBoot) {
   $('game-status').textContent = 'Loading the game…';
   initGameChat();
   launchGame({
-    page: 'online', env, rom: state.rom, prepare, people: state.people, direct: directBoot,
+    page: 'online', env, rom: state.launchRom || state.rom, prepare, people: state.people, direct: directBoot,
     // 'auto': keep ticking while the tab is hidden (runner/web_host.js); a
     // stopped peer would stall the whole match.
     pacer: 'auto',
@@ -1546,9 +1832,10 @@ $('name').addEventListener('change', () => {
 connect();
 
 initHeader('lobby');
-initRom($('rom'), (r) => {
+const romUi = initRom($('rom'), (r) => {
   state.rom = r.bytes; state.roster = r.roster; state.romFp = r.fp;
-  $('open-create').disabled = !state.rom;
+  state.library = r.library || [];
+  $('open-create').disabled = !state.rom && !(state.customRoms && state.library.length);
   $('rooms-gate').hidden = !!state.rom;
   renderRooms();
   followInvite();
@@ -1558,5 +1845,5 @@ initRom($('rom'), (r) => {
 // launch. Motion (game.js) is this browser's display setting, shared with practice.
 // Who plays with what, for a local player at this computer, is on its cards (setPeople in the room);
 // the "add local player" box (#local-box) is the top of the same panel.
-const controls = initPlayers($('controls'), { head: $('local-box'), onChange: () => showLocalWarn() });
+const controls = initPlayers($('controls'), { head: $('local-box'), online: true, onChange: () => showLocalWarn() });
 initMotion($('motion-row'));

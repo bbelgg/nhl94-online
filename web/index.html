@@ -16,6 +16,11 @@
       with everyone on their own position. No install, no sign-up.</p>
     <details class="hint" id="whats-new"><summary>What’s new</summary>
       <ul>
+        <li><strong>Y for goalie control.</strong> Custom ROMs that use a 6-button pad’s Y to take control of
+          your goalie (NHL 11, the 2024 and 2025 AC editions, NHL 2026) now show a Y button in the controls.</li>
+        <li><strong>Custom ROMs (hacks).</strong> Import an NHL ’94 hack ROM under step 1, then choose it under
+          “ROM” when you create a room. Friends who join get the ROM from the room, without needing it
+          themselves. Practice can play it too.</li>
         <li><strong>Up to four people on one computer.</strong> In any room with more than two seats, use
           “Add local player” to seat more people at your computer (up to three), each on a gamepad or the keyboard.
           In Classic they can sit on either team; in 4 vs 4 and 6 vs 6 each has a position of their own, and two or
@@ -61,7 +66,7 @@
       <h2><span class="num">3</span> Rooms</h2>
       <button id="open-create">Create room</button>
     </div>
-    <p id="rooms-gate" class="hint">Add your game file first (step 1) to create or join a room.</p>
+    <p id="rooms-gate" class="hint">Add your game file (step 1) to play the original game. Rooms marked “custom ROM” can be joined without it.</p>
     <p id="server-status" class="hint"></p>
     <table id="rooms"><thead><tr><th>Room</th><th>Mode</th><th>Players</th><th></th></tr></thead><tbody></tbody></table>
     <p id="rooms-empty" class="hint">No rooms yet. Create one and send your friend the link.</p>
@@ -82,6 +87,9 @@
     <form method="dialog" id="create-form">
       <h2>Create room</h2>
       <label>Name <input name="title" maxlength="40" required></label>
+      <label id="cart-row" hidden>ROM
+        <select name="cart" aria-describedby="cart-help"></select></label>
+      <p id="cart-help" class="hint" hidden></p>
       <label>Mode
         <select name="mode">
           <option value="classic" selected>Classic – you run the whole team</option>
@@ -94,7 +102,7 @@
           <option value="2">2 – a closed 1 vs 1</option>
         </select></label>
       <p id="mode-help" class="hint"></p>
-      <label>Rosters <select name="rosters"></select></label>
+      <label id="create-rosters-row">Rosters <select name="rosters"></select></label>
       <label>Password (optional) <input name="password" maxlength="32" autocomplete="off"></label>
       <details id="more-options"><summary>More options</summary>
         <div class="options">
@@ -148,6 +156,7 @@
       <button id="start" hidden disabled>Start match</button>
       <button id="play-here" type="button" hidden>Play on this computer</button>
       <p id="room-note" class="hint" role="status"></p>
+      <button id="rom-retry" type="button" class="secondary" hidden>Try again</button>
     </div>
     <div id="lead-box" class="row" hidden><span id="lead-text"></span><span id="lead-btns" class="btns"></span></div>
     <table id="seats"><thead><tr><th>Seat</th><th>Position</th><th>Player</th><th class="lockcol">Plays as</th><th>Ready</th><th></th></tr></thead><tbody></tbody></table>

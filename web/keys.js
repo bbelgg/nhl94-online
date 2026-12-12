@@ -19,7 +19,15 @@
 export const BUTTONS = [
   ['Up', 'Up'], ['Down', 'Down'], ['Left', 'Left'], ['Right', 'Right'],
   ['A', 'A (flip pass / hook)'], ['B', 'B (pass / poke check)'], ['C', 'C (shoot / body check)'], ['Start', 'Start'],
+  ['Y', 'Y (take control of your goalie)'],
 ];
+// Y: the 6-button pad's Y. Only a few hacks give it a job (NHL 11, the 2024 and 2025 AC editions,
+// NHL 2026: game/nhl94_seats.c six_y_detect, rom_profile.js sixButtonY): goalie control at once.
+// Its row shows only for those cartridges (initPlayers setY); X, Z and Mode have no job.
+const Y_HELP = 'This custom ROM uses the Y button of a 6-button pad: press Y to take control of your goalie right away.';
+const Y_HELP_ONLINE = ' Online, only the first person at a computer can use Y.';
+// Keys Y takes when its own (S) has another job, in this order.
+const Y_SPARE_KEYS = ['KeyD', 'KeyA', 'KeyV', 'KeyB', 'KeyQ', 'KeyW', 'KeyE'];
 // The view hotkeys: not controller buttons, never sent to the other players.
 export const HOTKEYS = [
   ['Camera', 'Camera follows you or the puck'], ['Zoom', 'Zoom: 1x, 1.25x, 1.5x, 2x'],
@@ -28,12 +36,13 @@ const ALL = [...BUTTONS, ...HOTKEYS].map(([b]) => b);
 // The game's defaults (runner/input_map.c input_map_init_defaults, game/nhl94_view.c).
 export const DEFAULT_KEYS = {
   Up: 'ArrowUp', Down: 'ArrowDown', Left: 'ArrowLeft', Right: 'ArrowRight',
-  A: 'KeyZ', B: 'KeyX', C: 'KeyC', Start: 'Enter', Camera: 'KeyG', Zoom: 'KeyF',
+  A: 'KeyZ', B: 'KeyX', C: 'KeyC', Start: 'Enter', Y: 'KeyS', Camera: 'KeyG', Zoom: 'KeyF',
 };
 
 // Player 2's keys: the engine's own P2 set (runner/input_map.c).
 export const DEFAULT_KEYS2 = {
   Up: 'KeyI', Down: 'KeyK', Left: 'KeyJ', Right: 'KeyL', A: 'KeyN', B: 'KeyM', C: 'Comma', Start: 'ShiftRight',
+  Y: 'Period',
 };
 const BUTTONS2 = BUTTONS.map(([b]) => b);
 export const PEOPLE_MAX = 4;
@@ -81,13 +90,26 @@ const STORE = 'nhl94.keys';
 export function loadKeys() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(STORE) || '{}') || {}; } catch (e) { saved = {}; }
-  const out = { ...DEFAULT_KEYS };
-  for (const b of ALL) if (SCANCODE[saved[b]] && !RESERVED[saved[b]]) out[b] = saved[b];
-  // One key, one job: a key saved twice (an older page let F or G be a
-  // button) goes back to its default on the later row.
-  const seen = new Set();
-  for (const b of ALL) { if (seen.has(out[b])) out[b] = DEFAULT_KEYS[b]; seen.add(out[b]); }
-  return out;
+  const ok = (k) => k === 'none' || (SCANCODE[k] && !RESERVED[k]);
+  // One key, one job. The saved rows come first: a key saved twice (an older page let F or G
+  // be a button) keeps its first row. Then the rows with nothing saved (Y, new since) take
+  // their default if it is free, else a free spare (Y), else none -- so a new row never takes
+  // a key somebody chose. Y also leaves player 2's saved keys alone.
+  const out = {}, seen = new Set();
+  for (const b of ALL) {
+    const k = saved[b];
+    if (!ok(k) || (k !== 'none' && seen.has(k))) continue;
+    out[b] = k;
+    if (k !== 'none') seen.add(k);
+  }
+  const p2 = new Set(Object.values(readJson(STORE2)));
+  for (const b of ALL) {
+    if (b in out) continue;
+    const free = (k) => !seen.has(k) && !(b === 'Y' && p2.has(k));
+    out[b] = [DEFAULT_KEYS[b], ...(b === 'Y' ? Y_SPARE_KEYS : [])].find(free) || 'none';
+    if (out[b] !== 'none') seen.add(out[b]);
+  }
+  return Object.fromEntries(ALL.map((x) => [x, out[x]]));
 }
 function saveKeys(keys) { localStorage.setItem(STORE, JSON.stringify(keys)); }
 export const isDefault = (keys) => ALL.every((b) => keys[b] === DEFAULT_KEYS[b]);
@@ -146,7 +168,11 @@ export function setIniKeys(lines, section, values, keep = () => true) {
 // keys: that person's key set (null = no keys), pad: their gamepad buttons.
 // Without it: one person, player 1 on keyboard and gamepad. The people who are
 // not playing get device 0, since settings.ini persists between games.
-export function writeKeysIni(FS, people = null) {
+// sixY: the cartridge gives the 6-button Y a job (rom_profile.js sixButtonY): the people's pads
+// read Y as an extra (pad_type 2: still 3-button on the console's port, so the hack's own reader
+// never sees it and only the game's glue applies it, the same in every mode; runner/input_map.h).
+// X, Z and Mode stay unbound. On every other cartridge the pads are plain 3-button (pad_type 0).
+export function writeKeysIni(FS, people = null, { sixY = false } = {}) {
   const path = '/persist/settings.ini';
   let lines = [];
   try { lines = FS.readFile(path, { encoding: 'utf8' }).split('\n'); } catch (e) { lines = []; }
@@ -156,12 +182,16 @@ export function writeKeysIni(FS, people = null) {
     const p = people[i];
     setIniKeys(lines, `input.p${i + 1}`, p ? [
       ['device', String(p.device)],
+      ['pad_type', sixY ? '2' : '0'],
       ...BUTTONS.map(([b]) => [`key.${b}`, String((p.keys && SCANCODE[p.keys[b]]) || 0)]),
-      ...BUTTONS.map(([b]) => [`pad.${b}`, p.pad[b]]),
-    ] : [['device', '0']]);
+      ...BUTTONS.map(([b]) => [`pad.${b}`, p.pad[b] || 'none']),
+      ...['X', 'Z', 'Mode'].flatMap((b) => [[`key.${b}`, '0'], [`pad.${b}`, 'none']]),
+    ] : [['device', '0'], ['pad_type', '0']]);
   }
   // The pad buttons the game reads from the people who use a gamepad.
-  const used = new Set(people.filter((p) => p.device & 2).flatMap((p) => BUTTONS.map(([b]) => p.pad[b])));
+  // Y counts only where the game reads it (sixY).
+  const used = new Set(people.filter((p) => p.device & 2)
+    .flatMap((p) => BUTTONS.filter(([b]) => sixY || b !== 'Y').map(([b]) => p.pad[b])));
   // The shoulders are the practice game's quicksave (LB) and quickload (RB):
   // a shoulder that is now a game button loses its state shortcut, and gets it
   // back once it is free again (a shortcut set elsewhere is left alone).
@@ -179,8 +209,8 @@ export function writeKeysIni(FS, people = null) {
   let clines = [];
   try { clines = FS.readFile(cpath, { encoding: 'utf8' }).split('\n'); } catch (e) { clines = []; }
   setIniKeys(clines, 'control', [
-    ['camera_key', String(SCANCODE[keys.Camera])], ['camera_pad', hotPad('Camera')],
-    ['zoom_key', String(SCANCODE[keys.Zoom])], ['zoom_pad', hotPad('Zoom')],
+    ['camera_key', String(SCANCODE[keys.Camera] || 0)], ['camera_pad', hotPad('Camera')],
+    ['zoom_key', String(SCANCODE[keys.Zoom] || 0)], ['zoom_pad', hotPad('Zoom')],
   ]);
   FS.writeFile(cpath, clines.join('\n').replace(/\n*$/, '\n'));
 }
@@ -191,7 +221,7 @@ const SDL_BACK = 4, SDL_GUIDE = 5, SDL_LS = 7, SDL_RS = 8, SDL_LB = 9, SDL_RB = 
 // The game's defaults (runner/input_map.c input_map_init_defaults).
 export const DEFAULT_PAD = {
   Up: 'button:11', Down: 'button:12', Left: 'button:13', Right: 'button:14',
-  A: 'button:1', B: 'button:0', C: 'button:2', Start: 'button:6',
+  A: 'button:1', B: 'button:0', C: 'button:2', Start: 'button:6', Y: 'button:3',
   Camera: `button:${SDL_LS}`, Zoom: `button:${SDL_RS}`,
 };
 // Browser Gamepad button index -> the game's binding (SDL's browser mapping,
@@ -249,12 +279,22 @@ const PAD_RESERVED = { [`button:${SDL_GUIDE}`]: 'belongs to the system' };
 // has the camera / zoom hotkeys.
 const PAD_STORES = ['nhl94.pad', 'nhl94.pad.p2', 'nhl94.pad.p3', 'nhl94.pad.p4'];
 const padNames = (i) => (i === 0 ? ALL : BUTTONS2);
+// The saved buttons first (a button saved twice keeps its first row), then the rows with
+// nothing saved (Y, new since) take their default only if it is free, else none.
 function padFromSaved(saved, names) {
-  const out = {};
-  for (const b of names) out[b] = PAD_NAMES[saved[b]] && !PAD_RESERVED[saved[b]] ? saved[b] : DEFAULT_PAD[b];
-  const seen = new Set();
-  for (const b of names) { if (out[b] !== 'none' && seen.has(out[b])) out[b] = 'none'; seen.add(out[b]); }
-  return out;
+  const out = {}, seen = new Set();
+  for (const b of names) {
+    const v = saved[b];
+    if (!PAD_NAMES[v] || PAD_RESERVED[v] || (v !== 'none' && seen.has(v))) continue;
+    out[b] = v;
+    seen.add(v);
+  }
+  for (const b of names) {
+    if (b in out) continue;
+    out[b] = seen.has(DEFAULT_PAD[b]) ? 'none' : DEFAULT_PAD[b];
+    seen.add(out[b]);
+  }
+  return Object.fromEntries(names.map((x) => [x, out[x]]));
 }
 const readJson = (store) => {
   try { return JSON.parse(localStorage.getItem(store) || '{}') || {}; } catch (e) { return {}; }
@@ -349,8 +389,13 @@ export function noControllerLine(names, missing, lock) {
   return `${none.join(' and ')} ${none.length > 1 ? 'have' : 'has'} no controller — `
     + (lock ? (none.length > 1 ? 'the CPU plays those positions.' : 'the CPU plays that position.') : 'the game starts without them.');
 }
-export function initPlayers(root, { names: first = ['Player 1'], onChange = () => {}, extras = [], head = null } = {}) {
+export function initPlayers(root, { names: first = ['Player 1'], onChange = () => {}, extras = [], head = null, online = false } = {}) {
   let n = 1;
+  // The cartridge gives Y a job (setY): its row shows -- online on the first person's card only,
+  // as the 2nd-4th person at a computer send no Y (online: the lobby page).
+  let yOn = false;
+  const yShown = (i) => yOn && !(online && i > 0);
+  const shownButtons = (i) => BUTTONS.filter(([b]) => b !== 'Y' || yShown(i));
   let names = [];
   let infos = [];   // per person: { sub, lobby, action }
   let rich = false;
@@ -482,8 +527,10 @@ export function initPlayers(root, { names: first = ['Player 1'], onChange = () =
       + 'Delete leaves it without a button). With one person the keyboard and the gamepad work at the same time, so anything '
       + 'your gamepad has no button for stays on its key. The left stick always moves too. Controls stay in this '
       + 'browser and apply from the next game you start.'));
+  const yHelp = el('p', 'hint y-help', Y_HELP + (online ? Y_HELP_ONLINE : ''));
+  yHelp.hidden = true;
   const content = el('div', 'controls-body');
-  content.append(...(head ? [head] : []), joinBox, colourNote, grid, rawBox, helpBox);
+  content.append(...(head ? [head] : []), joinBox, colourNote, yHelp, grid, rawBox, helpBox);
   root.replaceChildren(summary, content);
 
   function makeCard(i) {
@@ -537,7 +584,11 @@ export function initPlayers(root, { names: first = ['Player 1'], onChange = () =
     c.setupBtn = el('button', 'link pad-setup', 'Set up gamepad');
     c.setupBtn.type = 'button';
     c.setupBtn.title = 'Press A, B, C, Start and Up on your gamepad, one after the other';
-    c.setupBtn.addEventListener('click', () => { setup = SETUP.slice(1); start({ person: i, kind: 'pad', button: SETUP[0] }); });
+    c.setupBtn.addEventListener('click', () => {
+      setupSeq = ['A', 'B', 'C', 'Start', ...(yShown(i) ? ['Y'] : []), 'Up'];
+      setup = setupSeq.slice(1);
+      start({ person: i, kind: 'pad', button: setupSeq[0] });
+    });
     c.live = el('p', 'pad-live');
     c.live.setAttribute('aria-hidden', 'true');   // a test for the eyes: not read out on every press
     // The buttons: a table, folded away for several people (a card then stays short).
@@ -630,7 +681,7 @@ export function initPlayers(root, { names: first = ['Player 1'], onChange = () =
     const head = el('tr');
     for (const h of ['Button', showKeys && 'Keyboard', showPad && 'Gamepad']) if (h) head.append(el('th', null, h));
     c.head.replaceChildren(head);
-    c.body.replaceChildren(...BUTTONS.map(row));
+    c.body.replaceChildren(...shownButtons(i).map(row));
     // Player 1's view hotkeys (changeable), then the keys the game uses itself, in the same columns.
     const ghead = el('tr');
     const gth = el('th', null, 'In the game (only on your screen)');
@@ -814,13 +865,13 @@ export function initPlayers(root, { names: first = ['Player 1'], onChange = () =
   // "Set up gamepad": the game buttons one after the other, then Up, which
   // shows whether the game can read the d-pad (as the left stick, buttons or
   // the right stick) and, if it is buttons, goes on with Down, Left, Right.
-  const SETUP = ['A', 'B', 'C', 'Start', 'Up'];
+  let setupSeq = ['A', 'B', 'C', 'Start', 'Up'];   // the game buttons (Y when shown), then Up
   const DIRS = ['Up', 'Down', 'Left', 'Right'];
   const setupPrompt = (b) => {
     if (DIRS.includes(b) && b !== 'Up') return `Set-up: press ${b} on the d-pad (Esc stops).`;
     if (b === 'Up') return 'Set-up: press Up on the d-pad. If nothing happens, this browser cannot read your'
       + ' d-pad: use the left stick or the arrow keys (Esc stops).';
-    return `Set-up: press ${b} on your gamepad (${SETUP.indexOf(b) + 1} of 4, Esc stops).`;
+    return `Set-up: press ${b} on your gamepad (${setupSeq.indexOf(b) + 1} of ${setupSeq.length - 1}, Esc stops).`;
   };
   function nextSetup(person) {
     if (!setup) return;
@@ -976,7 +1027,7 @@ export function initPlayers(root, { names: first = ['Player 1'], onChange = () =
       }
       for (let i = 0; i < n; i++) {
         const c = cards[i], gs = padsFor(i, r);
-        const held = BUTTONS.map(([b]) => b).filter((b) => gs.some((g) => padHeld(g, padB[i][b]) || (STICK[b] && STICK[b](g))));
+        const held = shownButtons(i).map(([b]) => b).filter((b) => gs.some((g) => padHeld(g, padB[i][b]) || (STICK[b] && STICK[b](g))));
         // (the left stick always moves too, like in the game)
         for (const [b, tr] of c.rows) tr.classList.toggle('held', gs.some((g) => padHeld(g, padB[i][b]) || (STICK[b] && STICK[b](g))));
         const text = held.length ? `Pressing: ${held.join(', ')}` : 'Press a button to test this gamepad.';
@@ -1011,6 +1062,13 @@ export function initPlayers(root, { names: first = ['Player 1'], onChange = () =
   if (root.open) poll();
   return {
     setPeople,
+    // The cartridge to be played gives the 6-button Y a job (rom_profile.js sixButtonY).
+    setY(on) {
+      if (!!on === yOn) return;
+      yOn = !!on;
+      yHelp.hidden = !yOn;
+      render();
+    },
     launch() {
       const r = assign(), pads = sortedPads();
       adopt(r);

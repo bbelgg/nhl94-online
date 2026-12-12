@@ -156,6 +156,7 @@ add_executable(NHL94Recomp
     ${NHL94_GEN}
     "${NHL94_GEN_CYCLES}"
     "${GAME_DIR}/nhl94_spec.c"
+    "${GAME_DIR}/nhl94_hooks.c"
     "${GAME_DIR}/nhl94_view.c"
     "${GAME_DIR}/nhl94_seats.c"
     "${GAME_DIR}/nhl94_format.c"

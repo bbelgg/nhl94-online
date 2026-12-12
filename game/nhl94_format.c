@@ -62,6 +62,7 @@
  *                           (NHL94_FMT_TESTPEN), so rollback replays agree.
  */
 #include "nhl94_format.h"
+#include "nhl94_hooks.h"
 #include "nhl94_ram.h"
 #include "nhl94_seats.h"
 
@@ -101,7 +102,17 @@ int nhl94_format_local(void)
     return s_launcher;
 }
 
-int nhl94_format_effective(void) { return s_adopted ? s_adopted : nhl94_format_local(); }
+int nhl94_format_effective(void)
+{
+    int f = s_adopted ? s_adopted : nhl94_format_local();
+    /* 4v4 needs its hook contracts (nhl94_hooks.c); without them the game is 6v6. */
+    if (f == NHL94_FORMAT_4V4 && !nhl94_feature_ok(NHL94_F_FMT4V4)) {
+        static int warned;
+        if (!warned) { warned = 1; fprintf(stderr, "nhl94_format: 4v4 off: %s\n", nhl94_feature_reason(NHL94_F_FMT4V4)); }
+        return NHL94_FORMAT_6V6;
+    }
+    return f;
+}
 
 void nhl94_format_set_launcher(int fmt) { if (fmt) s_launcher = fmt; }
 

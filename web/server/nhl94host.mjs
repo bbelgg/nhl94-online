@@ -14,7 +14,12 @@
 // child process would outlive.
 //
 // The cartridge image is the server operator's own copy, read from a local
-// path and never served. The players' browsers use their own.
+// path and never served. The players' browsers use their own. A room on a
+// custom ROM (caps nhl94.rom.sha, docs/CUSTOM_ROMS_PLAN.md) gets the image its
+// leader uploaded (the lobby copies it into the room's scratch directory) instead:
+// run only inside the lobby's sandbox (node --permission: reads its own files,
+// writes only the scratch directory), only when its SHA-256 is the one the room
+// names, and the game itself decides whether it runs it.
 //
 // Files: nhl94srv.js + nhl94srv.wasm beside this script (or NHL94_HOST_GAME_DIR),
 // launch_env.js beside it or one directory up (the repo's web/). A room on a
@@ -26,6 +31,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // A room's match never runs longer than this: the lobby kills the process when
@@ -54,8 +60,18 @@ if (!launch.server_host) die('the room is not server-hosted');
 
 const { launchEnv, romProblem, normCaps, ROSTERS, rosterSet, rosterPackFile, rosterPackImage } = await loadLaunchEnv();
 const image = readFileSync(rom);
-const bad = romProblem(image);
-if (bad) die(`${rom} is not the NHL Hockey '94 cartridge image: ${bad}`);
+const named = launch.match_caps && launch.match_caps.nhl94 && launch.match_caps.nhl94.rom;
+const customSha = named && typeof named === 'object' && typeof named.sha === 'string' ? named.sha : '';
+if (customSha && !/^[0-9a-f]{64}$/.test(customSha)) die('the room names a custom ROM with a malformed SHA-256');
+// A custom ROM is code a player chose: run it only inside the lobby's sandbox (Node's permission model).
+if (customSha && !process.permission) die('a custom ROM room needs the sandbox (the lobby runs node --permission)');
+if (customSha) {
+  const sha = createHash('sha256').update(image).digest('hex');
+  if (sha !== customSha) die(`${rom} is not the room's custom ROM (SHA-256 ${sha}, the room names ${customSha})`);
+} else {
+  const bad = romProblem(image);
+  if (bad) die(`${rom} is not the NHL Hockey '94 cartridge image: ${bad}`);
+}
 
 const gameDir = process.env.NHL94_HOST_GAME_DIR || HERE;
 const game = join(gameDir, 'nhl94srv.js');
@@ -84,17 +100,20 @@ env.SDL_AUDIODRIVER = 'dummy';
 // different view while agreeing on it.
 env.NHL94_VIEW = 'off';
 env.GENESIS_NO_DRAW = '1';
-// Settings, SRAM and evidence files go to a scratch dir that dies with the room.
-const userDir = mkdtempSync(join(tmpdir(), 'nhl94host-'));
+// Settings, SRAM and evidence files go to a scratch dir that dies with the room: the
+// lobby's (NHL94_HOST_SCRATCH, the only place a sandboxed authority may write; the lobby
+// removes it), or one of our own.
+const ownDir = !process.env.NHL94_HOST_SCRATCH;
+const userDir = ownDir ? mkdtempSync(join(tmpdir(), 'nhl94host-')) : process.env.NHL94_HOST_SCRATCH;
 env.GENESIS_USER_DIR = userDir;
-const cleanup = () => { try { rmSync(userDir, { recursive: true, force: true }); } catch {} };
+const cleanup = () => { if (ownDir) try { rmSync(userDir, { recursive: true, force: true }); } catch {} };
 process.on('exit', cleanup);
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { log('stopping on', sig); process.exit(0); });
 
 const seats = (launch.slots || []).filter((s) => s && s.player_id).length;
 log(`room ${lobbyId} session ${sessionId}: ${seats} human seat(s) of ${launch.max_slots}, `
   + `wire slots ${env.GENESIS_NET_SLOTS}, ports ${env.GENESIS_NET_SLOT_PORTS}, format ${env.NHL94_FORMAT}, seats ${env.NHL94_SEATS}, `
-  + `rosters ${rosters}`);
+  + `rosters ${rosters}${customSha ? `, custom ROM ${customSha.slice(0, 12)}` : ''}`);
 
 setTimeout(() => { log(`stopping: the match ran ${MAX_HOURS} h`); process.exit(0); }, MAX_HOURS * 3600e3).unref();
 

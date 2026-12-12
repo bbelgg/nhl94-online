@@ -41,6 +41,7 @@
  *   NHL94_BUILDS_TRACE=1   log every seat object's rating bytes when they change
  */
 #include "nhl94_builds.h"
+#include "nhl94_hooks.h"
 #include "nhl94_roster_table.h"
 /* The picker's table: a roster pack's when one is active (nhl94_roster_sets.c),
  * else the cartridge's (runtime web builds fill it from the ROM on first use). */
@@ -68,7 +69,7 @@
 
 /* ---- guest RAM block (the unused stack bottom; NHL94_SEATREQ..FMT end at
  * $FFDFE4, the deepest stack seen in play is $FFFEC9) ---- */
-#define BLD            0xFFE000u
+#define BLD            NHL94_PRIV_AT(0xFFE000u)
 #define BLD_MAGIC      0xB1D0u
 #define BLD_ROLEMAP    (BLD + 0x02)     /* u8[2][8]  seat+1 by [side][role], 0 none */
 #define BLD_SLOTMAP    (BLD + 0x12)     /* u8[2][26] seat+1 by [side][pnum]: banner names */
@@ -169,10 +170,18 @@ static int table_ok(void)
     /* The pre-boot launcher (the waiting room) runs before the cartridge is mapped: nothing to compare
      * with. The launcher has verified the ROM's CRC32 (GameSpec.expected_rom_crc32) and gen_roster.py
      * generated the table from a ROM of that CRC, so the table is right; the walk below runs in game. */
-    if (rom_team_base(0) == 0) return 1;
+    if (rom_team_base(0) == 0) {
+        /* Not mapped yet: every byte is still zero (the reset vector too). A mapped cartridge with no
+         * team table at $30E (a hack that moved it) is no match. */
+        int mapped = glue_peek32(4) != 0;
+        return mapped ? (s_table_ok = 0) : 1;
+    }
     int ok = 1;
     for (int t = 0; t < NHL_NTEAMS && ok; t++) {
         uint32_t base = rom_team_base(t);
+        /* An empty team (the web build's runtime table, cleared when the ROM's rosters are not the
+         * ones it was made for) or a roster outside the original's map (an expanded ROM) is no match. */
+        if (NHL_TEAMS()[t].count == 0 || !nhl94_rs_team_base_ok(base)) { ok = 0; break; }
         for (int s = 0; s < NHL_TEAMS()[t].count && ok; s++) {
             const NhlRosterPlayer *p = &NHL_PLAYERS()[pidx(t, s)];
             unsigned total = 0;
@@ -189,6 +198,8 @@ static int table_ok(void)
     if (!ok) fprintf(stderr, "nhl94_builds: the roster table does not match this ROM -- build picker disabled\n");
     return ok;
 }
+
+int nhl94_builds_roster_matches(void) { return table_ok(); }
 
 /* ---- name search ---- */
 static int ci_eq(const char *a, const char *b)
@@ -539,7 +550,12 @@ static int session_adopted(void)
 #endif
 }
 
-static int effective_on(void) { return session_adopted() ? s_ad_on : nhl94_builds_enabled(); }
+static int effective_on(void)
+{
+    /* builds need their hook contracts and Position lock (nhl94_hooks.c) */
+    if (!nhl94_feature_ok(NHL94_F_BUILDS)) return 0;
+    return session_adopted() ? s_ad_on : nhl94_builds_enabled();
+}
 
 static int effective_token(int seat, int team, int role)
 {

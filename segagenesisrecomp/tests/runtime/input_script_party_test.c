@@ -17,8 +17,10 @@ int main(int argc,char **argv)
     CHECK(input_script_player_mask(4)==64 && input_script_player_mask(5)==128);
     CHECK(!input_script_player_mask(-1) && !input_script_player_mask(6));
     CHECK(input_script_player_used(5));
+    CHECK(input_script_player_mask(7)==(0x200|0x800));   /* 6-button Y, MODE */
     tick(1); CHECK(input_script_player_mask(2)==16 && input_script_player_mask(3)==32 && !input_script_player_mask(5));
     tick(2); CHECK(!input_script_player_mask(2) && input_script_player_mask(3)==32);
+    CHECK(input_script_player_mask(7)==0x200);            /* the PRESS ran out, the HOLD stays */
     tick(3);
     CHECK(!input_script_held_mask() && input_script_player_mask(1)==4);
     uint32_t restart_pc = 0;
@@ -31,6 +33,6 @@ int main(int argc,char **argv)
     CHECK(!input_script_player_used(5) && !input_script_player_mask(4));
     CHECK(!input_script_load(argv[2]));
     CHECK(!input_script_load(argv[3]));
-    puts("input_script_party: six-player masks, restart commands and validation OK");
+    puts("input_script_party: player masks (6-button extras too), restart commands and validation OK");
     return 0;
 }

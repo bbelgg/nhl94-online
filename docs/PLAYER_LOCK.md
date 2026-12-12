@@ -130,7 +130,9 @@ the box), the seat takes him the same frame. This is "lock to position".
 ## Call for pass
 
 While an **AI teammate** carries the puck, pressing the seat's **B** (or a
-6-button **X**; edge-triggered) asks him to pass to the seat's player.
+6-button **X**; edge-triggered) asks him to pass to the seat's player. On a hack
+whose 6-button reader gives **Y** a job (goalie control: NHL 11, AC 2024/2025,
+NHL 2026; CUSTOM_ROMS_PLAN §3.7) Y reads as B, so it calls too.
 
 - **Request state** lives in unused guest RAM at `$FFDF00` (bottom of the
   stack area `PALflag+2`..`Stack`: Begin's RAM clear stops at PALflag and the

@@ -873,6 +873,9 @@ struct InMsg {
     /// Disc TOC fingerprint (create / join). Lowercase hex SHA-256, 64 chars.
     #[serde(default)]
     disc_fp: Option<String>,
+    /// `rom_ticket`: "upload" (the leader) or "download" (a member).
+    #[serde(default)]
+    want: Option<String>,
     #[serde(default)]
     password: Option<String>,
     #[serde(default)]
@@ -1254,6 +1257,37 @@ fn caps_server_host(caps: &Option<Value>) -> bool {
     caps.as_ref().and_then(|c| c.get("host")).and_then(|v| v.as_str()) == Some("server")
 }
 
+/// The custom ROM caps name (`nhl94.rom.sha`, rom_cache.rs), when they name a
+/// valid SHA-256. The room's own is `room_rom_sha`.
+fn caps_rom_sha(caps: &Option<Value>) -> Option<String> {
+    let sha = caps.as_ref()?.get("nhl94")?.get("rom")?.get("sha")?.as_str()?;
+    crate::rom_cache::is_sha(sha).then(|| sha.to_string())
+}
+
+/// The room's custom ROM: what its caps name, and only when that is also the
+/// room's disc fingerprint (the image every member joined with).
+fn room_rom_sha(l: &Lobby) -> Option<String> {
+    caps_rom_sha(&l.match_caps).filter(|sha| *sha == l.disc_fp)
+}
+
+/// The room list's view of a custom ROM room: its SHA-256 (the fingerprint a
+/// joiner must bring), a display name and the size, so a page can offer to
+/// fetch it before joining. None for a room on the original image.
+fn room_rom_row(l: &Lobby) -> Option<Value> {
+    let sha = room_rom_sha(l)?;
+    let rom = l.match_caps.as_ref()?.get("nhl94")?.get("rom")?;
+    /* Shown to everybody in the room list: the same rules as room names. */
+    let name = crate::names::sanitize(rom.get("name").and_then(|v| v.as_str()).map(|s| s.chars().take(40).collect()))
+        .filter(|n| !crate::names::is_refused(n))
+        .unwrap_or_default();
+    let size = rom
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .filter(|n| (crate::rom_cache::ROM_MIN as u64..=crate::rom_cache::ROM_MAX as u64).contains(n))
+        .unwrap_or(0);
+    Some(json!({ "sha": sha, "name": name, "size": size }))
+}
+
 /// Whether match caps describe a direct room (`direct: 1`, player-hosted).
 /// `sanitize_match_caps` has already normalised the key.
 fn caps_direct(caps: &Option<Value>) -> bool {
@@ -1573,6 +1607,10 @@ struct LobbyListRow<'a> {
     /// there is no direct link to measure, and an ICE host-relay room has no
     /// host UDP port to probe. Additive: an older client ignores the key.
     host_rtt_ms: i32,
+    /// A custom ROM room: `{sha, name, size}` (`room_rom_row`). Absent for
+    /// the original image. Additive: an older client ignores the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rom: Option<Value>,
     /// Seconds since the room's leader last did something themselves
     /// (`touch_active`), so the others can see the leader is away and ask
     /// for the lead. Additive.
@@ -1716,6 +1754,7 @@ fn lobby_list_json_filtered(
                 .get(&l.host_player_id)
                 .map(|c| c.probe_rtt_ms)
                 .unwrap_or(-1),
+            rom: room_rom_row(l),
             leader_idle_s: hub
                 .clients
                 .get(&l.host_player_id)
@@ -2125,7 +2164,8 @@ fn capacity_usage(g: &HubInner, except: &str) -> Usage {
         if kind == MatchKind::Ice && relay == 0 && !child {
             continue;
         }
-        u.add(&g.cap, kind, members, l.started_at.map(|t| now.duration_since(t)));
+        /* Caps do not change while a match runs (`match_running`): its ROM is the one it started with. */
+        u.add_for(&g.cap, kind, members, l.started_at.map(|t| now.duration_since(t)), room_rom_sha(l).is_some());
     }
     u
 }
@@ -2143,7 +2183,8 @@ fn start_refusal(
     let usage = capacity_usage(g, &l.lobby_id);
     let kind = start_kind(caps);
     let n = match_members(l);
-    let err = capacity::admit(&g.cap, &usage, g.measured, kind, n).err()?;
+    let custom = caps_rom_sha(caps).is_some();
+    let err = capacity::admit_for(&g.cap, &usage, g.measured, kind, n, custom).err()?;
     let fallback = kind == MatchKind::Server
         && capacity::admit(&g.cap, &usage, g.measured, MatchKind::Relay, n).is_ok();
     Some((if fallback { "server_host_busy" } else { "game_limit" }, err.as_str()))
@@ -2153,11 +2194,18 @@ fn start_refusal(
 /// second): the largest room the server could host (`server_max`, 0 = none,
 /// or server hosting is off here) and the largest room its leader could host
 /// over the relay (`player_max`), each with why not more; how many matches
-/// run; and the load as a percent of the budget.
+/// run; and the load as a percent of the budget. `server_max_rom` /
+/// `server_why_rom`: the same as `server_max` for a room on a custom ROM, whose
+/// authority costs `MATCH_COST_CUSTOM_ROM` times more.
 fn capacity_json(g: &HubInner) -> Value {
     let usage = capacity_usage(g, "");
     let (server_max, server_why) = if g.server_host {
         capacity::largest_fit(&g.cap, &usage, g.measured, MatchKind::Server)
+    } else {
+        (0, None)
+    };
+    let (server_max_rom, server_why_rom) = if g.server_host {
+        capacity::largest_fit_for(&g.cap, &usage, g.measured, MatchKind::Server, true)
     } else {
         (0, None)
     };
@@ -2167,6 +2215,8 @@ fn capacity_json(g: &HubInner) -> Value {
     json!({
         "server_max": server_max,
         "server_why": server_why.map(|r| r.as_str()),
+        "server_max_rom": server_max_rom,
+        "server_why_rom": server_why_rom.map(|r| r.as_str()),
         "player_max": player_max,
         "player_why": player_why.map(|r| r.as_str()),
         "running": usage.matches,
@@ -2457,6 +2507,29 @@ async fn spawn_host_child(
     else {
         return Err("NHL94_HOST_LAUNCHER / NHL94_HOST_ROM not configured".into());
     };
+    /* A custom ROM room runs the image its leader uploaded (start_lobby has
+     * checked it is here and is the room's); the launcher checks its SHA-256
+     * against the caps again. */
+    let custom = caps_rom_sha(&launch.get("match_caps").cloned());
+    let rom_path;
+    let rom: &str = match &custom {
+        Some(sha) => {
+            rom_path = state
+                .rom_cache
+                .path(sha)
+                .filter(|p| p.is_file())
+                .ok_or_else(|| format!("custom ROM {sha} is not in the ROM cache"))?;
+            rom_path.to_str().ok_or("ROM cache path is not UTF-8")?
+        }
+        None => rom,
+    };
+    let node = if cfg.host_node.is_empty() { "node" } else { cfg.host_node.as_str() };
+    /* A custom ROM is code a player chose: its authority runs only inside
+     * Node's permission model (host_sandbox). */
+    let sandbox = if cfg.host_sandbox { host_sandbox(node).await } else { None };
+    if custom.is_some() && sandbox.is_none() {
+        return Err("custom ROM rooms need the host sandbox (Node 22.13+ --permission; NHL94_HOST_SANDBOX on)".into());
+    }
     /* A re-start replaces the previous match's authority, never adds one. */
     stop_host_child(hub, lobby_id).await;
 
@@ -2469,28 +2542,68 @@ async fn spawn_host_child(
         .ok_or_else(|| format!("cannot find a port in BIND_ADDR {:?}", cfg.bind_addr))?;
     /* The server's authority plays no seat: it forwards every seat's input. */
     let ticket = state.ws_relay.mint_authority(lobby_id, session_id);
+    let dir = std::path::PathBuf::from(&cfg.host_log_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("log dir {}: {e}", dir.display()))?;
+    prune_host_logs(&dir, HOST_LOGS_KEPT - 1);
+    prune_host_scratch(&dir);
+    /* Sandboxed, the authority reads its own copy of the image from a private
+     * scratch directory (also its only writable place): the file it runs is
+     * the one it checked, whatever happens to the cache meanwhile. */
+    let scratch = match &sandbox {
+        Some(_) => {
+            let sd = dir.join(format!("scratch-{lobby_id}-{session_id}"));
+            let _ = std::fs::remove_dir_all(&sd);
+            std::fs::create_dir_all(&sd).map_err(|e| format!("scratch dir {}: {e}", sd.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&sd, std::fs::Permissions::from_mode(0o700));
+            }
+            tokio::fs::copy(rom, sd.join("rom.bin")).await.map_err(|e| format!("copy {rom}: {e}"))?;
+            Some(sd)
+        }
+        None => None,
+    };
+    let rom_arg = scratch.as_ref().map(|sd| sd.join("rom.bin").to_string_lossy().into_owned());
     let input = json!({
         "launch": launch,
         "relay_url": format!("ws://127.0.0.1:{port}/relay?t={ticket}"),
-        "rom": rom,
+        "rom": rom_arg.as_deref().unwrap_or(rom),
         "lobby_id": lobby_id,
         "session_id": session_id,
     })
     .to_string();
-
-    let dir = std::path::PathBuf::from(&cfg.host_log_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("log dir {}: {e}", dir.display()))?;
-    prune_host_logs(&dir, HOST_LOGS_KEPT - 1);
     let log_path = dir.join(format!("room-{lobby_id}-{session_id}.log"));
     /* Fresh per spawn: File::create truncates a leftover of the same name. */
     let log = std::fs::File::create(&log_path)
         .map_err(|e| format!("log file {}: {e}", log_path.display()))?;
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
 
-    let node = if cfg.host_node.is_empty() { "node" } else { cfg.host_node.as_str() };
     let mut cmd = tokio::process::Command::new(node);
-    cmd.arg("--no-warnings")
-        .arg(launcher)
+    cmd.arg("--no-warnings");
+    if let (Some(net), Some(sd)) = (&sandbox, &scratch) {
+        /* Reads: the launcher's directory (launcher, game, launch_env.js),
+         * launch_env.js one up, the roster packs, its scratch; writes: only
+         * the scratch. No child processes, workers, addons or WASI. */
+        let here = std::path::Path::new(launcher).parent().unwrap_or(std::path::Path::new("."));
+        let mut reads = vec![here.to_path_buf(), sd.clone()];
+        if let Some(up) = here.parent().map(|p| p.join("launch_env.js")).filter(|p| p.is_file()) {
+            reads.push(up);
+        }
+        let packs = std::path::Path::new(HOST_ROSTER_DIR);
+        if packs.is_dir() {
+            reads.push(packs.to_path_buf());
+        }
+        cmd.arg("--permission");
+        for r in reads {
+            cmd.arg(format!("--allow-fs-read={}", r.display()));
+        }
+        cmd.arg(format!("--allow-fs-write={}", sd.display()));
+        if *net {
+            cmd.arg("--allow-net");
+        }
+    }
+    cmd.arg(launcher)
         .env_clear()
         .current_dir(&dir)
         .stdin(Stdio::piped())
@@ -2501,6 +2614,9 @@ async fn spawn_host_child(
         if let Ok(v) = std::env::var(k) {
             cmd.env(k, v);
         }
+    }
+    if let Some(sd) = &scratch {
+        cmd.env("NHL94_HOST_SCRATCH", sd);
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn {node}: {e}"))?;
     let pid = child.id();
@@ -2545,6 +2661,9 @@ async fn spawn_host_child(
                 info!(lobby_id = %lid, result = ?st, "server host killed");
             }
         }
+        if let Some(sd) = scratch {
+            let _ = tokio::fs::remove_dir_all(sd).await;
+        }
     });
     let old = hub
         .inner
@@ -2558,6 +2677,61 @@ async fn spawn_host_child(
         let _ = old.task.await;
     }
     Ok(())
+}
+
+/// Where the site keeps its roster packs (deploy_rosters.sh); the launcher
+/// also looks beside itself (`rosters/`), which its directory read covers.
+const HOST_ROSTER_DIR: &str = "/opt/nhl94-rosters";
+
+/// Whether `node` has the permission model (`--permission`, Node 22.13+), and
+/// then whether it also needs `--allow-net` to reach the relay (Node 25+
+/// restricts the network too). None: no sandbox. Asked once per process.
+async fn host_sandbox(node: &str) -> Option<bool> {
+    static PROBE: tokio::sync::OnceCell<Option<bool>> = tokio::sync::OnceCell::const_new();
+    *PROBE
+        .get_or_init(|| async {
+            let ok = |args: &'static [&'static str]| {
+                let node = node.to_string();
+                async move {
+                    tokio::process::Command::new(node)
+                        .args(args)
+                        .env_clear()
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await
+                        .is_ok_and(|s| s.success())
+                }
+            };
+            let found = if !ok(&["--permission", "-e", "0"]).await {
+                None
+            } else {
+                Some(ok(&["--permission", "--allow-net", "-e", "0"]).await)
+            };
+            match found {
+                Some(net) => info!(node, allow_net = net, "server host sandbox: Node permission model"),
+                None => warn!(node, "server host sandbox unavailable (needs Node 22.13+): custom ROM rooms cannot be server-hosted"),
+            }
+            found
+        })
+        .await
+}
+
+/// Scratch directories (`scratch-*`) an authority left behind when the lobby
+/// itself stopped: anything older than a match can run.
+fn prune_host_scratch(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let old = std::time::Duration::from_secs(6 * 3600);
+    for e in entries.flatten() {
+        if !e.file_name().to_string_lossy().starts_with("scratch-") {
+            continue;
+        }
+        let stale = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > old);
+        if stale {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// Keep the newest `keep` authority logs (`room-*.log`) in `dir`; one log is
@@ -2775,9 +2949,10 @@ async fn handle_socket(mut socket: WebSocket, peer_ip: String, state: AppState) 
 
     let (mut sink, mut stream) = socket.split();
     /* `server_host`: whether this server can host a room's match itself
-     * (match_caps.host = "server"); lets a client hide the option. */
+     * (match_caps.host = "server"); lets a client hide the option.
+     * `custom_roms`: whether it passes custom ROMs on (rom_cache.rs). */
     let welcome = json!({ "op": "welcome", "ok": true, "player_id": player_id,
-                          "server_host": hub.server_host })
+                          "server_host": hub.server_host, "custom_roms": state.rom_cache.enabled() })
     .to_string();
     if sink.send(Message::Text(welcome.into())).await.is_err() {
         let mut g = hub.inner.lock().await;
@@ -3133,6 +3308,7 @@ async fn handle_text(
         "mod_xfer_fail" => handle_mod_xfer_fail(hub, player_id, msg).await?,
         "get_turn_credentials" => handle_get_turn_credentials(hub, player_id).await?,
         "relay_ticket" => handle_relay_ticket(state, player_id).await?,
+        "rom_ticket" => handle_rom_ticket(state, player_id, msg).await?,
         "set_blocks" => handle_set_blocks(hub, player_id, msg).await?,
         "automatch_rulesets" => handle_automatch_rulesets(state, player_id, msg).await?,
         "automatch_queue" => handle_automatch_queue(state, player_id, msg).await?,
@@ -3384,6 +3560,64 @@ async fn handle_relay_ticket(state: &AppState, player_id: &str) -> Result<(), St
                     "session_id": session_id, "host": is_host, "path": "/relay" })
         }
         Err(code) => json!({ "op": "relay_ticket", "ok": false, "error": code }),
+    };
+    send_to(hub, player_id, msg.to_string()).await;
+    Ok(())
+}
+
+/// A one-time ticket for the room's custom ROM (rom_cache.rs): `want`
+/// "upload" for the room's leader (answered `have: true` once this room's
+/// upload is in), "download" for any member once it is (`rom_pending` until
+/// then). Only for the caller's own room, and only for
+/// the ROM that room names as its disc fingerprint.
+async fn handle_rom_ticket(state: &AppState, player_id: &str, msg: InMsg) -> Result<(), String> {
+    let hub = &state.ws_lobby;
+    let want = msg.want.as_deref().unwrap_or("");
+    let answer: Result<(String, Option<String>, bool), &'static str> = {
+        let g = hub.inner.lock().await;
+        let client = g.clients.get(player_id);
+        let lobby = client.and_then(|c| c.lobby_id.as_ref()).and_then(|lid| g.lobbies.get(lid));
+        match lobby {
+            _ if !state.rom_cache.enabled() => Err("rom_off"),
+            None => Err("not_in_lobby"),
+            Some(l) => match room_rom_sha(l) {
+                None => Err("no_custom_rom"),
+                Some(sha) => {
+                    /* `ready`: this room's leader has uploaded the bytes. A
+                     * file the server keeps for another room is not enough
+                     * (its SHA is public in the room list). */
+                    let ready = state.rom_cache.room_ready(&l.lobby_id, &sha);
+                    let who = crate::rom_cache::Holder {
+                        room: l.lobby_id.clone(),
+                        player: player_id.to_string(),
+                        address: client.map(|c| ip_key(&c.peer_ip)).unwrap_or_default(),
+                    };
+                    match want {
+                        "upload" if l.host_player_id != player_id => Err("not_host"),
+                        "upload" if ready => Ok((sha, None, true)),
+                        "upload" => state
+                            .rom_cache
+                            .mint(&sha, crate::rom_cache::Want::Upload, who)
+                            .map(|t| (sha, Some(t), false))
+                            .ok_or("busy"),
+                        "download" if !ready => Err("rom_pending"),
+                        "download" => state
+                            .rom_cache
+                            .mint(&sha, crate::rom_cache::Want::Download, who)
+                            .map(|t| (sha, Some(t), true))
+                            .ok_or("busy"),
+                        _ => Err("bad_want"),
+                    }
+                }
+            },
+        }
+    };
+    let msg = match answer {
+        Ok((sha, ticket, have)) => {
+            json!({ "op": "rom_ticket", "ok": true, "want": want, "sha": sha, "ticket": ticket,
+                    "have": have, "path": "/rom" })
+        }
+        Err(code) => json!({ "op": "rom_ticket", "ok": false, "want": want, "error": code }),
     };
     send_to(hub, player_id, msg.to_string()).await;
     Ok(())
@@ -5397,6 +5631,19 @@ async fn start_lobby(
         if caps_server_host(&caps_for_relay) && !hub.server_host {
             break 'prep Err("server_host_unavailable");
         }
+        /* A custom ROM room starts once its leader's upload is here: the
+         * server-hosted authority runs it, and members fetch it from here. */
+        if let Some(sha) = caps_rom_sha(&caps_for_relay) {
+            if sha != lobby.disc_fp {
+                break 'prep Err("rom_mismatch");
+            }
+            if !state.rom_cache.enabled() {
+                break 'prep Err("rom_off");
+            }
+            if !state.rom_cache.room_ready(&lobby.lobby_id, &sha) {
+                break 'prep Err("rom_not_uploaded");
+            }
+        }
         /* The server relays nothing. A match runs through the host's own hub
          * when it can, else peer-to-peer ICE (`start_transport`). */
         let (transport, path_why) = match start_transport(lobby, &caps_for_relay, allow_ice) {
@@ -5973,6 +6220,19 @@ pub async fn lobby_tick(state: &AppState, sampler: &mut capacity::Sampler) {
         emit_lobby_update(hub, lid).await;
     }
     expire_lead_requests(hub).await;
+    /* Custom ROMs no room names any more age out of the cache. */
+    if state.rom_cache.enabled() {
+        let in_use: std::collections::HashSet<(String, String)> = hub
+            .inner
+            .lock()
+            .await
+            .lobbies
+            .values()
+            .filter_map(|l| room_rom_sha(l).map(|sha| (l.lobby_id.clone(), sha)))
+            .collect();
+        let cache = state.rom_cache.clone();
+        let _ = tokio::task::spawn_blocking(move || cache.sweep(&in_use)).await;
+    }
     /* The room list, once a second, to everybody. */
     push_lists(hub).await;
 }
@@ -8376,6 +8636,7 @@ mod spectator_tests {
             signals: Default::default(),
             ws_lobby: hub,
             ws_relay: Default::default(),
+            rom_cache: crate::rom_cache::RomCache::new(None, std::time::Duration::from_secs(60), 4),
             discord_logins: Default::default(),
             discord_challenges: Default::default(),
             http: reqwest::Client::new(),
@@ -8758,6 +9019,69 @@ mod spectator_tests {
             out.push(serde_json::from_str(&m).unwrap());
         }
         out
+    }
+
+    /// The custom ROM handshake: only the leader uploads, members download only
+    /// once the server has it, and a room whose caps and fingerprint disagree
+    /// (or a lobby without a ROM cache) hands out nothing.
+    #[tokio::test]
+    async fn rom_tickets_follow_the_room_and_its_leader() {
+        use sha2::{Digest, Sha256};
+        let mut b = vec![7u8; crate::rom_cache::ROM_MIN];
+        b[0x100..0x104].copy_from_slice(b"SEGA");
+        let sha = hex::encode(Sha256::digest(&b));
+        let mut l = lobby(4, 0);
+        l.disc_fp = sha.clone();
+        l.match_caps = Some(json!({ "nhl94": { "rom": { "sha": sha, "name": "Hack", "size": b.len() } } }));
+        *l.seat_mut(0).unwrap() = Some(slot("host"));
+        *l.seat_mut(1).unwrap() = Some(slot("g1"));
+        let (hub, mut rx) = hub_with_clients(l, &["host", "g1"]).await;
+        let dir = std::env::temp_dir().join(format!("romticket-test-{}", std::process::id()));
+        let mut state = test_state(hub.clone());
+        state.rom_cache = crate::rom_cache::RomCache::new(Some(dir.clone()), std::time::Duration::from_secs(60), 4);
+        let ask = |who: &'static str, want: &'static str| {
+            let state = state.clone();
+            async move {
+                handle_rom_ticket(&state, who, imsg(&format!(r#"{{"op":"rom_ticket","want":"{want}"}}"#)))
+                    .await
+                    .unwrap();
+            }
+        };
+        let last = |rx: &mut broadcast::Receiver<String>| {
+            drain(rx).into_iter().filter(|m| m["op"] == "rom_ticket").last().expect("a rom_ticket reply")
+        };
+
+        ask("g1", "download").await;
+        assert_eq!(last(rx.get_mut("g1").unwrap())["error"], "rom_pending");
+        ask("g1", "upload").await;
+        assert_eq!(last(rx.get_mut("g1").unwrap())["error"], "not_host");
+        ask("g1", "both").await;
+        assert_eq!(last(rx.get_mut("g1").unwrap())["error"], "bad_want");
+
+        ask("host", "upload").await;
+        let up = last(rx.get_mut("host").unwrap());
+        assert_eq!((up["ok"].clone(), up["have"].clone(), up["sha"].clone()), (json!(true), json!(false), json!(sha)));
+        let tok = up["ticket"].as_str().unwrap().to_string();
+        assert_eq!(state.rom_cache.store(&tok, &b), Ok(sha.clone()));
+        ask("host", "upload").await;
+        let again = last(rx.get_mut("host").unwrap());
+        assert_eq!((again["have"].clone(), again["ticket"].clone()), (json!(true), Value::Null), "no second upload");
+
+        ask("g1", "download").await;
+        let down = last(rx.get_mut("g1").unwrap());
+        assert_eq!(down["ok"], true);
+        assert_eq!(state.rom_cache.fetch(down["ticket"].as_str().unwrap()).unwrap(), b);
+
+        /* caps naming a ROM the room was not created on: not a custom ROM room */
+        hub.inner.lock().await.lobbies.get_mut("L").unwrap().disc_fp = "0".repeat(64);
+        ask("g1", "download").await;
+        assert_eq!(last(rx.get_mut("g1").unwrap())["error"], "no_custom_rom");
+
+        /* a lobby without a ROM cache directory */
+        let off = test_state(hub.clone());
+        handle_rom_ticket(&off, "host", imsg(r#"{"op":"rom_ticket","want":"upload"}"#)).await.unwrap();
+        assert_eq!(last(rx.get_mut("host").unwrap())["error"], "rom_off");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn running_late_room() -> Lobby {

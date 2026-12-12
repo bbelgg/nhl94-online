@@ -12,6 +12,7 @@
 // the frame and sound numbers for the test page (measure.js).
 
 import { writeKeysIni } from './keys.js';
+import { sixButtonY } from './rom_profile.js';
 import { startMeasuring } from './measure.js';
 import { DEV_HOST } from './site.js';
 
@@ -106,7 +107,7 @@ export function launchGame({ page, env, rom, prepare, people = null, direct = nu
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   window.nhl94Boot = {
     rom, env, args: ['/rom/NHL94.bin'],
-    prepare: (FS) => { writeKeysIni(FS, people); if (prepare) prepare(FS); },
+    prepare: (FS) => { writeKeysIni(FS, people, { sixY: sixButtonY(rom) }); if (prepare) prepare(FS); },
     onReady: () => { resumeAudio(); if (onReady) onReady(); },
   };
   // Direct match: { channels: { "<wire slot>": RTCDataChannel } }, open, handed over for the engine.

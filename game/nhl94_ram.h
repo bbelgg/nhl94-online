@@ -203,6 +203,7 @@
 #define NHL94_OPTGOALIE   0xFFD052u
 #define NHL94_OPTPEN      0xFFD056u
 #define NHL94_OPTLINE     0xFFD058u  /* 0 = line changes on, 1 off, 2 auto (menu value) [V] */
+#define NHL94_ROM_OPT_STORED 0x0F7AC0u /* ChangeOption .set: beq after the store (tst.w d2 set the flags) */
 #define NHL94_ROM_OPT_STORE 0x0F7ABAu /* optsetup94.asm ChangeOption .set: move.w d3,0(a2,d7.w) (d7 = option*2) [V] */
 #define NHL94_OPT_LINE_OFS 0x10     /* d7 of the Line Changes row (OptLine - OptPlayMode) */
 #define NHL94_GOALIEMODE1 0xFFD05Au
@@ -258,6 +259,7 @@
 /* Player lock hook sites (game.toml, nhl94_seats.c). Found by byte pattern in
  * the retail ROM and matched to annotations_from_disasm.csv names. */
 #define NHL94_ROM_READJOYDATA 0x01A370u /* sound94.asm ReadJoyData (vblank pad read) */
+#define NHL94_ROM_MUSICVB_PADS 0x01A50Eu /* MusicVB: the instruction after bsr ReadJoyData */
 #define NHL94_ROM_DOINPUT     0x00B0E8u /* logic94.asm doinput (d0-d3 = pad, a3 = player) */
 #define NHL94_ROM_SETC1PLAYER 0x00C0BCu /* logic94.asm setc1player (d0 = new pad-1 player) */
 #define NHL94_ROM_SETC2PLAYER 0x00C0DAu /* logic94.asm setc2player */
@@ -277,7 +279,18 @@
  * PALflag+2 ($FFDEF4) .. Stack ($FFFFFE). Begin's RAM clear stops at PALflag
  * and the deepest stack seen in play is $FFFEC9 (measured), so this block is
  * never touched by the game. In guest RAM so every snapshot / digest covers it. */
-#define NHL94_SEATREQ        0xFFDF00u
+/* The glue's private block. Every address in this header and in the glue is written as its
+ * address on the original cartridge ($FFDF00-$FFE33F); a hack or expansion ROM (running
+ * interpreted) may use that RAM for its own variables (they reach $FFDF1F), so there the whole
+ * block moves up by NHL94_PRIV_DELTA_HACK to $FFF000-$FFF43F, measured never written by any sample
+ * (docs/CUSTOM_ROMS_PLAN.md 2.4, NHL94_RAMWATCH). Set once at reset, before the glue writes. */
+extern uint32_t g_nhl94_priv_delta;
+#define NHL94_PRIV_DELTA_HACK 0x1100u
+#define NHL94_PRIV_AT(a)     ((uint32_t)(a) + g_nhl94_priv_delta)
+/* The whole private block, for checks (NHL94_RAMWATCH, docs/CUSTOM_ROMS_PLAN.md 2.4). */
+#define NHL94_PRIVATE_RAM_LO NHL94_PRIV_AT(0xFFDF00u)
+#define NHL94_PRIVATE_RAM_HI NHL94_PRIV_AT(0xFFE33Fu)
+#define NHL94_SEATREQ        NHL94_PRIV_AT(0xFFDF00u)
 #define NHL94_SEATREQ_TARGET (NHL94_SEATREQ + 0x0) /* u16 receiver SC + 1, 0 = no request */
 #define NHL94_SEATREQ_CARRIER (NHL94_SEATREQ + 0x2) /* u16 AI carrier SC the request is for */
 #define NHL94_SEATREQ_SEAT   (NHL94_SEATREQ + 0x4) /* u16 requesting seat */
@@ -291,7 +304,7 @@
  * swapped into pad 3's slots (home seat) or pad 4's (away seat) for the
  * pad block of ITS object only -- the game's own swap then carries it into
  * pad 1 / pad 2 around doinput. 16 bytes per seat, $FFDF20..$FFDF9F. */
-#define NHL94_VPAD           0xFFDF20u
+#define NHL94_VPAD           NHL94_PRIV_AT(0xFFDF20u)
 #define NHL94_VPAD_FIRST     4                     /* seat index of the first virtual pad */
 #define NHL94_VPAD_ADDR(k)   (NHL94_VPAD + 0x10u * (uint32_t)((k) - NHL94_VPAD_FIRST))
 #define NHL94_VPAD_TEAM      0x0  /* u16 0 none, 1 home, 2 away (as contNteam) */
@@ -304,7 +317,7 @@
 /* Swap state while a virtual pad sits in pad 3/4's slots ($FFDFA0..$FFDFB3):
  * set at updateplayers .t1, undone at .t1cont, both in the same object's
  * pass. The real pad 3/4 values are parked here meanwhile. */
-#define NHL94_VSWAP          0xFFDFA0u
+#define NHL94_VSWAP          NHL94_PRIV_AT(0xFFDFA0u)
 #define NHL94_VSWAP_SEAT     (NHL94_VSWAP + 0x00) /* u16 seat index + 1, 0 = no swap */
 #define NHL94_VSWAP_SLOT     (NHL94_VSWAP + 0x02) /* u16 0 = pad 3 slots, 1 = pad 4 slots */
 #define NHL94_VSWAP_TEAM     (NHL94_VSWAP + 0x04) /* u16 saved cont3/4team */
@@ -329,7 +342,7 @@
 
 /* Drop-in / drop-out block (docs/DROPIN.md): $FFE300..$FFE33F is this feature's
  * own guest RAM (never written by the game: the stack bottom area). */
-#define NHL94_DROP_BLOCK     0xFFE300u
+#define NHL94_DROP_BLOCK     NHL94_PRIV_AT(0xFFE300u)
 #define NHL94_DROP_PAUSE_CTR (NHL94_DROP_BLOCK + 0x00) /* u16 frames the game has sat in the pause menu
                                                            whose pad belongs to a seat that left */
 #define NHL94_DROP_JOIN_PEND (NHL94_DROP_BLOCK + 0x02) /* u16 bit k = seat k became a human while play was
@@ -343,10 +356,10 @@
                                                              round) with bit 0 set; 0 = nothing latched */
 /* Classic 2v2 ("classic4", nhl94_seats.c, docs/CLASSIC_2V2_PLAN.md). Guest RAM in the same never-written
  * area, $FFE310..$FFE31F (everything the sim reads lives here, so snapshots / digests / rollback cover it): */
-#define NHL94_C4_PADSEAT     0xFFE310u  /* u8[4] who sits on pad p (p = 0..3 = pads 1..4): seat + 1, $FF nobody,
+#define NHL94_C4_PADSEAT     NHL94_PRIV_AT(0xFFE310u)  /* u8[4] who sits on pad p (p = 0..3 = pads 1..4): seat + 1, $FF nobody,
                                            0 = not set yet (default pad p <- seat p). Written at a stoppage and
                                            cleared at a game boundary (GameSetUp / GameOver hooks). */
-#define NHL94_C4_ADM         0xFFE314u  /* u16 bit k = seat k is admitted (human AND took its pad at a whistle);
+#define NHL94_C4_ADM         NHL94_PRIV_AT(0xFFE314u)  /* u16 bit k = seat k is admitted (human AND took its pad at a whistle);
                                            0 = no map in force (menus, the pre-first-faceoff scoreboard) */
 #define NHL94_ROM_DETECT4WAY 0x0F6D5Eu  /* fourway94.asm Detect4WayPlay (called from Begin) */
 #define NHL94_ROM_GAMESETUP  0x0F739Eu  /* optsetup94.asm GameSetUp entry (Opening2; once per setup screen) */
@@ -392,11 +405,11 @@
  * area as NHL94_SEATREQ: never written by the game). FMT is latched ONLY by
  * the restoreteams hook (game start); every other 4v4 hook reads FMT here,
  * never the host setting, so rollback and every peer see the same. */
-#define NHL94_FMT            0xFFDFC0u  /* u16 0 = 6v6 (cartridge), 4 = 4v4 */
+#define NHL94_FMT            NHL94_PRIV_AT(0xFFDFC0u)  /* u16 0 = 6v6 (cartridge), 4 = 4v4 */
 #define NHL94_FMT_4V4        4u
-#define NHL94_PRIO4          0xFFDFC2u  /* u8[8] 0,1,4,3,2,5,6,$FF: G, LD, C, LW, RD, RW, X */
-#define NHL94_APL4           0xFFDFCAu  /* u8[24] faceoff .apl rows for tmap 6 / 5 / 4 */
-#define NHL94_FMT_TESTPEN    0xFFDFE2u  /* u16 TEST ONLY (NHL94_FORMAT_TEST_PENALTY): bit k = injected call k done */
+#define NHL94_PRIO4          NHL94_PRIV_AT(0xFFDFC2u)  /* u8[8] 0,1,4,3,2,5,6,$FF: G, LD, C, LW, RD, RW, X */
+#define NHL94_APL4           NHL94_PRIV_AT(0xFFDFCAu)  /* u8[24] faceoff .apl rows for tmap 6 / 5 / 4 */
+#define NHL94_FMT_TESTPEN    NHL94_PRIV_AT(0xFFDFE2u)  /* u16 TEST ONLY (NHL94_FORMAT_TEST_PENALTY): bit k = injected call k done */
 #define NHL94_DELAYEDPEN     0xFFC300u  /* u8 (first byte of a long): bit 1 home / bit 2 away delayed call,
                                            bit 0 PP goal (PenGoalStuff bset at ROM $012884) [S/R] */
 #define NHL94_PEN_TRIPPING   0x20       /* Penaltylist offset of Tripping (a 2-minute minor) [S] */
@@ -416,13 +429,13 @@
  * never-written stack-bottom area: $FFDFB4-$FFDFBF and $FFDFE4-$FFDFFF.
  * Everything is guest RAM (snapshots / digests / rollback cover it) and is
  * only written while seats are configured, so Classic stays hash-identical. */
-#define NHL94_SEATTGT(k)     (0xFFDFB4u + (uint32_t)(k)) /* u8[12] SC+1 of the object seat k controls this frame,
+#define NHL94_SEATTGT(k)     (NHL94_PRIV_AT(0xFFDFB4u) + (uint32_t)(k)) /* u8[12] SC+1 of the object seat k controls this frame,
                                                             0 none ($FFDFB4..BF): written by enforce, read by
                                                             presentation (tags, camera) */
-#define NHL94_SEATSUB(k)     (0xFFDFE4u + (uint32_t)(k)) /* u8[12] sticky substitute SC+1, 0 none ($FFDFE4..EF) */
-#define NHL94_SEATVAC(k)     (0xFFDFF0u + (uint32_t)(k)) /* u8[12] frames the role has been vacant, saturating
+#define NHL94_SEATSUB(k)     (NHL94_PRIV_AT(0xFFDFE4u) + (uint32_t)(k)) /* u8[12] sticky substitute SC+1, 0 none ($FFDFE4..EF) */
+#define NHL94_SEATVAC(k)     (NHL94_PRIV_AT(0xFFDFF0u) + (uint32_t)(k)) /* u8[12] frames the role has been vacant, saturating
                                                             ($FFDFF0..FB) */
-#define NHL94_PSROLE         0xFFDFFCu  /* u16 role+1 of the fouled skater latched while a penalty shot is
+#define NHL94_PSROLE         NHL94_PRIV_AT(0xFFDFFCu)  /* u16 role+1 of the fouled skater latched while a penalty shot is
                                            pending, 0 none ($FFDFFE..FF spare) */
 #define NHL94_SFLAGS7        0xFFC2FCu  /* byte; bit 4 = line changes forced automatic (GameSetUp $0F8474) [S/R] */
 #define NHL94_SFLAGS7_AUTOLC 0x10

@@ -32,7 +32,7 @@ typedef enum {
     OP_AT,             /* block until absolute frame arg32 */
     OP_SETMASK,        /* replace player arg32's held mask with button_mask */
     OP_HOLD,
-    OP_RELEASE,        /* arg=0xFF means RELEASE_ALL */
+    OP_RELEASE,        /* arg=0xFFF means RELEASE_ALL */
     OP_PRESS,          /* arg = button, count = frames to hold */
     OP_ASSERT_RAM8,
     OP_WAIT_RAM8,
@@ -55,7 +55,7 @@ typedef struct {
     OpCode    op;
     uint32_t  arg32;       /* WAIT count, RAM addr, EXIT code */
     uint32_t  arg32b;      /* RAM expected value, PRESS frames */
-    uint8_t   button_mask; /* HOLD/RELEASE/PRESS button bit */
+    uint16_t  button_mask; /* HOLD/RELEASE/PRESS button bits (SCRIPT_BUTTONS) */
     int       line_no;     /* source line for error messages */
     char      str[260];    /* path/string argument */
 } ScriptOp;
@@ -69,7 +69,8 @@ static int      s_op_count = 0;
 static int      s_pc       = 0;     /* next op to execute */
 static int      s_active   = 0;
 static uint64_t s_wait_until_frame = 0;
-static uint8_t  s_held_mask[SCRIPT_PLAYERS];
+#define SCRIPT_BUTTONS 12   /* the 8 standard buttons, then X Y Z MODE (GPAD_* order) */
+static uint16_t s_held_mask[SCRIPT_PLAYERS];
 static uint8_t  s_players_used[SCRIPT_PLAYERS];
 static unsigned s_parse_player;
 static int      s_exit_pending     = 0;
@@ -82,11 +83,11 @@ static char     s_pending_ram_dump[260];
 static char     s_pending_vram_dump[260];
 
 /* One deadline per button/player: presses cannot exhaust a small timer pool. */
-static uint64_t s_press_until[SCRIPT_PLAYERS][8];
+static uint64_t s_press_until[SCRIPT_PLAYERS][SCRIPT_BUTTONS];
 
 /* ---- Button name parsing ---- */
 
-static int parse_button(const char *s, uint8_t *out) {
+static int parse_button(const char *s, uint16_t *out) {
     if      (!_stricmp(s, "UP"))    *out = 1u << 0;
     else if (!_stricmp(s, "DOWN"))  *out = 1u << 1;
     else if (!_stricmp(s, "LEFT"))  *out = 1u << 2;
@@ -95,6 +96,10 @@ static int parse_button(const char *s, uint8_t *out) {
     else if (!_stricmp(s, "C"))     *out = 1u << 5;
     else if (!_stricmp(s, "A"))     *out = 1u << 6;
     else if (!_stricmp(s, "START")) *out = 1u << 7;
+    else if (!_stricmp(s, "X"))     *out = 1u << 8;    /* 6-button extras: GPAD_X .. GPAD_MODE */
+    else if (!_stricmp(s, "Y"))     *out = 1u << 9;
+    else if (!_stricmp(s, "Z"))     *out = 1u << 10;
+    else if (!_stricmp(s, "MODE"))  *out = 1u << 11;
     else return 0;
     return 1;
 }
@@ -134,11 +139,11 @@ static int parse_line(char *line, int line_no) {
         if ((q[0] == 'P' || q[0] == 'p') && q[1] >= '1' && q[1] < '1' + SCRIPT_PLAYERS && q[2] == ':') {
             pl = (unsigned)(q[1] - '1'); q += 3;
         }
-        uint8_t mask = 0;
+        uint16_t mask = 0;
         if (*q && !(q[0] == '-' && !q[1])) {
             char buf[128]; snprintf(buf, sizeof buf, "%s", q);
             for (char *t = strtok(buf, "+"); t; t = strtok(NULL, "+")) {
-                uint8_t m;
+                uint16_t m;
                 if (!parse_button(t, &m)) goto bad;
                 mask |= m;
             }
@@ -191,7 +196,7 @@ static int parse_line(char *line, int line_no) {
         if (n >= 2) {
             if (!parse_button(a1, &o->button_mask)) goto bad;
         } else {
-            o->button_mask = 0xFF;  /* sentinel: release all */
+            o->button_mask = 0xFFF;  /* sentinel: release all */
         }
     } else if (!_stricmp(tok, "PRESS") && n >= 3) {
         if (!parse_button(a1, &o->button_mask)) goto bad;
@@ -301,9 +306,9 @@ void input_script_tick(uint64_t frame,
 
     /* Auto-release any PRESS that has timed out. */
     for (unsigned p = 0; p < SCRIPT_PLAYERS; ++p) {
-        for (unsigned b = 0; b < 8; ++b) {
+        for (unsigned b = 0; b < SCRIPT_BUTTONS; ++b) {
             if (s_press_until[p][b] && frame >= s_press_until[p][b]) {
-                s_held_mask[p] &= (uint8_t)~(1u << b);
+                s_held_mask[p] &= (uint16_t)~(1u << b);
                 s_press_until[p][b] = 0;
             }
         }
@@ -329,29 +334,29 @@ void input_script_tick(uint64_t frame,
 
             case OP_SETMASK:
                 s_held_mask[o->arg32] = o->button_mask;
-                for (unsigned b = 0; b < 8; ++b) s_press_until[o->arg32][b] = 0;
+                for (unsigned b = 0; b < SCRIPT_BUTTONS; ++b) s_press_until[o->arg32][b] = 0;
                 s_pc++;
                 break;
 
             case OP_HOLD:
                 s_held_mask[o->arg32] |= o->button_mask;
-                for (unsigned b = 0; b < 8; ++b)
+                for (unsigned b = 0; b < SCRIPT_BUTTONS; ++b)
                     if (o->button_mask & (1u << b)) s_press_until[o->arg32][b] = 0;
                 s_pc++;
                 break;
 
             case OP_RELEASE:
-                s_held_mask[o->arg32] &= (uint8_t)~o->button_mask;
-                for (unsigned b = 0; b < 8; ++b)
+                s_held_mask[o->arg32] &= (uint16_t)~o->button_mask;
+                for (unsigned b = 0; b < SCRIPT_BUTTONS; ++b)
                     if (o->button_mask & (1u << b)) s_press_until[o->arg32][b] = 0;
                 s_pc++;
                 break;
 
             case OP_PRESS: {
-                for (unsigned b = 0; b < 8; ++b) {
+                for (unsigned b = 0; b < SCRIPT_BUTTONS; ++b) {
                     if (!(o->button_mask & (1u << b))) continue;
                     if (o->arg32b) s_held_mask[o->arg32] |= o->button_mask;
-                    else s_held_mask[o->arg32] &= (uint8_t)~o->button_mask;
+                    else s_held_mask[o->arg32] &= (uint16_t)~o->button_mask;
                     s_press_until[o->arg32][b] = o->arg32b ? frame + o->arg32b : 0;
                 }
                 s_pc++;
@@ -482,13 +487,13 @@ void input_script_tick(uint64_t frame,
     }
 }
 
-uint8_t input_script_player_mask(int player) {
+uint16_t input_script_player_mask(int player) {
     return s_active && player >= 0 && player < SCRIPT_PLAYERS ? s_held_mask[player] : 0;
 }
 bool input_script_player_used(int player) {
     return s_active && player >= 0 && player < SCRIPT_PLAYERS && s_players_used[player];
 }
-uint8_t input_script_held_mask(void) { return input_script_player_mask(0); }
+uint16_t input_script_held_mask(void) { return input_script_player_mask(0); }
 bool    input_script_should_exit(void){ return s_exit_pending != 0; }
 int     input_script_exit_code  (void){ return s_exit_code;    }
 bool    input_script_active     (void){ return s_active != 0;  }

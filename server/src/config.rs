@@ -143,6 +143,11 @@ pub struct Config {
     /// `NHL94_HOST_LOG_DIR`: where each child's stdout+stderr land, and its
     /// working directory. Default: the OS temp dir.
     pub host_log_dir: String,
+    /// `NHL94_HOST_SANDBOX` (default on; `0` turns it off): run each authority
+    /// under Node's permission model (reads: its own files and a scratch copy
+    /// of the ROM; writes: that scratch). Custom ROM rooms are never
+    /// server-hosted without it.
+    pub host_sandbox: bool,
     /// Decided ONCE at startup: launcher and ROM both set and both present.
     /// Advertised in `welcome`; a file vanishing later fails the spawn loudly
     /// rather than flipping what clients were told.
@@ -360,6 +365,7 @@ impl Config {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+        let host_sandbox = env::var("NHL94_HOST_SANDBOX").map_or(true, |v| v.trim() != "0");
         let (server_host_available, server_host_note) =
             server_host_status(host_launcher.as_deref(), host_rom.as_deref());
         let limit_defaults = crate::ws_lobby::LobbyLimits::default();
@@ -381,6 +387,7 @@ impl Config {
             host_launcher,
             host_rom,
             host_log_dir,
+            host_sandbox,
             server_host_available,
             server_host_note,
             geoip_db_path,

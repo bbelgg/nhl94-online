@@ -78,6 +78,12 @@ Xbox/PlayStation buttons or a Sega-style pad in any order. F3 shows a small perf
 The desktop builds also take pads SDL has no mapping for, and ship the community
 `gamecontrollerdb.txt` beside the game.
 
+Custom ROMs: import an NHL ’94 hack (1 to 4 MB) on the page. A check on import says
+which modes it can play; a room passes it on to the players who join, and practice
+plays it too. Hacks whose 6-button **Y** takes control of the goalie (NHL 11, the
+2024 and 2025 AC editions, NHL 2026) get a Y row in the controls; it works in every
+mode, including Position lock.
+
 Four settings are worth knowing:
 
 - **Rosters**: **Original (NHL 94)** (the default) or **Legion of Doom (NHL

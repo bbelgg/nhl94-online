@@ -75,6 +75,7 @@
  * direction (nhl94_aim.c), and B is a call, never a sweep check, for a
  * non-carrier whose teammate has the puck.
  */
+#include "nhl94_hooks.h"
 #include "nhl94_seats.h"
 #include "nhl94_aim.h"
 #include "nhl94_format.h"
@@ -104,6 +105,7 @@ static int      s_have_cli;
 static int      s_c4;               /* Classic 2v2 ("classic4") is the effective mode */
 static int      s_local_c4;         /* ... the local choice (what this process offers as host) */
 static int      s_adopt_c4;         /* ... the adopted host image says classic4 */
+static int      s_six_y;            /* the cartridge's own 6-button reader gives Y a meaning (six_y_detect) */
 static unsigned s_trace;            /* NHL94_SEATS_TRACE period, 0 = off */
 static int      s_no_autolc;        /* NHL94_SEATS_NO_AUTOLC=1: TEST ONLY negative control (changes the simulation) */
 static int      s_keep_camrule;     /* NHL94_SEATS_KEEP_CAMERA_RULE=1: negative control */
@@ -394,6 +396,16 @@ static void load(void)
         n = 0;
         parse_or_classic(s_adopted, tmp, &n, src, fmt);
     }
+    /* A feature whose hook contracts fail on this cartridge stays off, never half on
+     * (nhl94_hooks.c); the verdict depends on the ROM only, so every seat agrees. */
+    if (n && !nhl94_feature_ok(NHL94_F_LOCK)) {
+        fprintf(stderr, "nhl94_seats: Position lock off: %s\n", nhl94_feature_reason(NHL94_F_LOCK));
+        n = 0;
+    }
+    if (c4 && !nhl94_feature_ok(NHL94_F_CLASSIC4)) {
+        fprintf(stderr, "nhl94_seats: Classic 2v2 off: %s\n", nhl94_feature_reason(NHL94_F_CLASSIC4));
+        c4 = 0;
+    }
     memcpy(s_seat, tmp, sizeof tmp[0] * (size_t)n);
     s_nseat = n;
     s_c4 = c4 && !n;
@@ -457,10 +469,13 @@ int nhl94_seats_adopt(const char *image)
     return 0;
 }
 
+static void six_y_detect(void);
+
 void nhl94_seats_reload(void)
 {
     s_parsed = 0;
     load();
+    six_y_detect();
 }
 
 /* GameSpec.netplay_seat_label: seat k's role under a host's "game" image, for
@@ -1055,13 +1070,74 @@ static void trace_line(const int *target, int mode)
 
 /* ---- the hooks ---- */
 
+/* ---- a hack's 6-button Y ----
+ * AC 2024 / AC 2025 / NHL 2026 S and W replace ReadJoyData with their own reader (`jsr $1FFB20`,
+ * the $01A370 contract fails, MusicVB $01A50E stands in). It reads the two ports with the 6-button
+ * protocol ($1FFBC4, called from $1A49A) and gives Y one meaning: while pad k holds Y, the pad's
+ * byte reads B pressed (bclr #4) and pad k's B-hold timer byte keeps bit 0 only (pads 1/2
+ * bholdtimer $FFBF06/7, pads 3/4 bholdtimer34 $FFBF08/9; the pad index is the reader's own count).
+ * X, Z and Mode mean nothing there.
+ * When our seats or Classic 2v2 own the pads, PadRaw1..4 come from the seats (read_joy_data), so
+ * that reader's Y reached only ports 1-2 (seats 0 and 1), and even there our PadRaw lost its B.
+ * Here every seat's own Y gets the same meaning on the pad that seat plays: pads 1-4 in
+ * read_joy_data (same V-blank, after the hack's reader), seats 4-11 when they are swapped in.
+ * Under Position lock the hack's own port reads hit the same pads (seat k = pad k): same result.
+ * Classic 2v2 turns 4 Way Play on, so the reader takes port 1 for pad 1 (the next three reads of
+ * that burst fail its signature check): a 6-button pad on seat 0 also gives pad 1 its timer rule
+ * while another seat plays pad 1 (until the next whistle's map) -- only with a native 6-button
+ * port: the web page's pads stay 3-button on the bus and read Y as an extra (PAD_3BUTTON_EXTRAS,
+ * web/rom_profile.js sixButtonY), so the hack's reader never sees a Y and only this glue applies it.
+ * With no seats (Classic 1v1) the reader's own result stands; classic_six_y gives pads 1-2 Y's
+ * meaning from the sealed pads, whatever the bus type.
+ * Recognised by CRC32 of the reader and its two call sites, so another hack's reader is left alone. */
+#define SEAT_Y  0x200u   /* GPAD_Y */
+static void six_y_detect(void)
+{
+    static const struct { uint32_t start, len, crc; } part[] = {
+        { 0x01A370u, 0x10u,  0xA27EA420u },   /* ReadJoyData: movem; jsr $1FFB20; movem; rts */
+        { 0x01A498u, 0x08u,  0x9DCC9512u },   /* the port read: moveq #0,d0; jsr $1FFBC4 */
+        { 0x1FFB20u, 0x146u, 0x66AEB660u },   /* the reader and its 6-button routine */
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof part / sizeof part[0]; i++)
+        if (part[i].start + part[i].len > sizeof g_rom
+            || nhl94_crc32(g_rom + part[i].start, part[i].len) != part[i].crc) ok = 0;
+    if (ok && !s_six_y) fprintf(stderr, "nhl94_seats: this ROM's 6-button reader: every seat's Y acts as on pads 1-2\n");
+    s_six_y = ok;
+}
+
+/* Seat k holds Y on a cartridge whose reader gives it a meaning. */
+static int seat_y(int k) { return s_six_y && k >= 0 && (genesis_sim_pad(k) & SEAT_Y); }
+
+/* That reader's timer rule on one B-hold timer byte. */
+static void six_y_timer(uint32_t a) { wr8(a, (uint8_t)(rd8(a) & 0x01u)); }
+
+/* Classic 1v1 (no seats, no Classic 2v2): pads 1-2 are ports 1-2 and the reader's result stands;
+ * a sealed Y adds its meaning (the same as the reader's on a 6-button port, so idempotent there). */
+static uint32_t bhold_addr(int k);
+static void classic_six_y(void)
+{
+    for (int k = 0; k < 2; k++)
+        if (seat_y(k)) {
+            wr8(NHL94_PADRAW1 + (uint32_t)k, (uint8_t)(rd8(NHL94_PADRAW1 + (uint32_t)k) & ~0x10u));
+            six_y_timer(bhold_addr(k));
+        }
+}
+
+/* Pad k's (0..3) B-hold timer byte. */
+static uint32_t bhold_addr(int k)
+{
+    return k < 2 ? NHL94_BHOLDTIMER + (uint32_t)k : NHL94_BHOLDTIMER34 + (uint32_t)(k - 2);
+}
+
 /* Seat k's sealed pad as the game's active-low pad byte (bit 7 S, 6 A,
  * 5 C, 4 B, 3 R, 2 L, 1 D, 0 U), opposite directions resolved with the
- * game's PadDirTable. */
+ * game's PadDirTable. The hack reader's Y reads as B. */
 static uint8_t pad_raw(int k)
 {
     static const uint8_t pad_dir_table[16] = { 0, 1, 2, 1, 4, 5, 6, 6, 8, 9, 0xA, 0xA, 8, 9, 0xA, 0 };
     uint8_t b = (uint8_t)(genesis_sim_pad(k) & 0xFFu);   /* GPAD_* low byte = game layout */
+    if (seat_y(k)) b |= 0x10u;                           /* GPAD_B */
     return (uint8_t)~((b & 0xF0u) | pad_dir_table[b & 0x0Fu]);
 }
 
@@ -1106,7 +1182,7 @@ static int c4_pad_seat(int p)
 {
     uint8_t v = rd8(NHL94_C4_PADSEAT + (uint32_t)p);
     if (!v) return p;
-    return v == 0xFFu ? -1 : (int)v - 1;
+    return v == 0xFFu || v > 12u ? -1 : (int)v - 1;   /* > 12: no seat (guest RAM a hack may reuse) */
 }
 
 /* The map is in force while somebody is admitted. ADM changes only at a stoppage (c4_enforce) and is
@@ -1479,6 +1555,27 @@ static void drop_pause_orphan(void)
 }
 
 /* ReadJoyData replacement: the seats' sealed pads into PadRaw1..4. */
+/* ChangeOption .set (d7 = the row's offset, d3 = the value about to be stored): the value our
+ * modes store instead, or -1 to keep d3.
+ * Position lock = no line changes: the setup menu's Line Changes row is stored as Off (1)
+ * whatever the pad chose, and PrintOptions limits every row through this store before it
+ * prints, so the menu shows Off and SetupStart starts with Off (InitTeamStructure takes the
+ * no-line-change line, no energy drain).
+ * Classic 2v2: the Players row is stored as "Four" (the pads' teams are ours every frame
+ * anyway, so the menu shows the truth): OptNOP 6 in the regular-season / shootout list, 10 in
+ * the playoff list (7..11 = $B - pojoy; pojoy 1 = Four). */
+static int opt_store_value(void)
+{
+    int v = -1;
+    if (nhl94_seats_count() && (g_cpu.D[7] & 0xFFFFu) == NHL94_OPT_LINE_OFS)
+        v = 1;
+    if (nhl94_classic4() && (g_cpu.D[7] & 0xFFFFu) == NHL94_OPT_PLAYERS_OFS) {
+        uint16_t pm = rd16(NHL94_OPTPLAYMODE);
+        v = pm >= 1 && pm <= 3 ? NHL94_OPTNOP_FOUR_PO : NHL94_OPTNOP_FOUR;
+    }
+    return v;
+}
+
 static void read_joy_data(void)
 {
     uint16_t vseat = rd16(NHL94_VSWAP_SEAT);
@@ -1489,15 +1586,21 @@ static void read_joy_data(void)
     }
     for (int k = 0; k < NHL94_GAME_PADS; k++) {
         uint8_t raw = pad_raw(k);
+        int seat = k;
         if (mapped) {                         /* Classic 2v2: pad k is the seat the map puts there, if it plays */
-            int seat = c4_pad_player(k);
+            seat = c4_pad_player(k);
             raw = seat >= 0 ? pad_raw(seat) : 0xFFu;
         }
+        /* The hack reader's Y timer rule for the seat on pad k. Inside a virtual-pad swap the
+         * whole bholdtimer34 word is parked, so pads 3/4's own timers are in the parked copy. */
+        if (seat_y(seat))
+            six_y_timer(vseat && k >= 2 ? NHL94_VSWAP_BHOLD + (uint32_t)(k - 2) : bhold_addr(k));
         if (vseat && k == 2 + (int)vslot) {
             /* V-blank inside a virtual-pad swap: the real pad's byte goes to
              * the parked copy, the slot keeps the virtual seat's. */
             wr8(NHL94_VSWAP_RAW, raw);
             raw = vpad_raw(vseat - 1);
+            if (seat_y(vseat - 1)) six_y_timer(NHL94_BHOLDTIMER34 + vslot);
         }
         wr8(NHL94_PADRAW1 + (uint32_t)k, raw);
     }
@@ -1557,6 +1660,7 @@ static void vpad_swap_in(void)
     wr16(NHL94_PADCONTROLBITS34, rd16(v + NHL94_VPAD_PCB));
     wr16(NHL94_LJ3 + o, rd16(v + NHL94_VPAD_LJ));
     wr8(NHL94_PADRAW1 + 2u + slot, vpad_raw(k));
+    if (seat_y(k)) six_y_timer(NHL94_BHOLDTIMER34 + slot);   /* the hack reader's Y, once a frame as for pads 1-4 */
     wr16(NHL94_VSWAP_SEAT, (uint16_t)(k + 1));
     if (!genesis_multiview_speculating()) s_vswaps[k]++;
 }
@@ -1604,7 +1708,14 @@ static void vpad_swap_out(void)
  * the receiver, interceptions, one-timer set-up). Two AI caution rules are
  * waived for a call (the human asked): no pass across the offensive blue
  * line (offside risk) and no pass backward outside the attacking zone. */
-#define CALL_BUTTONS  (0x10u | 0x100u)   /* GPAD_B | GPAD_X */
+#define CALL_BUTTONS  (0x10u | 0x100u)  /* GPAD_B | GPAD_X */
+/* Seat k's call buttons. On a hack whose reader gives Y a meaning, Y reads as B there, so it is B
+ * here too: pressing Y while B is held is no new press (no second call). */
+static uint16_t call_bits(int k)
+{
+    uint16_t pad = genesis_sim_pad(k);
+    return (uint16_t)((pad & CALL_BUTTONS) | (s_six_y && (pad & SEAT_Y) ? 0x10u : 0u));
+}
 #define CALL_WINDOW   60                 /* game frames (~1 s) */
 
 static int call_active(int *target, int *carrier)
@@ -1652,7 +1763,7 @@ static void pass_calls(const int *target, int spec)
         }
     }
     for (int k = 0; k < s_nseat; k++) {
-        uint16_t now = (uint16_t)(genesis_sim_pad(k) & CALL_BUTTONS);
+        uint16_t now = call_bits(k);
         uint16_t prev = rd16(NHL94_SEATREQ_PREV + 2u * (unsigned)k);
         wr16(NHL94_SEATREQ_PREV + 2u * (unsigned)k, now);
         if (!(now & ~prev) || target[k] < 0) continue;        /* edge only */
@@ -1742,7 +1853,7 @@ static void call_hook(uint32_t pc)
  * a breakaway player hit with penalties on (rare in scripted play). The shooter is `team`'s
  * `role` (default C). Done bits in guest RAM ($FFDFFE) so replays and snapshots agree; it only
  * exists to exercise ps_targets and the PS control path. */
-#define NHL94_PS_TESTDONE 0xFFDFFEu
+#define NHL94_PS_TESTDONE NHL94_PRIV_AT(0xFFDFFEu)
 typedef struct { unsigned tick; int team, role; } TestPS;
 static TestPS s_tps[8];
 static int s_ntps = -1;
@@ -2054,7 +2165,7 @@ static void enforce(void)
         /* no calls for the pass during an attempt; keep the edge detector current */
         call_clear();
         for (int k = 0; k < s_nseat; k++)
-            wr16(NHL94_SEATREQ_PREV + 2u * (unsigned)k, (uint16_t)(genesis_sim_pad(k) & CALL_BUTTONS));
+            wr16(NHL94_SEATREQ_PREV + 2u * (unsigned)k, call_bits(k));
     } else {
         pass_calls(target, spec);
     }
@@ -2174,6 +2285,18 @@ int nhl94_seats_instruction_hook(uint32_t pc, int *mine)
         if (!nhl94_seats_count() && !nhl94_classic4()) return 0;
         read_joy_data();
         return 1;                                   /* replaces the routine (rts) */
+    case NHL94_ROM_MUSICVB_PADS:
+        /* A cartridge whose ReadJoyData is its own (a hack's 6-button reader: the $01A370
+         * contract fails, this one stands in): its reader has run; the same pads overwrite
+         * PadRaw1..4 here, in the same V-blank before anything reads them. On the original
+         * the replacement above has already done it. */
+        if (nhl94_hook_enabled(NHL94_ROM_READJOYDATA)) return 0;
+        if (!nhl94_seats_count() && !nhl94_classic4()) {
+            if (s_six_y) classic_six_y();
+            return 0;
+        }
+        read_joy_data();
+        return 0;
     case NHL94_ROM_UPDATEPLAYERS:
         if (nhl94_classic4()) c4_enforce();
         else enforce();
@@ -2204,21 +2327,23 @@ int nhl94_seats_instruction_hook(uint32_t pc, int *mine)
     case NHL94_ROM_CHK4PASS_BACK:
         call_hook(pc);
         return 0;
-    case NHL94_ROM_OPT_STORE:
-        /* Position lock = no line changes: the setup menu's Line Changes row is stored as
-         * Off (1) whatever the pad chose, and PrintOptions limits every row through this
-         * store before it prints, so the menu shows Off and SetupStart starts with Off
-         * (InitTeamStructure takes the no-line-change line, no energy drain). */
-        if (nhl94_seats_count() && (g_cpu.D[7] & 0xFFFFu) == NHL94_OPT_LINE_OFS)
-            g_cpu.D[3] = (g_cpu.D[3] & 0xFFFF0000u) | 1u;
-        /* Classic 2v2: the Players row is stored as "Four" (the pads' teams are ours every frame
-         * anyway, so the menu shows the truth): OptNOP 6 in the regular-season / shootout list, 10 in
-         * the playoff list (7..11 = $B - pojoy; pojoy 1 = Four). */
-        if (nhl94_classic4() && (g_cpu.D[7] & 0xFFFFu) == NHL94_OPT_PLAYERS_OFS) {
-            uint16_t pm = rd16(NHL94_OPTPLAYMODE);
-            g_cpu.D[3] = (g_cpu.D[3] & 0xFFFF0000u) | (pm >= 1 && pm <= 3 ? NHL94_OPTNOP_FOUR_PO : NHL94_OPTNOP_FOUR);
+    case NHL94_ROM_OPT_STORE: {
+        int v = opt_store_value();
+        if (v >= 0) g_cpu.D[3] = (g_cpu.D[3] & 0xFFFF0000u) | (uint32_t)v;
+        return 0;
+    }
+    case NHL94_ROM_OPT_STORED: {
+        /* A hack that moved `move.w d3,0(a2,d7.w); tst.w d2` into a jsr subroutine (the
+         * $0F7ABA contract fails, the splice contract here stands in): the store has run;
+         * the same rule rewrites the stored word (and d3). The flags of tst.w d2 stay. */
+        if (nhl94_hook_enabled(NHL94_ROM_OPT_STORE)) return 0;
+        int v = opt_store_value();
+        if (v >= 0) {
+            g_cpu.D[3] = (g_cpu.D[3] & 0xFFFF0000u) | (uint32_t)v;
+            wr16(g_cpu.A[2] + (uint32_t)(int32_t)(int16_t)(g_cpu.D[7] & 0xFFFFu), (uint16_t)v);
         }
         return 0;
+    }
     case NHL94_ROM_DOPASS_PICKED:
         call_hook(pc);          /* an AI carrier asked by a seat: unchanged */
         aim_pass_hook();        /* a human passer: the teammate at the stick */

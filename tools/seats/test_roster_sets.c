@@ -21,6 +21,7 @@
 /* ---- stubs: the bus reads g_rom and the expansion bank, RAM reads 0 ---- */
 M68KState g_cpu;
 uint8_t  g_rom[0x400000], *g_rom_ext;
+int genesis_rom_interpreted(void) { return 0; }   /* the original cartridge */
 uint32_t g_rom_ext_size;
 uint8_t  glue_peek8(uint32_t a)
 {

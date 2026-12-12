@@ -182,6 +182,11 @@ kind = "game_hook"
 # authoritative simulation, from guest RAM and the tick's sealed input only.
 #   $01A370  ReadJoyData (sound94.asm): REPLACED -- PadRaw1..4 from the
 #            seats' GenesisSimInput pads (no port / 4 Way Play wiring).
+#   $01A50E  MusicVB after bsr ReadJoyData: the same pads over a hack's own
+#            reader, only when the $01A370 contract fails (nhl94_hooks.c).
+#   $0F7AC0  ChangeOption .set, the beq after the store: the option-store rule
+#            rewrites the stored row, only when a hack moved the store into a
+#            jsr subroutine ($0F7ABA contract fails, nhl94_hooks.c splice).
 #   $00A9D6  updateplayers entry: cont1..4team / c1..4playernum / pfjoycon
 #            := the seats' role objects (restorepl-style release of others).
 #   $00B0E8  doinput entry: 180-degree direction remap for a pad player
@@ -193,6 +198,14 @@ kind = "game_hook"
 # ---------------------------------------------------------------------------
 [[widescreen_site]]
 addr = 0x01A370
+kind = "game_hook"
+
+[[widescreen_site]]
+addr = 0x01A50E
+kind = "game_hook"
+
+[[widescreen_site]]
+addr = 0x0F7AC0
 kind = "game_hook"
 
 [[widescreen_site]]

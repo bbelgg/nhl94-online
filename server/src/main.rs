@@ -285,6 +285,7 @@ async fn main() -> anyhow::Result<()> {
         rooms: Arc::new(Mutex::new(RoomRegistry::default())),
         signals: Arc::new(Mutex::new(SignalStore::default())),
         ws_relay: recomp_net_server::ws_relay::RelayHub::default(),
+        rom_cache: recomp_net_server::rom_cache::RomCache::from_env(),
         ws_lobby: recomp_net_server::ws_lobby::WsLobbyHub::with_geoip(
             config.geoip_db_path.as_deref(),
         )
@@ -422,6 +423,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(routes::auth_router())
         .merge(recomp_net_server::ws_lobby::ws_router())
         .merge(recomp_net_server::ws_relay::relay_router())
+        .merge(recomp_net_server::rom_cache::rom_router())
         .layer(prometheus_layer)
         .with_state(state);
 

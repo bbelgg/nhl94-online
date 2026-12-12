@@ -381,8 +381,8 @@ uint16_t gamepad_player_mask(int player)
     uint16_t m = 0;
 
     for (int b = 0; b < GB_COUNT; b++) {
-        /* In 3-button mode the X/Y/Z/Mode binds are inert. */
-        if (pi->pad_type != PAD_6BUTTON && b >= GB_X) continue;
+        /* In 3-button mode the X/Y/Z/Mode binds are inert (not with extras: input_map.h). */
+        if (!input_pad_reads_extras(pi) && b >= GB_X) continue;
         if(!player && g_input_map.shortcuts.enabled && pi->pad[b].kind==GP_BIND_BUTTON &&
            (pi->pad[b].code==g_input_map.shortcuts.save_button ||
             pi->pad[b].code==g_input_map.shortcuts.load_button ||

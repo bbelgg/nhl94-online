@@ -205,6 +205,15 @@ extern int g_split_sp_popped;
  * stack-skip accounting now transfers the full count to g_rte_pending. */
 extern int g_early_return;
 
+/* Interpreted-ROM mode (game_spec.accept_interpreted_rom): set once at boot,
+ * before the game fiber starts. genesis_force_interp() is then true for the
+ * whole run, exactly as in the named LLE build. */
+void genesis_set_rom_interpreted(int on);
+int  genesis_rom_interpreted(void);
+int  genesis_force_interp(void);
+/* Length in bytes of the ROM image that was loaded (not the spec's size). */
+extern uint32_t g_rom_loaded_len;
+
 /* Sparse game-owned pre-instruction extension (only configured PCs call it). */
 int genesis_game_instruction_hook(uint32_t pc);
 /* Generated table lookup: nonzero when `pc` is a configured game_hook site.

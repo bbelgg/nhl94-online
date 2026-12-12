@@ -38,8 +38,11 @@ typedef enum InputDevice {
     INPUT_DEV_BOTH     = 3,
 } InputDevice;
 
-/* Pad protocol exposed on the controller port. */
-typedef enum PadType { PAD_3BUTTON = 0, PAD_6BUTTON = 1 } PadType;
+/* Pad protocol exposed on the controller port. PAD_3BUTTON_EXTRAS: the port is 3-button (the
+ * bus, the session's port types and the gamepad shortcuts are as for PAD_3BUTTON), but the
+ * person's X/Y/Z/Mode are still read into their pad word, for a game's own glue that gives them a
+ * meaning (the NHL '94 web page on hacks with a Y button). */
+typedef enum PadType { PAD_3BUTTON = 0, PAD_6BUTTON = 1, PAD_3BUTTON_EXTRAS = 2 } PadType;
 
 /* A gamepad binding: an SDL_GameController button, or an axis + direction. */
 typedef enum GamepadBindKind {
@@ -59,6 +62,12 @@ typedef struct PlayerInput {
     int         key[GB_COUNT];     /* SDL_Scancode per button (0 = unbound) */
     GamepadBind pad[GB_COUNT];     /* gamepad binding per button */
 } PlayerInput;
+
+/* The person's X/Y/Z/Mode reach their pad word (6-button, or 3-button with extras). */
+static inline int input_pad_reads_extras(const PlayerInput *pi)
+{
+    return pi->pad_type == PAD_6BUTTON || pi->pad_type == PAD_3BUTTON_EXTRAS;
+}
 
 enum { INPUT_MAX_PLAYERS = 6 };
 enum { INPUT_SHORTCUT_ORIGINAL=-2,INPUT_SHORTCUT_NONE=-1 };

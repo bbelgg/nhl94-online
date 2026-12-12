@@ -248,8 +248,21 @@ static void load(void)
             path, (const char *)(s_file + 16), (unsigned)s_id, s_nplayers);
 }
 
-int nhl94_rs_active(void) { load(); return s_state == 1; }
-uint32_t nhl94_rs_id(void) { load(); return s_state == 1 ? s_id : 0u; }
+/* A pack replaces the original cartridge's rosters: a hack or expansion ROM
+ * (running interpreted) keeps its own teams, so no pack is active there. */
+static int pack_usable(void)
+{
+    static int said;
+    if (!genesis_rom_interpreted()) return 1;
+    if (s_state == 1 && !said) {
+        said = 1;
+        fprintf(stderr, "nhl94: roster pack %08X not used: this cartridge is not the original "
+                        "NHL 94 and keeps its own rosters\n", (unsigned)s_id);
+    }
+    return 0;
+}
+int nhl94_rs_active(void) { load(); return s_state == 1 && pack_usable(); }
+uint32_t nhl94_rs_id(void) { load(); return s_state == 1 && pack_usable() ? s_id : 0u; }
 
 /* The pictures the cartridge itself lists (NoPic silhouettes and photo cards):
  * the only picture addresses a pack may use. Read before the list is repointed. */

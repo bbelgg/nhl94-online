@@ -62,6 +62,7 @@
 #include "nhl94_tagnames.h"
 #include "nhl94_builds.h"
 #include "nhl94_view.h"
+#include "nhl94_hooks.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -158,7 +159,8 @@ static void capture(TagRec *r)
     /* Intermission highlights of other games, the scoreboard rink, pause and
      * replay: nothing is "on the ice" for the humans. */
     if ((gmode & NHL94_GMODE_HL_W) || (sflags & (SFLAGS_HOR_W | SFLAGS_PAUSE_W)) ||
-        (sflags2 & SFLAGS2_REPLAY_W))
+        (sflags2 & SFLAGS2_REPLAY_W) ||
+        !nhl94_feature_ok(NHL94_F_VIEW))
         return;
     int8_t os[12];
     uint8_t cf[12];

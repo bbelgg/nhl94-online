@@ -90,6 +90,10 @@ pub struct CapacityConfig {
     /// Server-hosted: per member, relay + TLS with input forwarding
     /// (`MATCH_COST_HOST_MEMBER`, 1.05).
     pub host_member: f64,
+    /// `MATCH_COST_CUSTOM_ROM`: a server-hosted match on a custom ROM runs the
+    /// whole game in the interpreter, so its authority's base cost is
+    /// `host_base` times this (NHL94Recomp docs/CUSTOM_ROMS_PLAN.md §3.5).
+    pub custom_rom_mult: f64,
     /// Relay: per member (`MATCH_COST_RELAY_MEMBER`, 1.05).
     pub relay_member: f64,
     /// Relay: per guest-to-guest copy of an input stream, (n-1)(n-2) of them
@@ -119,6 +123,7 @@ impl Default for CapacityConfig {
             base_load: 5.0,
             host_base: 14.0,
             host_member: 1.05,
+            custom_rom_mult: 1.6,
             relay_member: 1.05,
             relay_fanout: 0.105,
             ice: 1.0,
@@ -150,6 +155,7 @@ impl CapacityConfig {
             base_load: env_f64("MATCH_BASE_LOAD").unwrap_or(d.base_load),
             host_base: env_f64("MATCH_COST_HOST").unwrap_or(d.host_base),
             host_member: env_f64("MATCH_COST_HOST_MEMBER").unwrap_or(d.host_member),
+            custom_rom_mult: env_f64("MATCH_COST_CUSTOM_ROM").filter(|v| *v >= 1.0).unwrap_or(d.custom_rom_mult),
             relay_member: env_f64("MATCH_COST_RELAY_MEMBER").unwrap_or(d.relay_member),
             relay_fanout: env_f64("MATCH_COST_RELAY_FANOUT").unwrap_or(d.relay_fanout),
             ice: env_f64("MATCH_COST_ICE").unwrap_or(d.ice),
@@ -171,8 +177,15 @@ impl CapacityConfig {
     /// Estimated CPU of one running match with `members` people connected
     /// (players and spectators; never the authority).
     pub fn cost(&self, kind: MatchKind, members: usize) -> f64 {
+        self.cost_for(kind, members, false)
+    }
+
+    /// `cost` for a match that may run a custom ROM (only the authority's
+    /// emulation is dearer: relaying costs the same).
+    pub fn cost_for(&self, kind: MatchKind, members: usize, custom_rom: bool) -> f64 {
         let n = members.max(2) as f64;
         match kind {
+            MatchKind::Server if custom_rom => self.host_base * self.custom_rom_mult + self.host_member * n,
             MatchKind::Server => self.host_base + self.host_member * n,
             MatchKind::Relay => self.relay_member * n + self.relay_fanout * (n - 1.0) * (n - 2.0),
             MatchKind::Ice => self.ice,
@@ -196,7 +209,12 @@ pub struct Usage {
 impl Usage {
     /// Count one running match.
     pub fn add(&mut self, cfg: &CapacityConfig, kind: MatchKind, members: usize, age: Option<Duration>) {
-        let c = cfg.cost(kind, members);
+        self.add_for(cfg, kind, members, age, false)
+    }
+
+    /// `add` for a match that may run a custom ROM (`CapacityConfig::cost_for`).
+    pub fn add_for(&mut self, cfg: &CapacityConfig, kind: MatchKind, members: usize, age: Option<Duration>, custom_rom: bool) {
+        let c = cfg.cost_for(kind, members, custom_rom);
         let young = age.is_some_and(|a| a < cfg.young);
         self.est += c;
         self.matches += 1;
@@ -239,13 +257,25 @@ pub fn admit(
     kind: MatchKind,
     members: usize,
 ) -> Result<f64, Refusal> {
+    admit_for(cfg, usage, measured, kind, members, false)
+}
+
+/// `admit` for a match that may run a custom ROM (`CapacityConfig::cost_for`).
+pub fn admit_for(
+    cfg: &CapacityConfig,
+    usage: &Usage,
+    measured: Option<Measured>,
+    kind: MatchKind,
+    members: usize,
+    custom_rom: bool,
+) -> Result<f64, Refusal> {
     if usage.matches + 1 > cfg.max_matches {
         return Err(Refusal::Matches);
     }
     if kind == MatchKind::Server && usage.server_hosted + 1 > cfg.max_server_hosted {
         return Err(Refusal::Hosts);
     }
-    let cost = cfg.cost(kind, members);
+    let cost = cfg.cost_for(kind, members, custom_rom);
     if load(cfg, usage, measured) + cost > cfg.budget_core() {
         return Err(Refusal::Cpu);
     }
@@ -269,10 +299,22 @@ pub fn largest_fit(
     measured: Option<Measured>,
     kind: MatchKind,
 ) -> (usize, Option<Refusal>) {
+    largest_fit_for(cfg, usage, measured, kind, false)
+}
+
+/// `largest_fit` for a match that may run a custom ROM (`CapacityConfig::cost_for`):
+/// a server-hosted one costs more, so fewer members fit.
+pub fn largest_fit_for(
+    cfg: &CapacityConfig,
+    usage: &Usage,
+    measured: Option<Measured>,
+    kind: MatchKind,
+    custom_rom: bool,
+) -> (usize, Option<Refusal>) {
     let mut best = 0;
     let mut why = None;
     for n in 2..=16 {
-        match admit(cfg, usage, measured, kind, n) {
+        match admit_for(cfg, usage, measured, kind, n, custom_rom) {
             Ok(_) => best = n,
             Err(r) => {
                 why = Some(r);
@@ -391,6 +433,23 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_rom_match_fits_fewer_members_when_the_server_is_busy() {
+        let cfg = vps();
+        let usage = running(&cfg, &[(MatchKind::Server, 12)]);
+        let (orig, _) = largest_fit(&cfg, &usage, None, MatchKind::Server);
+        let (rom, why) = largest_fit_for(&cfg, &usage, None, MatchKind::Server, true);
+        assert!(rom < orig, "custom ROM {rom} vs original {orig}");
+        if rom < 16 {
+            assert!(why.is_some());
+        }
+        // The relay never runs the ROM: the same for both.
+        assert_eq!(
+            largest_fit_for(&cfg, &usage, None, MatchKind::Relay, true).0,
+            largest_fit(&cfg, &usage, None, MatchKind::Relay).0
+        );
+    }
+
+    #[test]
     fn small_rooms_fit_more_matches() {
         let cfg = vps();
         let u = running(&cfg, &[(MatchKind::Server, 2), (MatchKind::Server, 2), (MatchKind::Server, 2)]);
@@ -486,5 +545,15 @@ mod tests {
         /* A fall decays (2 s of a 15 s time constant). */
         let c = s.feed(150, 300, 1.0, t + Duration::from_secs(6)).unwrap();
         assert!(c > 75.0 && c < 90.0, "{c}");
+    }
+
+    #[test]
+    fn custom_rom_costs_more_only_when_server_hosted() {
+        let cfg = CapacityConfig::default();
+        assert!(cfg.cost_for(MatchKind::Server, 12, true) > cfg.cost(MatchKind::Server, 12));
+        assert_eq!(cfg.cost_for(MatchKind::Relay, 12, true), cfg.cost(MatchKind::Relay, 12));
+        let u = Usage::default();
+        assert!(admit_for(&cfg, &u, None, MatchKind::Server, 2, true).unwrap()
+            > admit(&cfg, &u, None, MatchKind::Server, 2).unwrap());
     }
 }

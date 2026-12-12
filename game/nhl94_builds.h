@@ -15,6 +15,8 @@ struct GamePickRow;
 /* Builds are on for the seats in play (default). NHL94_BUILDS=off / --builds
  * off keeps the cartridge's ratings (the pre-builds hashes). */
 int  nhl94_builds_enabled(void);
+/* 1 when the loaded cartridge's rosters are the picker's table (a pure function of the ROM). */
+int  nhl94_builds_roster_matches(void);
 
 /* ---- session image: the "+B" part of the seats value (nhl94_seats.c) ----
  * "+B" <T4> <tok per seat>, T4 = low 16 bits of the roster table CRC (4 hex

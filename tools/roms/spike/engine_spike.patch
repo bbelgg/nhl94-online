@@ -1,0 +1,117 @@
+diff --git a/runner/glue.c b/runner/glue.c
+index 0df2bfa..f91077b 100644
+--- a/runner/glue.c
++++ b/runner/glue.c
+@@ -588,7 +588,10 @@ static int  latched_vint_unmasked(void); /* fwd: that V-int may now be taken */
+ #define GENESIS_LLE_BUILD 0
+ #endif
+ int genesis_force_interp(void) {
+-    return GENESIS_LLE_BUILD;
++    /* SPIKE (custom ROMs phase 0, never committed): GENESIS_SPIKE_LLE=1 forces the interpreter. */
++    static int spike = -1;
++    if (spike < 0) { const char *e = getenv("GENESIS_SPIKE_LLE"); spike = e && *e == '1'; }
++    return GENESIS_LLE_BUILD || spike;
+ }
+ 
+ /* WaitForVBla entry PC (env GENESIS_COSIM_WAITVBL_PC, hex). The recompiler
+diff --git a/runner/m68k_interp.c b/runner/m68k_interp.c
+index 41ef038..08326ee 100644
+--- a/runner/m68k_interp.c
++++ b/runner/m68k_interp.c
+@@ -15,9 +15,7 @@
+ #include "m68k_interp.h"
+ #include "m68k_decoder.h"   /* recompiler/src — added to the runner include path */
+ #include "rom_parser.h"     /* GenesisRom, rom_read* (decoder's fetch source)    */
+-#ifdef GENESIS_COSIM
+-#include "game_cycles.h"    /* game_insn_cost — clown-measured baked costs        */
+-#endif
++#include "game_cycles.h"    /* game_insn_cost — clown-measured baked costs (SPIKE: always) */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1302,8 +1300,34 @@ static int interp_estimate_cycles(const M68KInstr *instr) {
+     }
+ }
+ 
++/* SPIKE (custom ROMs phase 0, never committed): GENESIS_SPIKE_PROF=<file> writes a histogram of
++ * interpreted instruction addresses (u32 per even address below $400000, then one u32 for RAM). */
++static uint32_t *s_spike_prof;
++static const char *s_spike_prof_path;
++static void spike_prof_dump(void)
++{
++    FILE *f = fopen(s_spike_prof_path, "wb");
++    if (f) { fwrite(s_spike_prof, 4, 0x200001, f); fclose(f); }
++}
++static void spike_prof_count(uint32_t addr)
++{
++    static int init;
++    if (!init) {
++        init = 1;
++        s_spike_prof_path = getenv("GENESIS_SPIKE_PROF");
++        if (s_spike_prof_path && *s_spike_prof_path) {
++            s_spike_prof = calloc(0x200001, 4);
++            if (s_spike_prof) atexit(spike_prof_dump);
++        }
++    }
++    if (!s_spike_prof) return;
++    addr &= 0xFFFFFFu;
++    s_spike_prof[addr < 0x400000u ? addr >> 1 : 0x200000u]++;
++}
++
+ /* The emit_cycle_accounting() tail, executed after one interpreted instruction. */
+ static void interp_account_cycles(const M68KInstr *ins) {
++    spike_prof_count(ins->addr);
+     int cyc = -1;
+ #ifdef GENESIS_COSIM
+     /* Charge the SAME clown-measured cost the recompiled code was stamped with,
+@@ -1312,6 +1336,11 @@ static void interp_account_cycles(const M68KInstr *ins) {
+      * (RAM-resident code). Gated to the cosim build for now — enabling it in the
+      * shipping floor is a validated pacing change (see game_cycles.h). */
+     cyc = game_insn_cost(ins->addr);
++#else
++    /* SPIKE: GENESIS_SPIKE_EXACT_CYCLES=1 charges the recompiled code's stamped costs. */
++    static int exact = -1;
++    if (exact < 0) { const char *e = getenv("GENESIS_SPIKE_EXACT_CYCLES"); exact = e && *e == '1'; }
++    if (exact) cyc = game_insn_cost(ins->addr);
+ #endif
+     if (cyc < 0) cyc = interp_estimate_cycles(ins);
+     if (cyc < 0) cyc = 4;                          /* never stall the clock */
+@@ -1527,8 +1556,11 @@ M68kiStatus m68k_interp_run_handler(uint32_t entry_pc) {
+         interp_account_cycles(&ins);
+         if (ins.mnemonic == MN_JSR || ins.mnemonic == MN_BSR)
+             depth++;
+-        else if (ins.mnemonic == MN_RTS || ins.mnemonic == MN_RTR)
+-            depth--;
++        else if (ins.mnemonic == MN_RTS || ins.mnemonic == MN_RTR) {
++            /* SPIKE: a depth-0 RTS in a handler is EA's `move.l (ptr),-(sp); rts`
++             * trampoline (a computed jump), not a return out of the handler. */
++            if (depth > 0) depth--;
++        }
+         else if (ins.mnemonic == MN_TRAP)
+             trap_depth++;
+         else if (ins.mnemonic == MN_RTE && trap_depth > 0)
+diff --git a/runner/main.c b/runner/main.c
+index e46af67..3b85a92 100644
+--- a/runner/main.c
++++ b/runner/main.c
+@@ -3980,6 +3980,11 @@ int main(int argc, char *argv[])
+      * variant can boot far enough to look plausible while executing the wrong
+      * data and code addresses, so enforce identity on CLI/headless paths too
+      * (the launcher already exposes the expected CRC to its picker). */
++    /* SPIKE (custom ROMs phase 0, never committed): GENESIS_SPIKE_ANY_ROM=1 skips the identity gate. */
++    if (getenv("GENESIS_SPIKE_ANY_ROM")) {
++        fprintf(stderr, "SPIKE: ROM identity gate skipped (%u bytes, CRC32=%08X)\n",
++                (unsigned)rom_raw_len, (unsigned)rom_crc32(rom_raw, rom_raw_len));
++    } else
+     if (g_game_spec.expected_rom_size &&
+         rom_raw_len != g_game_spec.expected_rom_size) {
+         fprintf(stderr,
+@@ -3992,7 +3997,7 @@ int main(int argc, char *argv[])
+         free(rom_raw);
+         return 1;
+     }
+-    if (g_game_spec.expected_rom_crc32) {
++    if (g_game_spec.expected_rom_crc32 && !getenv("GENESIS_SPIKE_ANY_ROM")) {
+         uint32_t actual_crc = rom_crc32(rom_raw, rom_raw_len);
+         int accepted = actual_crc == g_game_spec.expected_rom_crc32;
+         if (!accepted && g_game_spec.rom_aliases &&

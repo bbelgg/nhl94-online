@@ -117,6 +117,7 @@
  */
 #include "nhl94_view.h"
 #include "nhl94_ram.h"
+#include "nhl94_hooks.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -773,7 +774,10 @@ static void spr_sort(void)
     } while (swapped);
 }
 
-static uint16_t rom16(uint32_t a) { return (uint16_t)((g_rom[a] << 8) | g_rom[a + 1]); }
+/* Reads of cartridge data at offsets taken from the cartridge itself: a hack
+ * may point them anywhere, so every read stays inside g_rom (0 outside). */
+static int rom_span_ok(uint32_t a, uint64_t n) { return (uint64_t)a + n <= (uint64_t)sizeof g_rom; }
+static uint16_t rom16(uint32_t a) { return rom_span_ok(a, 2) ? (uint16_t)((g_rom[a] << 8) | g_rom[a + 1]) : 0; }
 
 /* What ReloadRinkGraphics does for a reverse angle, straight into the
  * clone's VRAM: RevRinkTiles at rinkvrcset, then the home logo (which
@@ -848,7 +852,7 @@ static void redraw_rink_plane_tall(int vpos, int rev, int rows)
     uint32_t data = map + 4;
     uint16_t plane = rd16(VMMAP2);
     uint8_t *vram = g_machine.vdp.vram;
-    if (cols > 64) return;
+    if (cols > 64 || !rom_span_ok(data, (uint64_t)nrows * cols * 2u)) return;
     int m0 = 32 + ((-rows - 8 - vpos) >> 3), m1 = 32 + ((224 + rows + 8 - vpos) >> 3);
     for (int m = m0; m <= m1; m++) {
         uint32_t dst = (uint16_t)(plane + (((unsigned)(m + 32) & 63u) << 7));
@@ -873,6 +877,7 @@ static void redraw_rink_plane(int vpos, int rev)
     uint16_t plane = rd16(VMMAP2);
     int d1 = (int16_t)vpos >> 3;
     uint8_t *vram = g_machine.vdp.vram;
+    if (cols > 64 || !rom_span_ok(data, (uint64_t)rows * cols * 2u)) return;
     for (int i = 0; i < 32; i++, d1++) {
         int row = 0x3D - d1;
         if (row < 0 || (unsigned)row >= rows || cols > 64) continue;
@@ -909,6 +914,8 @@ int  nhl94_view_zoom_setting(void) { return s_zoom_setting; }
  * stay native unless NHL94_VIEW_ZOOM was given. */
 static int view_zoom(void)
 {
+    if (!nhl94_feature_ok(NHL94_F_ZOOM)) return 4;   /* find3d / checksso changed by this cartridge: 1x */
+    if (gvdp_screen_width(&g_machine.vdp) > 256) return 4;   /* a wide-screen hack: the rink map has no columns to spare */
     if (s_zoom_cfg < 0 && s_seatview && s_cfg[0].role == ROLE_PUCK) return 4;
     return s_zoom_q;
 }
@@ -1180,6 +1187,23 @@ static int find3d_zoomed(void)
 static int view_height(void) { return 224 + 2 * s_extra_rows; }
 static int view_width(void)  { return 256 + 2 * s_extra_cols; }
 
+/* The cartridge's own horizontal camera clamp: the camera follow routine
+ * (video94.asm, the cmp at $00B0C6 on the original) is `cmp.w #m,d1; ble.w; move.w
+ * #m,d1` with m = 60 for a 256 px screen. Wide-screen hacks narrow it for
+ * 320 px (AC 2025: 28 = 60 - 32, NHL 2026 W: 16). When the code is not
+ * there, the same rule from the screen width. */
+#define ROM_HCLAMP 0x00B0C6u
+static int game_hpos_max(void)
+{
+    int wide = (gvdp_screen_width(&g_machine.vdp) - 256) / 2;
+    int fallback = NHL94_HPOS_MAX - (wide > 0 ? wide : 0);
+    if (rom16(ROM_HCLAMP) != 0xB27Cu || rom16(ROM_HCLAMP + 4) != 0x6F00u ||
+        rom16(ROM_HCLAMP + 8) != 0x323Cu || rom16(ROM_HCLAMP + 2) != rom16(ROM_HCLAMP + 10))
+        return fallback;
+    int m = (int16_t)rom16(ROM_HCLAMP + 2);
+    return m >= 0 && m <= NHL94_HPOS_MAX ? m : fallback;
+}
+
 static void frame_camera(ViewState *st, const ViewCfg *c, const ViewCfg *follow, int sc,
                          int flip, int sgn, int *hpos_out, int *vpos_out)
 {
@@ -1218,10 +1242,10 @@ static void frame_camera(ViewState *st, const ViewCfg *c, const ViewCfg *follow,
     }
     st->have = 1;
     st->flip = flip;
-    /* Clamps: the game's for a 256x224 window, narrowed by the extra rows /
-     * columns so the bigger window stays on the rink map. A window as wide as
-     * the map (384) has no horizontal freedom: Hpos = 0. */
-    int hmax = NHL94_HPOS_MAX - s_extra_cols;
+    /* Clamps: the game's (its 256 or 320 px screen), narrowed by the extra
+     * rows / columns so the bigger window stays on the rink map. A window as
+     * wide as the map (384) has no horizontal freedom: Hpos = 0. */
+    int hmax = game_hpos_max() - s_extra_cols;
     if (hmax < 0) hmax = 0;
     int vmin = NHL94_VPOS_MIN + s_extra_rows, vmax = NHL94_VPOS_MAX - s_extra_rows;
     if (vmin > vmax) vmin = vmax = (NHL94_VPOS_MIN + NHL94_VPOS_MAX) / 2;
@@ -1437,7 +1461,8 @@ static int apply_view(int k)
     /* Highlights of other games, the horizontal scoreboard rink, replay and
      * pause: show the canonical image. */
     if ((gmode & NHL94_GMODE_HL_W) || (sflags & (SFLAGS_HOR_W | SFLAGS_PAUSE_W)) ||
-        (sflags2 & SFLAGS2_REPLAY_W) || (rd16(NHL94_SFLAGS4) & SFLAGS4_REV_W)) {
+        (sflags2 & SFLAGS2_REPLAY_W) || (rd16(NHL94_SFLAGS4) & SFLAGS4_REV_W) ||
+        !nhl94_feature_ok(NHL94_F_VIEW)) {
         if (s_trace) fprintf(stderr, "nhl94_view: v%d canonical (gmode=%04X sflags=%04X sflags2=%04X)\n",
                              k, gmode, sflags, sflags2);
         st->have = 0;

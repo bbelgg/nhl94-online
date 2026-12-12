@@ -6,6 +6,8 @@
 /* Until Play, no canvas; then only the canvas (style.css: body.playing #canvas fills the window). */
 body:not(.playing) #canvas { display: none; }
 body.playing main { display: none; }
+/* No room chat here: the whole width is the game's (style.css narrows it for the chat panel). */
+body.playing:not(.chat-hidden) #canvas { width: 100vw; }
 /* One person's position / team and "plays as", inside their card in the Players panel (keys.js extras). */
 .person-extra { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px 12px; }
 .person-extra label { font-size: 13px; color: var(--muted); min-width: 0; }

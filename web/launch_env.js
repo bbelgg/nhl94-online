@@ -47,7 +47,11 @@ export const ROSTERS = {
   original: { name: 'Original (NHL 94)' },
   lod: { name: 'Legion of Doom (NHL 97)', pack: '2EE01B1B', players: 702, table: 0x137e574a },
 };
-export const rosterSet = (c) => (c && Object.hasOwn(ROSTERS, c.rosters) ? c.rosters : 'original');
+// A custom ROM room (customRom) plays the cartridge's own rosters: packs are made for the original's.
+export const rosterSet = (c) => (c && !customRom(c) && Object.hasOwn(ROSTERS, c.rosters) ? c.rosters : 'original');
+// A room's custom ROM (docs/CUSTOM_ROMS_PLAN.md §2.5): caps nhl94.rom = { sha, name, size, teams },
+// and the room's disc fingerprint is that SHA-256. null for the original cartridge.
+export const customRom = (c) => (c && c.rom && typeof c.rom === 'object' && /^[0-9a-f]{64}$/.test(c.rom.sha) ? c.rom : null);
 // Where a seat's game finds the pack: the page writes it into the game's
 // in-memory file system; the server's launcher points at the file itself.
 export const ROSTER_PACK_PATH = '/rom/rosters.n94r';
@@ -142,7 +146,8 @@ export function normCaps(c) {
   return { ...c, mode, format: MODES[mode].format, control: MODES[mode].control };
 }
 
-export const picksAllowed = (c) => c.picks !== 'team';
+// Player picks name the original's roster slots: none on a custom ROM (decision D5).
+export const picksAllowed = (c) => c.picks !== 'team' && !customRom(c);
 
 // Smooth play (the default): the game gets twice the console's CPU time on the
 // ice, so busy play no longer drops frames (game/nhl94_spec.c). timing =

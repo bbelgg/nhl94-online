@@ -581,14 +581,19 @@ static void check_cycle_budget(void);   /* fwd: defined below, drains the chunk 
 static int  s_own_vint_latched;         /* fwd: V-int latched while IRQs were masked */
 static int  latched_vint_unmasked(void); /* fwd: that V-int may now be taken */
 
-/* Whole-program interpretation is one deliberate build, never a player
- * setting or environment override. The interpreter remains linked for misses
- * in the default native build. */
+/* Whole-program interpretation is one deliberate build, or the boot-time
+ * interpreted-ROM mode the game spec grants a non-original image
+ * (accept_interpreted_rom); never a player setting or environment override.
+ * The interpreter remains linked for misses in the default native build. */
 #ifndef GENESIS_LLE_BUILD
 #define GENESIS_LLE_BUILD 0
 #endif
+static int s_rom_interpreted;
+uint32_t g_rom_loaded_len;
+void genesis_set_rom_interpreted(int on) { s_rom_interpreted = on ? 1 : 0; }
+int genesis_rom_interpreted(void) { return s_rom_interpreted; }
 int genesis_force_interp(void) {
-    return GENESIS_LLE_BUILD;
+    return GENESIS_LLE_BUILD || s_rom_interpreted;
 }
 
 /* WaitForVBla entry PC (env GENESIS_COSIM_WAITVBL_PC, hex). The recompiler
@@ -1664,6 +1669,7 @@ void glue_init(const cc_u8l *rom_bytes, cc_u32l rom_byte_len)
     if (rom_bytes && rom_byte_len) {
         cc_u32l copy_len = rom_byte_len < sizeof(g_rom) ? rom_byte_len : sizeof(g_rom);
         memcpy(g_rom, rom_bytes, copy_len);
+        g_rom_loaded_len = (uint32_t)copy_len;
     }
 
 

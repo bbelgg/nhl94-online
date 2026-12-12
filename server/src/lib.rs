@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod moderation;
 pub mod names;
 pub mod players;
+pub mod rom_cache;
 pub mod rooms;
 pub mod secrets;
 pub mod routes;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub ws_lobby: ws_lobby::WsLobbyHub,
     /// Match relay for rooms with `relay_via: "server"` (ws_relay.rs).
     pub ws_relay: ws_relay::RelayHub,
+    /// Custom ROMs a room's leader uploaded (rom_cache.rs): `PUT/GET /rom`.
+    pub rom_cache: rom_cache::RomCache,
     /// Discord logins in flight, keyed by the pairing code the launcher polls.
     pub discord_logins: discord_auth::LoginStore,
     /// One-shot nonces for device challenge-response.

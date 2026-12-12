@@ -29,6 +29,7 @@
 #include "nhl94_tags.h"
 #include "nhl94_builds.h"
 #include "nhl94_ram.h"
+#include "nhl94_hooks.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -54,9 +55,70 @@ static void nhl94_call_hblank(void)      { recomp_call_addr(0x015E6Cu); }
 /* game.toml game_hook sites: the player-lock sites (nhl94_seats.c) act on
  * the simulation; the view sites (nhl94_view.c) only inside speculative view
  * ticks. */
+/* After reset: check the hook contracts against the cartridge (nhl94_hooks.c)
+ * before anything patches the image, then map the roster pack. */
+/* ---- NHL94_RAMWATCH=1: the game's own writes into our private RAM ----
+ * Host-side diagnostic (docs/CUSTOM_ROMS_PLAN.md 2.4 "our reserved RAM"): counts every guest
+ * write that lands in the glue's private block. The glue itself writes with glue_poke*, which
+ * bypasses this tap, so what is counted is the cartridge's code (complete for interpreted ROMs;
+ * recompiled code may write RAM without the tap). Read only; never changes the simulation. */
+#define RW_LO 0xFFDE00u      /* a little below the block: shows how far a hack's variables reach */
+#define RW_HI 0x1000000u   /* to the top of RAM: the stack shows as the highest span */
+extern void (*g_mem_write_trace_fn)(uint32_t byte_address, uint8_t value, uint32_t target_cycle);
+static void (*s_rw_prev)(uint32_t, uint8_t, uint32_t);
+static uint32_t s_rw_count[RW_HI - RW_LO];
+static uint32_t s_rw_frame[RW_HI - RW_LO], s_rw_pc[RW_HI - RW_LO];
+
+static void rw_tap(uint32_t a, uint8_t v, uint32_t cyc)
+{
+    a &= 0xFFFFFFu;
+    if (a >= RW_LO && a < RW_HI && g_frame_count >= 2) {   /* not the boot-time clear of all RAM */
+        uint32_t i = a - RW_LO;
+        if (!s_rw_count[i]++) { s_rw_frame[i] = (uint32_t)g_frame_count; s_rw_pc[i] = g_cpu.PC & 0xFFFFFFu; }
+    }
+    if (s_rw_prev) s_rw_prev(a, v, cyc);
+}
+
+static void rw_report(void)
+{
+    int any = 0;
+    for (uint32_t i = 0; i < RW_HI - RW_LO;) {
+        if (!s_rw_count[i]) { i++; continue; }
+        uint32_t j = i, n = 0;
+        while (j < RW_HI - RW_LO && s_rw_count[j]) n += s_rw_count[j++];
+        fprintf(stderr, "nhl94_ramwatch: game wrote $%06X-$%06X (%u writes; first at frame %u, PC $%06X)%s\n",
+                RW_LO + i, RW_LO + j - 1, n, s_rw_frame[i], s_rw_pc[i],
+                RW_LO + j > NHL94_PRIVATE_RAM_LO && RW_LO + i <= NHL94_PRIVATE_RAM_HI ? "  <-- inside our block" : "");
+        any = 1;
+        i = j;
+    }
+    fprintf(stderr, "nhl94_ramwatch: %s\n", any ? "done" : "no game writes from $FFDE00 up");
+}
+
+static void rw_install(void)
+{
+    static int done;
+    const char *e = getenv("NHL94_RAMWATCH");
+    if (done || !e || *e != '1') return;
+    done = 1;
+    s_rw_prev = g_mem_write_trace_fn;
+    g_mem_write_trace_fn = rw_tap;
+    atexit(rw_report);
+}
+
+static void nhl94_post_reset(void)
+{
+    rw_install();
+    nhl94_hooks_startup();
+    nhl94_rs_apply();
+}
+
 static int nhl94_instruction_hook(uint32_t pc)
 {
     int mine = 0;
+    /* A site whose contract fails on this cartridge, or whose features are all
+     * unavailable, lets the game's own code run (nhl94_hooks.c). */
+    if (!nhl94_hook_enabled(pc)) return 0;
     /* After the stack resets (game.toml): drop the dead native frames. */
     if (pc == 0x0076C0u || pc == 0x00787Eu || pc == 0x017306u)
         return genesis_guest_stack_reset(pc);
@@ -146,6 +208,51 @@ static int nhl94_netplay_config_adopt(const char *line)
     return 0;
 }
 
+/* A hack or expansion of NHL 94 (2-4 MB league ROMs and 1 MB patches) runs
+ * interpreted (docs/CUSTOM_ROMS_PLAN.md). Accept it when it is recognisably
+ * this game: the original's reset vector and console header, a 1-4 MB image,
+ * and every core hook contract intact (the guest stack resets the game cannot
+ * run without). Features whose hook sites the cartridge changed are switched
+ * off at reset (nhl94_hooks.c) and named here. Pure function of the bytes. */
+static uint32_t be32_at(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+/* The battery save of any other cartridge is its own file: NHL94-<CRC32 of the image>.srm (the
+ * web build mounts every cartridge as NHL94.bin, so the ROM file name cannot tell them apart and a
+ * hack must never load or overwrite the original's save). The original keeps <rom name>.srm. */
+static const char *nhl94_sram_filename(void)
+{
+    static char name[32];
+    if (!genesis_rom_interpreted()) return NULL;
+    snprintf(name, sizeof name, "NHL94-%08X.srm", nhl94_crc32(g_rom, g_rom_loaded_len));
+    return name;
+}
+
+static int nhl94_accept_interpreted_rom(const uint8_t *rom, uint32_t len, char *why, size_t cap)
+{
+    if (len < 0x100000u || len > 0x400000u || (len & 1u)) {
+        snprintf(why, cap, "An NHL 94 hack is 1-4 MB; this file is %u bytes.", (unsigned)len);
+        return 0;
+    }
+    if (be32_at(rom + 0) != 0x00FFFFF6u || be32_at(rom + 4) != 0x000200u ||
+        memcmp(rom + 0x100, "SEGA", 4) != 0) {
+        snprintf(why, cap, "It does not start like NHL 94 (reset vector or console header differ).");
+        return 0;
+    }
+    uint32_t avail = nhl94_hooks_verify(rom, len);
+    if (!(avail & NHL94_F_CORE)) {
+        snprintf(why, cap, "It changes code the game needs (%s).", nhl94_feature_reason(NHL94_F_CORE));
+        return 0;
+    }
+    size_t n = 0;
+    why[0] = 0;
+    for (uint32_t f = NHL94_F_VIEW; f <= NHL94_F_BUILDS && n < cap; f <<= 1)
+        if (!(avail & f))
+            n += (size_t)snprintf(why + n, cap - n, "%s%s", n ? ", " : "", nhl94_feature_name(f));
+    if (n && n < cap) snprintf(why + n, cap - n, " off");
+    return 1;
+}
+
 static const char *nhl94_state_unavailable(void) {
     return "NHL 94 has no save-state resume point yet (quicksave/quickload disabled)";
 }
@@ -169,6 +276,9 @@ const GameSpec g_game_spec = {
     /* USA/EU cartridge dump: 1 MB, CRC32 9438F5DD, serial GM T-50656 -00. */
     .expected_rom_crc32     = 0x9438F5DDu,
     .expected_rom_size      = 0x100000u,
+    /* Hacks and expansions of it run interpreted. */
+    .accept_interpreted_rom = nhl94_accept_interpreted_rom,
+    .sram_filename          = nhl94_sram_filename,
 
     /* The engine's interpreter floor is unconditional (upstream 2026-12):
      * a dispatch miss runs correctly on the interpreter and is reported in
@@ -193,7 +303,7 @@ const GameSpec g_game_spec = {
     .dispatch_main_loop_pc  = 0u,
     .call_periodic          = NULL,
 
-    .on_post_reset          = nhl94_rs_apply,   /* roster pack (nhl94_roster_sets.c) */
+    .on_post_reset          = nhl94_post_reset, /* hook contracts, then the roster pack */
     .on_frame_pre           = NULL,
     .on_frame_post          = NULL,
     .on_hblank              = NULL,
