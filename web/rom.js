@@ -20,6 +20,7 @@ import { romProblem } from './launch_env.js';
 import { parseRoster } from './picker.js';
 import { normalizeRom, profileRom, PROFILE_VERSION, FEATURE_NAME, F, modeAllowed, sizeText } from './rom_profile.js';
 import { showDialog } from './site.js';
+import { isZip, romFromZip } from './unzip.js';
 export { sizeText };
 
 const NAME = 'NHL94.bin';
@@ -108,18 +109,33 @@ export function missingModes(p) {
     .filter(([m]) => !modeAllowed(m, p.avail)).map(([, t]) => t).join(', ');
 }
 
+const EMPTY_TEXT = 'Your NHL ’94 game file (NHL94.bin, or the .zip it came in): choose it, or drop it anywhere on this page.';
+// A chosen or dropped file's bytes: a .zip is opened and its game file taken out.
+async function readGameFile(f) {
+  const MAX = 0x400000 + 512;
+  if (f.size > 16 * 0x100000) return { error: `that file is ${sizeText(f.size)}; an NHL ’94 ROM is 1 to 4 MB` };
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  if (isZip(bytes)) {
+    const r = await romFromZip(bytes, MAX);
+    return r.bytes && r.bytes.length > MAX ? { error: 'the game file in that .zip is too big for an NHL ’94 ROM' } : r;
+  }
+  if (bytes.length > MAX) return { error: `that file is ${sizeText(bytes.length)}; an NHL ’94 ROM is 1 to 4 MB` };
+  return { bytes, name: f.name };
+}
+
 export function initRom(root, onChange = () => {}) {
   root.classList.add('rom-body');
   root.innerHTML = `
     <div class="rom-row">
-      <span class="rom-state">Your NHL ’94 game file: needed for rooms on the original game.</span>
+      <span class="rom-state">${EMPTY_TEXT}</span>
       <button type="button" class="rom-pick">Choose game file…</button>
-      <input type="file" accept=".bin,.md,.gen,.smd" hidden>
+      <input type="file" accept=".bin,.md,.gen,.smd,.zip" hidden>
       <button type="button" class="link rom-forget" hidden>Remove file</button>
     </div>
     <details class="hint"><summary>Which file? (it stays on your computer)</summary>
       <p>The game runs from your own copy of the NHL Hockey ’94 cartridge image (Sega Genesis, USA:
-        <code>NHL94.bin</code>, CRC32 <code>9438F5DD</code>). Your NHL94.bin stays in this browser and is never
+        <code>NHL94.bin</code>, CRC32 <code>9438F5DD</code>). The .zip it often comes in works as it is: the page
+        finds the file inside. You choose it once: it stays in this browser for your next visits, and it is never
         uploaded (custom ROMs are different, see below).
         <a href="https://www.nhl94.com/multimedia/apps/nhl94_original_bin.zip" target="_blank" rel="noopener noreferrer">Where to get NHL94.bin</a></p>
     </details>
@@ -127,13 +143,13 @@ export function initRom(root, onChange = () => {}) {
       <div class="rom-row">
         <span class="rom-lib-state">Custom ROMs: none yet (optional).</span>
         <button type="button" class="rom-import secondary">Import custom ROM…</button>
-        <input type="file" class="rom-import-file" accept=".bin,.md,.gen,.smd" hidden>
+        <input type="file" class="rom-import-file" accept=".bin,.md,.gen,.smd,.zip" hidden>
       </div>
       <p class="rom-lib-msg hint" role="status" hidden></p>
       <ul class="rom-list"></ul>
       <details class="hint"><summary>About custom ROMs</summary>
         <p>A custom ROM is a fan-made hack of NHL ’94 (new rosters, teams, graphics, rules), 1 to 4 MB. Use the
-          unzipped ROM file (.bin, .md, .gen or .smd); a patch (.ips, .bps) must be applied to the ROM first.
+          ROM file (.bin, .md, .gen or .smd) or the .zip it came in; a patch (.ips, .bps) must be applied to the ROM first.
           Import one and you can choose it under “ROM” when you create a room or in Practice. The page checks it
           first and lists what it plays: some extras of this site may be off for a hack. Player picks are off with
           custom ROMs (they use their own rosters).</p>
@@ -155,28 +171,25 @@ export function initRom(root, onChange = () => {}) {
     if (bytes && !rom.roster) console.warn('nhl94: this ROM’s rosters do not match the game’s table: no player picks');
     // The lobby's disc fingerprint: rooms only take players with the same image.
     rom.fp = bytes ? [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('') : '';
-    if (bytes) show('✓ Game file ready (NHL ’94).', 'ok'); else show('Your NHL ’94 game file: needed for rooms on the original game.');
+    if (bytes) show('✓ Game file ready (NHL ’94). It stays in this browser for next time.', 'ok'); else show(EMPTY_TEXT);
     forget.hidden = !bytes;
     pick.textContent = bytes ? 'Change file…' : 'Choose game file…';
     pick.classList.toggle('secondary', !!bytes);
     onChange(rom);
   }
-  file.addEventListener('change', async () => {
+  file.addEventListener('change', () => {
     const f = file.files[0];
     file.value = '';
-    if (!f) return;
-    if (f.size > 0x400000 + 512) { show(`That isn’t the original NHL ’94 game file (${sizeText(f.size)}).`, 'err'); return; }
-    const bytes = new Uint8Array(await f.arrayBuffer());
-    const bad = romProblem(bytes);
-    if (bad) {
-      // The likeliest mistake: a hack chosen here. The technical reason stays in the tooltip.
-      show('That isn’t the original NHL ’94 game file. If it is a hack, use “Import custom ROM…” below.', 'err');
-      stateEl.title = bad;
-      return;
-    }
-    stateEl.title = '';
-    await keepOriginal(bytes);
+    if (f) takeFile(f);
   });
+  // Any file given to the page (chosen above, or dropped anywhere on it): the original becomes the game file,
+  // and a hack goes into the custom ROM library (which also recognises the original in another format).
+  async function takeFile(f) {
+    const r = await readGameFile(f).catch(() => ({ error: 'the browser couldn’t read that file' }));
+    if (r.error) { refuse(`Not used: ${r.error}.`); return; }
+    if (!romProblem(r.bytes)) { await keepOriginal(r.bytes); return; }
+    await importCustom(r.bytes, r.name, true);
+  }
   async function keepOriginal(bytes) {
     await stored('put', bytes);
     await adopt(bytes);
@@ -188,6 +201,9 @@ export function initRom(root, onChange = () => {}) {
   const libMsg = lib.querySelector('.rom-lib-msg'), list = lib.querySelector('.rom-list');
   const libFile = lib.querySelector('.rom-import-file');
   const say = (t, cls = '') => { libMsg.textContent = t; libMsg.className = `rom-lib-msg hint ${cls}`; libMsg.hidden = !t; };
+  // A file given to the game file slot that can't be used: said there, unless a game file is in use (its
+  // "ready" line stays true, so the reason goes below it).
+  const refuse = (t) => (rom.bytes ? say(t, 'err') : show(t, 'err'));
   lib.querySelector('.rom-import').addEventListener('click', () => libFile.click());
   rom.refresh = async () => {
     try { rom.library = await libraryList(); } catch (e) {
@@ -227,9 +243,15 @@ export function initRom(root, onChange = () => {}) {
     const f = libFile.files[0];
     libFile.value = '';
     if (!f) return;
-    if (f.size > 0x400000 + 512) { say(`Not imported: that file is ${sizeText(f.size)}; an NHL ’94 hack ROM is at most 4 MB.`, 'err'); return; }
     say('Checking…');
-    const r = await keepRom(new Uint8Array(await f.arrayBuffer()), f.name).catch((e) => ({ error: String(e) }));
+    const g = await readGameFile(f).catch(() => ({ error: 'the browser couldn’t read that file' }));
+    if (g.error) { say(`Not imported: ${g.error}.`, 'err'); return; }
+    await importCustom(g.bytes, g.name, false);
+  });
+  // fromMain: the file came to the game file slot (or a drop), so a refusal is said there too.
+  async function importCustom(bytes, name, fromMain) {
+    say('Checking…');
+    const r = await keepRom(bytes, name).catch((e) => ({ error: String(e) }));
     if (r.retail) {
       // The original belongs in the game file slot above.
       if (rom.bytes) { say('That is the original NHL ’94, which you already have as your game file.', 'ok'); return; }
@@ -237,9 +259,31 @@ export function initRom(root, onChange = () => {}) {
       say('✓ That is the original NHL ’94: it is now your game file.', 'ok');
       return;
     }
-    if (r.error) { say(`Not imported: ${r.error}.`, 'err'); return; }
-    say(`✓ Imported ${cleanName(f.name) || r.profile.name}. Choose it under “ROM” when you create a room or in Practice.`, 'ok');
+    if (r.error) {
+      say('');
+      if (fromMain) refuse(`That file wasn’t used: ${r.error}.`);
+      else say(`Not imported: ${r.error}.`, 'err');
+      return;
+    }
+    say(`✓ Imported ${cleanName(name) || r.profile.name} as a custom ROM. Choose it under “ROM” when you create a room or in Practice.`, 'ok');
+    if (fromMain && !rom.bytes) show(EMPTY_TEXT);
     await rom.refresh();
+  }
+  // Drop a file anywhere on the page (not during a game): the step lights up while one is dragged over.
+  const card = root.closest('.card') || root;
+  const hasFiles = (e) => [...((e.dataTransfer && e.dataTransfer.types) || [])].includes('Files');
+  const usable = () => !document.body.classList.contains('playing') && root.offsetParent !== null;
+  let depth = 0;
+  addEventListener('dragenter', (e) => { if (hasFiles(e) && usable()) { depth++; card.classList.add('rom-drop'); } });
+  addEventListener('dragleave', () => { if (depth && --depth === 0) card.classList.remove('rom-drop'); });
+  addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = usable() ? 'copy' : 'none'; } });
+  addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();   // never let the browser open the file in place of the page
+    depth = 0;
+    card.classList.remove('rom-drop');
+    const f = e.dataTransfer.files[0];
+    if (f && usable()) { card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); takeFile(f); }
   });
   rom.refresh();
   stored('get')

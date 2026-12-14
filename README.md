@@ -60,6 +60,12 @@ The site has two pages:
   - The room's leader can hand the lead to another player, and the others can
     ask for it (it passes if the leader does not answer in 30 seconds). The
     leader can also remove a player from the room.
+  - **Play the CPU now:** one click opens a Classic room the server hosts and
+    starts it against the CPU. The room stays in the list: whoever joins waits
+    in a free seat, and the player gets a "New match with …" button that ends
+    the CPU match and takes both back to the room. If the match ends another
+    way (the player leaves, or the game ends), the one who waited leads the
+    room and can start at once.
   - In a match the room's chat stays beside the game (it can be hidden), and
     **Esc** or **Leave match** goes back to the lobby.
 - **Practice vs CPU** (`offline.html`): any mode against the CPU, with any

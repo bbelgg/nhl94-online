@@ -10,12 +10,49 @@
 <header><div id="conn" class="pill" role="status" aria-live="polite">connecting…</div></header>
 
 <main id="lobby-view">
+  <section class="card" id="phone-card" hidden>
+    <h2>Open this on a computer to play</h2>
+    <p>NHL ’94 Online plays in a computer’s browser with a keyboard or a gamepad. Phones and tablets can’t play
+      yet. Send yourself the link and open it on your computer: there’s nothing to install. The video below
+      shows what it’s like.</p>
+    <div class="btns"><button type="button" id="phone-share">Send me the link</button>
+      <button type="button" class="secondary" id="phone-copy">Copy link</button></div>
+    <p class="hint" id="phone-said" role="status"></p>
+  </section>
+
   <section class="card" id="intro">
-    <p><strong>NHL ’94, the 1993 Sega Genesis hockey classic, online in your browser.</strong> Create a room,
-      send the link to a friend, and play 1 vs 1 or 2 vs 2 the way it was played on one console, or team up to 6 vs 6
-      with everyone on their own position. No install, no sign-up.</p>
+    <h2 class="pitch">NHL ’94 online, in your browser</h2>
+    <p class="lead">The 1993 Sega Genesis hockey classic, online with rollback netcode so your own skater answers
+      at once. No install, no sign-up.</p>
+    <div class="row start">
+      <button type="button" id="hero-play">Play the CPU now</button>
+      <a href="#rooms-card">Find a game</a>
+      <a href="offline.html">Practice offline</a>
+    </div>
+    <p class="hint">You need a keyboard or a gamepad, and your own NHL ’94 game file (step 1 below).</p>
+    <!-- The demo: our own poster until a click, then YouTube's no-cookie player (app.js). -->
+    <figure id="video-slot">
+      <button type="button" id="video-play" aria-label="Play the 85-second demo video (YouTube)">
+        <img src="demo-poster.webp" alt="Four players' screens of one 6 vs 6 match" width="1280" height="720">
+        <span class="video-icon" aria-hidden="true"></span>
+      </button>
+      <figcaption class="hint">The 85-second demo. It plays from YouTube when you press play.</figcaption>
+    </figure>
+    <ul class="points">
+      <li><strong>Everyone on their own skater.</strong> 6 vs 6 or 4 vs 4 with one position each, up to 12 people,
+        or Classic 1 vs 1 and 2 vs 2 the way it was played on one console.</li>
+      <li><strong>Play right away.</strong> Start against the CPU in one click; anyone who joins plays you in the
+        next match.</li>
+      <li><strong>The server hosts the match.</strong> Nobody’s tab or connection holds the game up, and a player
+        who drops is taken over by the CPU.</li>
+      <li><strong>Couch and league play.</strong> Up to four people on one computer, and custom ROMs (league hacks)
+        that friends get from the room.</li>
+    </ul>
     <details class="hint" id="whats-new"><summary>What’s new</summary>
       <ul>
+        <li><strong>Play the CPU now.</strong> One click starts a game against the CPU in a room this server hosts.
+          The room stays open: whoever joins waits in a seat, and you get a button to end your match and play them in a new one.</li>
+        <li><strong>Easier game file.</strong> Drop your game file on the page, or the .zip it came in.</li>
         <li><strong>Y for goalie control.</strong> Custom ROMs that use a 6-button pad’s Y to take control of
           your goalie (NHL 11, the 2024 and 2025 AC editions, NHL 2026) now show a Y button in the controls.</li>
         <li><strong>Custom ROMs (hacks).</strong> Import an NHL ’94 hack ROM under step 1, then choose it under
@@ -25,9 +62,9 @@
           “Add local player” to seat more people at your computer (up to three), each on a gamepad or the keyboard.
           In Classic they can sit on either team; in 4 vs 4 and 6 vs 6 each has a position of their own, and two or
           more people at one computer share one view of the ice that follows the puck. Everyone steers by the
-          screen, whichever team they play for, and each person’s name tag has the colour of their star. A match
-          still needs two computers: alone in a room, “Play on this computer” opens the same teams in Practice,
-          which now takes up to four people too.</li>
+          screen, whichever team they play for, and each person’s name tag has the colour of their star. Alone in a room
+          the server hosts, “Start vs CPU” plays the same teams online; in a room your browser hosts, “Play on this
+          computer” opens them in Practice, which takes up to four people too.</li>
         <li><strong>Smaller name tags.</strong> The player names above the skaters take less of the ice.</li>
         <li><strong>Leaving a match.</strong> When a match your browser hosts loses a player, the CPU takes over
           their player and the match goes on. When a match ends (for example the host left), you’re taken back to
@@ -36,20 +73,21 @@
           closed 1 vs 1). When your browser hosts a Classic room, you can take any seat, not just the first.</li>
         <li><strong>Four-player Classic.</strong> The cartridge’s own four-player game: two per team, each player runs the
           skater nearest the puck. Take a seat to pick your team; the CPU plays any empty seat, so 2 vs CPU and
-          2 vs 1 work too, and a friend can join mid-match at the next whistle.</li>
+          2 vs 1 work too.</li>
         <li><strong>Direct connections (beta).</strong> In rooms a player’s browser hosts, the browsers can connect
           to each other directly instead of going through the server.</li>
         <li><strong>Legion of Doom rosters.</strong> Rooms and practice can use the 1996–97 rosters (from NHL ’97)
           instead of the original ones.</li>
       </ul>
     </details>
-    <p class="hint dev">This is a development server in Helsinki, Finland, with limited capacity. You are welcome to
-      play, but it may be updated or restarted without notice.</p>
-    <p class="hint">Letting the server host the match is the fairest choice: everyone’s
-      ping is about the same. When a player’s browser hosts, the others’ connections go through Finland to that
-      browser, unless direct connections are on. Direct connections give the lowest ping when the players are near
-      each other, but they show your IP address to the host, and in big rooms the host’s upload has to carry every player.</p>
-    <p class="hint touch-only">Playing needs a keyboard or a gamepad: phones and tablets can’t play yet.</p>
+    <details class="hint" id="about-server"><summary>About this server</summary>
+      <p class="dev">This is a development server in Helsinki, Finland, with limited capacity. You are welcome to
+        play, but it may be updated or restarted without notice.</p>
+      <p>Letting the server host the match is the fairest choice: everyone’s ping is about the same. When a
+        player’s browser hosts, the others’ connections go through Finland to that browser, unless direct
+        connections are on. Direct connections give the lowest ping when the players are near each other, but
+        they show your IP address to the host, and in big rooms the host’s upload has to carry every player.</p>
+    </details>
   </section>
 
   <div id="notice" class="notice" role="alert" hidden><span></span><button type="button" class="link">Dismiss</button></div>
@@ -64,7 +102,10 @@
   <section class="card" id="rooms-card">
     <div class="row">
       <h2><span class="num">3</span> Rooms</h2>
-      <button id="open-create">Create room</button>
+      <div class="row">
+        <button id="quick-play" class="secondary" hidden title="A Classic room hosted by this server: you start against the CPU, and anyone who joins plays you in the next match">Play the CPU now</button>
+        <button id="open-create">Create room</button>
+      </div>
     </div>
     <p id="rooms-gate" class="hint">Add your game file (step 1) to play the original game. Rooms marked “custom ROM” can be joined without it.</p>
     <p id="server-status" class="hint"></p>

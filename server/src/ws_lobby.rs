@@ -148,6 +148,11 @@ struct Lobby {
     /// A match is running right now: set by `start`, cleared and set again by
     /// the host's `match_state` (the server cannot see a match end).
     in_match: bool,
+    /// The players (lobby player ids, local players' owners included) the
+    /// current match was launched with. Only they get relay tickets: someone
+    /// who sat down in a free seat of a running server-hosted match waits for
+    /// the next one (`handle_join`), it has no wire slot in this one.
+    match_players: Vec<(String, usize)>,
     /// This room's match counts against the server's capacity: reserved by
     /// `start`, released when the host says the match ended (`match_state`),
     /// when its server-hosted authority exits, or with the room. The web page
@@ -1374,6 +1379,21 @@ impl Lobby {
     /// relay hub is seat 0. Server-hosted: slot 0 belongs to the spawned
     /// process, so every human -- the creator too -- is a plain guest at
     /// seat + 1 and none of them is the relay host.
+    /// The player sits where the running match's launch put it: only then
+    /// is its wire slot its own (a player who left and sat down again, or
+    /// changed seats, would take someone else's place in the match).
+    fn in_launch_seat(&self, player_id: &str) -> bool {
+        self.match_players
+            .iter()
+            .any(|(p, seat)| p == player_id && self.seat_of(player_id) == Some(*seat))
+    }
+
+    /// Seated for the next match of a running server-hosted match it is not
+    /// part of (`waits_for_next_match`).
+    fn waits_out(&self, player_id: &str) -> bool {
+        relay_match_running(self) && self.runs_server_hosted() && !self.in_launch_seat(player_id)
+    }
+
     fn relay_slot_for(&self, player_id: &str) -> Result<(u8, bool), &'static str> {
         let seat = self.seat_of(player_id);
         if self.runs_server_hosted() {
@@ -1601,6 +1621,10 @@ struct LobbyListRow<'a> {
     /// join would be refused `full` however many player seats the launch left
     /// open (a late joiner stays in the gallery table until it leaves).
     joinable: bool,
+    /// A server-hosted match runs and a player seat is free: a joiner sits
+    /// down and waits for the room's next match (`waits_for_next_match`).
+    /// Additive: an older client ignores the key.
+    next_match_join: bool,
     /// The host's own round trip to this server in ms (what its client last
     /// reported with `automatch_rtt`), -1 when unknown. A browser estimates a
     /// room's latency as its own round trip plus this one: before joining
@@ -1749,6 +1773,7 @@ fn lobby_list_json_filtered(
             in_progress: l.late_join && l.in_match,
             playing: l.playing,
             joinable: late_room_joinable(l),
+            next_match_join: waits_for_next_match(l),
             host_rtt_ms: hub
                 .clients
                 .get(&l.host_player_id)
@@ -2086,6 +2111,20 @@ fn start_transport(
         return Err("ice_needs_two_players");
     }
     Ok((StartTransport::Ice, why))
+}
+
+/// A running match this server hosts with a free player seat: a joiner sits
+/// down there and waits for the room's next match (it gets no relay ticket
+/// for this one, `match_players`).
+fn waits_for_next_match(l: &Lobby) -> bool {
+    l.playing
+        && !l.late_join
+        && l.runs_server_hosted()
+        /* Launched, not between `start`'s admission and its launch (a joiner
+         * there would be seated into the match itself, uncounted). */
+        && !l.match_players.is_empty()
+        && player_count(l) < l.max_slots
+        && l.slots.iter().any(|s| s.is_none())
 }
 
 /// A running late-join room seats every joiner in the gallery, so it is
@@ -2445,6 +2484,7 @@ async fn emit_lobby_update(hub: &WsLobbyHub, lobby_id: &str) {
             "late_join": l.late_join,
             "in_progress": l.late_join && l.in_match,
             "joinable": late_room_joinable(l),
+            "next_match_join": waits_for_next_match(l),
             "max_spectators": l.spectators.len(),
             "spectator_count": l.spectator_count(),
             "spectator_slot_base": SPECTATOR_SLOT_BASE,
@@ -2814,24 +2854,31 @@ async fn client_leave(state: &AppState, player_id: &str) {
         let asker = lobby
             .lead_request
             .as_ref()
-            .filter(|r| r.player_id != player_id)
+            .filter(|r| r.player_id != player_id && !lobby.waits_out(&r.player_id))
             .and_then(|r| lobby.slots.iter().flatten().find(|s| s.player_id == r.player_id));
         let next_host = (creator_leaving && passes)
             .then(|| {
                 asker
                     .or_else(|| {
-                        /* Never a local player: it has no connection to lead. */
-                        lobby
-                            .slots
-                            .iter()
-                            .flatten()
-                            .find(|s| s.player_id != player_id && s.local_of.is_none())
+                        /* Never a local player: it has no connection to lead.
+                         * A player of the running match first: one waiting
+                         * for the next match must not end this one. */
+                        let candidates = || {
+                            lobby
+                                .slots
+                                .iter()
+                                .flatten()
+                                .filter(|s| s.player_id != player_id && s.local_of.is_none())
+                        };
+                        candidates()
+                            .find(|s| !lobby.waits_out(&s.player_id))
+                            .or_else(|| candidates().next())
                     })
                     .map(|s| (s.player_id.clone(), s.display_name.clone()))
             })
             .flatten();
         if (creator_leaving && next_host.is_none()) || automatch_emptied {
-            Some((lid, true, String::new()))
+            Some((lid, true, String::new(), false))
         } else {
             let name = lobby
                 .everyone()
@@ -2839,6 +2886,7 @@ async fn client_leave(state: &AppState, player_id: &str) {
                 .map(|s| s.display_name.clone())
                 .unwrap_or_default();
             let mut emptied = false;
+            let mut match_over = false;
             if let Some(lobby) = g.lobbies.get_mut(&lid) {
                 let leaver_in_gallery = lobby.seat_of(player_id).is_some_and(is_spectator_seat);
                 /* The computer and its local players go together. */
@@ -2861,6 +2909,24 @@ async fn client_leave(state: &AppState, player_id: &str) {
                  * already destroys it above; this covers a creator who is
                  * not the last one out.) */
                 emptied = lobby.server_hosted() && lobby.member_ids().is_empty();
+                /* The last player of a server-hosted match left (typically
+                 * one playing the CPU alone) while others wait in the room
+                 * for the next match: the match is over now, not when the
+                 * idle relay notices, so the room can start again at once.
+                 * By the relay too: a player whose lobby connection dropped
+                 * has no seat but may still be playing. */
+                if relay_match_running(lobby)
+                    && lobby.runs_server_hosted()
+                    && !emptied
+                    && !lobby.slots.iter().flatten().any(|s| lobby.in_launch_seat(&s.player_id))
+                    && state.ws_relay.others_connected(&lid, lobby.session_id, player_id) == 0
+                {
+                    info!(lobby_id = %lid, "match ended: its last player left the room");
+                    lobby.playing = false;
+                    lobby.in_match = false;
+                    lobby.relay_idle_since = None;
+                    match_over = true;
+                }
                 if let Some((next, _)) = &next_host {
                     pass_lead(lobby, next);
                 } else if lobby.lead_request.as_ref().is_some_and(|r| r.player_id == player_id) {
@@ -2874,13 +2940,16 @@ async fn client_leave(state: &AppState, player_id: &str) {
                 _ if !name.is_empty() => format!("{name} has left"),
                 _ => String::new(),
             };
-            Some((lid, emptied, name))
+            Some((lid, emptied, name, match_over))
         }
     };
-    if let Some((lid, is_host, name)) = action {
+    if let Some((lid, is_host, name, match_over)) = action {
         if is_host {
             destroy_lobby(state, &lid).await;
         } else {
+            if match_over {
+                stop_host_child(hub, &lid).await;
+            }
             emit_lobby_update(hub, &lid).await;
             broadcast_list(hub).await;
             if !name.is_empty() {
@@ -3257,7 +3326,7 @@ async fn handle_text(
         "set_match_caps" => handle_set_match_caps(hub, player_id, msg).await?,
         "set_host_endpoint" => handle_set_host_endpoint(hub, player_id, peer_ip, msg).await?,
         "path_report" => handle_path_report(hub, player_id, msg).await?,
-        "match_state" => handle_match_state(hub, player_id, msg).await?,
+        "match_state" => handle_match_state(state, player_id, msg).await?,
         "start" => handle_start(state, player_id, msg).await?,
         "leave" => {
             /* Leaving ends this player's place on the match relay too. (A
@@ -3542,6 +3611,9 @@ async fn handle_relay_ticket(state: &AppState, player_id: &str) -> Result<(), St
             {
                 Err("relay_not_requested")
             }
+            /* Seated after the launch (a free seat of a running server-hosted
+             * match): no wire slot in this match, so no ticket. */
+            Some(l) if !l.in_launch_seat(player_id) => Err("not_in_match"),
             Some(l) => l.relay_slot_for(player_id).map(|(slot, is_host)| {
                 (l.lobby_id.clone(), l.session_id, slot, is_host, l.runs_server_hosted())
             }),
@@ -3866,6 +3938,7 @@ async fn handle_create(
                 started: false,
                 late_join,
                 in_match: false,
+                match_players: Vec::new(),
                 playing: false,
                 started_at: None,
                 run_kind: None,
@@ -4320,7 +4393,14 @@ fn seat_joiner_locked(
          * player seat of a launched match is not the joiner's to take (it had
          * no wire slot in the session, yet minted a relay ticket for one). */
         let late_in_match = lobby.in_match || lobby.playing;
-        let seat = if late_in_match {
+        /* A running match this server hosts: the joiner takes a free player
+         * seat and waits there for the room's next match (no relay ticket for
+         * this one: `match_players`). The leader, typically playing the CPU
+         * alone, sees them and can start a new match with them. */
+        let waits_for_next = waits_for_next_match(lobby);
+        let seat = if waits_for_next {
+            lobby.slots.iter().position(|s| s.is_none()).unwrap()
+        } else if late_in_match {
             match lobby.spectators.iter().position(|s| s.is_none()) {
                 Some(i) => spectator_seat(i),
                 None => return SeatResult::Err("full"),
@@ -4481,6 +4561,15 @@ async fn handle_kick(state: &AppState, player_id: &str, msg: InMsg) -> Result<()
             .map(|s| s.display_name.clone())
             .unwrap_or_default();
         let victim_meta = kick_meta.clone();
+        /* Out of the running match too: back in the room later (the same
+         * connection, after the block) it must not find its launch seat and
+         * wire slot waiting for it. */
+        let gone: Vec<String> = lobby
+            .everyone()
+            .filter(|x| x.player_id == victim || x.local_of.as_deref() == Some(victim.as_str()))
+            .map(|x| x.player_id.clone())
+            .collect();
+        lobby.match_players.retain(|(p, _)| !gone.contains(p));
         /* The owner's seat and its local players' seats. Kicking a local
          * seat removes the computer; the ban keys are the owner's. */
         for cell in lobby.slots.iter_mut().chain(lobby.spectators.iter_mut()) {
@@ -4650,6 +4739,15 @@ fn swap_refusal(l: &Lobby, from: usize, to: usize) -> Option<&'static str> {
         let Some(Some(occupant)) = l.seat(seat) else {
             continue;
         };
+        /* A player of the running match keeps its launch seat: elsewhere it
+         * has no wire slot (`in_launch_seat`), so a move would put it out of
+         * its own match, and a leader's `match_state` would stop counting. */
+        if occupant.local_of.is_none()
+            && relay_match_running(l)
+            && l.in_launch_seat(&occupant.player_id)
+        {
+            return Some("match_running");
+        }
         if occupant.local_of.is_some() {
             if l.playing {
                 return Some("match_running");
@@ -5622,11 +5720,15 @@ async fn start_lobby(
             break 'prep Err("gone");
         };
         let n = player_count(lobby);
-        /* A match needs two computers; people at one are Practice. */
-        if lobby.computer_count() < 2 {
+        let caps_for_relay = fresh_caps.as_ref().or(lobby.match_caps.as_ref()).cloned();
+        /* A match needs two computers; people at one are Practice. A room this
+         * server hosts is the exception: its authority is the second peer, so
+         * one computer can play the CPU while the room stays open for others
+         * (they wait in a free seat for the next match, `handle_join`). */
+        let solo_ok = caps_server_host(&caps_for_relay) && hub.server_host;
+        if lobby.computer_count() < if solo_ok { 1 } else { 2 } {
             break 'prep Err("need_players");
         }
-        let caps_for_relay = fresh_caps.as_ref().or(lobby.match_caps.as_ref()).cloned();
         /* Defence in depth: the entry points already refuse or strip it. */
         if caps_server_host(&caps_for_relay) && !hub.server_host {
             break 'prep Err("server_host_unavailable");
@@ -5695,6 +5797,7 @@ async fn start_lobby(
         }
         if let Some(l) = g.lobbies.get_mut(&lid) {
             l.playing = true;
+            l.match_players.clear();
             l.started_at = Some(Instant::now());
             l.run_kind = Some(start_kind(&caps_for_relay));
             l.direct_run = caps_direct(&caps_for_relay);
@@ -5741,6 +5844,12 @@ async fn start_lobby(
         }
         lobby.session_id = sid;
         lobby.started = true;
+        lobby.match_players = lobby
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|s| (s.player_id.clone(), i)))
+            .collect();
         /* Join in progress needs the host relay: ICE carries exactly one peer
          * pair, so a late joiner could never connect to a match that runs on
          * it. Such a room is not joinable in progress (in_match false, no
@@ -5999,6 +6108,7 @@ fn kick_keys(account: Option<&str>, player_id: &str, peer_ip: &str) -> Vec<Strin
 fn may_lead(l: &Lobby, player_id: &str) -> bool {
     l.seat_of(player_id)
         .is_some_and(|s| s < l.slots.len() && !l.is_local_seat(s))
+        && !l.waits_out(player_id)
 }
 
 /// The leader hands the room to another member (`to_player_id`).
@@ -7177,6 +7287,7 @@ async fn form_match(state: &AppState, p: Pending) {
                 started: false,
                 late_join: false,
                 in_match: false,
+                match_players: Vec::new(),
                 playing: false,
                 started_at: None,
                 run_kind: None,
@@ -7697,8 +7808,10 @@ async fn handle_server_chat(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Re
 /// The host tells the server a match started / ended in its room. Only a room
 /// that asked for join in progress cares: its list row says "in progress" and
 /// a join is let in while it is true.
-async fn handle_match_state(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Result<(), String> {
+async fn handle_match_state(state: &AppState, player_id: &str, msg: InMsg) -> Result<(), String> {
+    let hub = &state.ws_lobby;
     let running = msg.running.unwrap_or(false);
+    let mut stop_child = false;
     let lid = {
         let mut g = hub.inner.lock().await;
         let Some(lid) = g.clients.get(player_id).and_then(|c| c.lobby_id.clone()) else {
@@ -7710,17 +7823,43 @@ async fn handle_match_state(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Re
         if l.host_player_id != player_id {
             return Ok(());
         }
+        /* A leader who waits for the next match (the match's own players all
+         * left) did not play this one: its end comes from the authority or
+         * the idle relay, not from this client. */
+        if l.waits_out(player_id) {
+            return Ok(());
+        }
         /* The match ended in any room, join in progress or not: it no longer
          * counts against the match budget. (`running: true` reserves nothing;
          * only `start` does, under the limit.) */
         if !running && l.playing {
             info!(lobby_id = %lid, "match ended (host)");
             l.playing = false;
+            /* A server-hosted match its leader played alone (against the CPU,
+             * typically to start a new match with someone who joined): its
+             * authority has nobody left to play for, so it stops now rather
+             * than at the room's next start or end. */
+            /* Alone by the relay, not by the seats: a player whose lobby
+             * connection dropped has no seat but may still be playing. */
+            /* Nor while another player of the match still sits in the room
+             * (off the relay for a moment, reconnecting). */
+            let alone = l.runs_server_hosted()
+                && state.ws_relay.others_connected(&lid, l.session_id, player_id) == 0
+                && !l
+                    .slots
+                    .iter()
+                    .flatten()
+                    .any(|s| s.player_id != player_id && l.in_launch_seat(&s.player_id));
             if !l.late_join {
                 drop(g);
+                if alone {
+                    stop_host_child(hub, &lid).await;
+                }
+                emit_lobby_update(hub, &lid).await;
                 broadcast_list(hub).await;
                 return Ok(());
             }
+            stop_child = alone;
         }
         if !l.late_join {
             return Ok(());
@@ -7738,6 +7877,9 @@ async fn handle_match_state(hub: &WsLobbyHub, player_id: &str, msg: InMsg) -> Re
         l.in_match = running;
         lid
     };
+    if stop_child {
+        stop_host_child(hub, &lid).await;
+    }
     emit_lobby_update(hub, &lid).await;
     broadcast_list(hub).await;
     Ok(())
@@ -8121,6 +8263,7 @@ mod game_scope_tests {
                 started: false,
                 late_join: false,
                 in_match: false,
+                match_players: Vec::new(),
                 playing: false,
                 started_at: None,
                 run_kind: None,
@@ -8592,6 +8735,7 @@ mod spectator_tests {
             started: false,
             late_join: false,
             in_match: false,
+            match_players: Vec::new(),
             playing: false,
             started_at: None,
             run_kind: None,
@@ -8628,7 +8772,7 @@ mod spectator_tests {
         }
     }
 
-    fn test_state(hub: WsLobbyHub) -> crate::AppState {
+    pub(super) fn test_state(hub: WsLobbyHub) -> crate::AppState {
         crate::AppState {
             pool: sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
             config: std::sync::Arc::new(crate::config::Config::default()),
@@ -9148,16 +9292,16 @@ mod spectator_tests {
         l.in_match = false;
         l.last_launch = None;
         let (hub, _rx) = hub_with_clients(l, &["host", "spec"]).await;
-        handle_match_state(&hub, "host", imsg(r#"{"op":"match_state","running":true}"#))
+        handle_match_state(&test_state(hub.clone()), "host", imsg(r#"{"op":"match_state","running":true}"#))
             .await
             .unwrap();
         assert!(!hub.inner.lock().await.lobbies["L"].in_match, "no launch: refused");
         hub.inner.lock().await.lobbies.get_mut("L").unwrap().last_launch = Some(json!({"op": "launch"}));
-        handle_match_state(&hub, "host", imsg(r#"{"op":"match_state","running":true}"#))
+        handle_match_state(&test_state(hub.clone()), "host", imsg(r#"{"op":"match_state","running":true}"#))
             .await
             .unwrap();
         assert!(hub.inner.lock().await.lobbies["L"].in_match);
-        handle_match_state(&hub, "host", imsg(r#"{"op":"match_state","running":false}"#))
+        handle_match_state(&test_state(hub.clone()), "host", imsg(r#"{"op":"match_state","running":false}"#))
             .await
             .unwrap();
         assert!(!hub.inner.lock().await.lobbies["L"].in_match);
@@ -9281,7 +9425,7 @@ mod spectator_tests {
             c
         });
         let off: InMsg = serde_json::from_str(r#"{"op":"match_state","running":false}"#).unwrap();
-        handle_match_state(&hub, "A-host", off).await.unwrap();
+        handle_match_state(&test_state(hub.clone()), "A-host", off).await.unwrap();
         start_lobby(&state, "C", None, Some("C-host"), true).await.unwrap();
         /* a room closing frees its place too */
         destroy_lobby(&state, "B").await;
@@ -9561,6 +9705,137 @@ mod spectator_tests {
         hub.inner.lock().await.lobbies.get_mut("A").unwrap().playing = true;
         client_leave(&state, "A-g2").await;
         assert!(!hub.inner.lock().await.lobbies.contains_key("A"));
+    }
+
+    /// One computer may start a room this server hosts (the authority is the
+    /// second peer); a player-hosted room still needs two.
+    #[tokio::test]
+    async fn a_server_hosted_room_starts_with_one_computer() {
+        let (mut hub, _rx) = hub_with_clients(server_hosted_room("A", 1), &["A-host"]).await;
+        hub.server_host = true;
+        let state = test_state(hub.clone());
+        assert_ne!(start_lobby(&state, "A", None, Some("A-host"), true).await, Err("need_players"));
+        let (hub, _rx) = hub_with_clients(relay_room("B", 1), &["B-host"]).await;
+        let state = test_state(hub.clone());
+        assert_eq!(start_lobby(&state, "B", None, Some("B-host"), true).await, Err("need_players"));
+    }
+
+    /// A running server-hosted match: a joiner sits in a free player seat and
+    /// waits for the next match (no relay ticket for this one); the leader
+    /// ending the match frees the room to start again.
+    #[tokio::test]
+    async fn a_joiner_waits_in_a_free_seat_of_a_running_server_hosted_match() {
+        let mut l = server_hosted_room("A", 1);
+        l.max_slots = 2;
+        l.slots.truncate(2);
+        l.started = true;
+        l.playing = true;
+        l.run_kind = Some(MatchKind::Server);
+        l.match_players = vec![("A-host".into(), 0)];
+        let (mut hub, mut rx) = hub_with_clients(l, &["A-host"]).await;
+        hub.server_host = true;
+        let mut c = test_client("A-g1");
+        let mut grx = c.tx.subscribe();
+        c.lobby_id = None;
+        hub.inner.lock().await.clients.insert("A-g1".into(), c);
+        assert!(waits_for_next_match(&hub.inner.lock().await.lobbies["A"]));
+        hub.inner.lock().await.lobbies.get_mut("A").unwrap().game_version = normalize_game_version(None);
+        handle_join(&hub, "A-g1", "1.2.3.4", op(r#"{"op":"join","lobby_id":"A"}"#)).await.unwrap();
+        let joined = drain(&mut grx);
+        {
+            let g = hub.inner.lock().await;
+            assert_eq!(g.lobbies["A"].seat_of("A-g1"), Some(1), "a player seat, not the gallery: {joined:?}");
+            assert!(!waits_for_next_match(&g.lobbies["A"]), "full now");
+        }
+        let state = test_state(hub.clone());
+        drain(&mut grx);
+        handle_relay_ticket(&state, "A-g1").await.unwrap();
+        let m = drain(&mut grx);
+        assert!(m.iter().any(|m| m["op"] == "relay_ticket" && m["error"] == "not_in_match"), "{m:?}");
+        /* the leader, who was in the launch, still gets one */
+        drain(rx.get_mut("A-host").unwrap());
+        handle_relay_ticket(&state, "A-host").await.unwrap();
+        let m = drain(rx.get_mut("A-host").unwrap());
+        assert!(m.iter().any(|m| m["op"] == "relay_ticket" && m["ok"] == true), "{m:?}");
+        /* the waiter may not take the lead, nor end the match as leader */
+        assert!(!may_lead(&hub.inner.lock().await.lobbies["A"], "A-g1"));
+        handle_transfer_host(&hub, "A-host", op(r#"{"op":"transfer_host","to_player_id":"A-g1"}"#))
+            .await
+            .unwrap();
+        assert_eq!(hub.inner.lock().await.lobbies["A"].host_player_id, "A-host");
+        hub.inner.lock().await.lobbies.get_mut("A").unwrap().host_player_id = "A-g1".into();
+        handle_match_state(&state, "A-g1", op(r#"{"op":"match_state","running":false}"#)).await.unwrap();
+        assert!(relay_match_running(&hub.inner.lock().await.lobbies["A"]), "a waiter's end is ignored");
+        hub.inner.lock().await.lobbies.get_mut("A").unwrap().host_player_id = "A-host".into();
+        /* a match player sitting down elsewhere has no ticket: the wire slot
+         * of that seat is someone else's in this match */
+        {
+            let mut g = hub.inner.lock().await;
+            let l = g.lobbies.get_mut("A").unwrap();
+            l.slots.swap(0, 1);
+            assert!(!l.in_launch_seat("A-host"));
+            l.slots.swap(0, 1);
+            assert!(l.in_launch_seat("A-host"));
+        }
+        /* the leader ends its solo match: the room may start again */
+        handle_match_state(&state, "A-host", op(r#"{"op":"match_state","running":false}"#)).await.unwrap();
+        assert!(!relay_match_running(&hub.inner.lock().await.lobbies["A"]));
+        /* a player-hosted running match still sends joiners to the gallery (none here: full) */
+        let mut p = relay_room("P", 1);
+        p.playing = true;
+        p.run_kind = Some(MatchKind::Relay);
+        assert!(!waits_for_next_match(&p));
+    }
+
+    /// The solo leader of a server-hosted match leaves while someone waits:
+    /// the match is over at once and the waiter can start. A match player
+    /// keeps its launch seat while the match runs, a removed one is out of
+    /// the match, and nobody is seated between a start's admission and launch.
+    #[tokio::test]
+    async fn a_solo_match_ends_when_its_player_leaves_a_waiter_behind() {
+        let mut l = server_hosted_room("A", 2);
+        l.started = true;
+        l.playing = true;
+        l.run_kind = Some(MatchKind::Server);
+        l.match_players = vec![("A-host".into(), 0)];
+        let (mut hub, _rx) = hub_with_clients(l, &["A-host", "A-g1"]).await;
+        hub.server_host = true;
+        let state = test_state(hub.clone());
+        {
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert!(l.waits_out("A-g1"));
+            let free = l.slots.iter().position(|s| s.is_none()).unwrap();
+            assert_eq!(swap_refusal(l, 0, free), Some("match_running"), "a match player stays put");
+            assert_eq!(swap_refusal(l, 1, free), None, "a waiter may change seats");
+        }
+        client_leave(&state, "A-host").await;
+        {
+            let g = hub.inner.lock().await;
+            let l = &g.lobbies["A"];
+            assert_eq!(l.host_player_id, "A-g1");
+            assert!(!relay_match_running(l), "over at once, not at the idle release");
+        }
+        /* two play, one is removed: not a match player any more */
+        let mut l = server_hosted_room("B", 2);
+        l.started = true;
+        l.playing = true;
+        l.run_kind = Some(MatchKind::Server);
+        l.match_players = vec![("B-host".into(), 0), ("B-g1".into(), 1)];
+        let (mut hub, _rx) = hub_with_clients(l, &["B-host", "B-g1"]).await;
+        hub.server_host = true;
+        let state = test_state(hub.clone());
+        handle_kick(&state, "B-host", op(r#"{"op":"kick","slot":1}"#)).await.unwrap();
+        {
+            let mut g = hub.inner.lock().await;
+            let l = g.lobbies.get_mut("B").unwrap();
+            assert_eq!(l.match_players, vec![("B-host".to_string(), 0)]);
+            assert!(relay_match_running(l), "the leader still plays");
+            /* admitted, not launched yet: no seat for a joiner */
+            assert!(waits_for_next_match(l));
+            l.match_players.clear();
+            assert!(!waits_for_next_match(l));
+        }
     }
 
     #[tokio::test]
@@ -11339,6 +11614,7 @@ mod hub_lock_tests {
                     started: false,
                     late_join: false,
                     in_match: false,
+                    match_players: Vec::new(),
                     playing: false,
                     started_at: None,
                     run_kind: None,
@@ -11369,13 +11645,13 @@ mod hub_lock_tests {
         let (hub, _rxs) = signal_hub().await;
         hub.inner.lock().await.lobbies.get_mut("L").unwrap().playing = true;
         let off: InMsg = serde_json::from_str(r#"{"op":"match_state","running":false}"#).unwrap();
-        handle_match_state(&hub, "b", off).await.unwrap();
+        handle_match_state(&super::spectator_tests::test_state(hub.clone()), "b", off).await.unwrap();
         assert!(hub.inner.lock().await.lobbies["L"].playing, "a guest cannot end it");
         let off: InMsg = serde_json::from_str(r#"{"op":"match_state","running":false}"#).unwrap();
-        handle_match_state(&hub, "a", off).await.unwrap();
+        handle_match_state(&super::spectator_tests::test_state(hub.clone()), "a", off).await.unwrap();
         assert!(!hub.inner.lock().await.lobbies["L"].playing);
         let on: InMsg = serde_json::from_str(r#"{"op":"match_state","running":true}"#).unwrap();
-        handle_match_state(&hub, "a", on).await.unwrap();
+        handle_match_state(&super::spectator_tests::test_state(hub.clone()), "a", on).await.unwrap();
         assert!(!hub.inner.lock().await.lobbies["L"].playing, "only start reserves a place");
     }
 

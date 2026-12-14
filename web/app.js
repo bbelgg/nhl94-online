@@ -84,7 +84,7 @@ function notice(text) {
   n.hidden = !text;
   if (text) n.scrollIntoView({ block: 'nearest' });
 }
-$('notice').querySelector('button').onclick = () => notice('');
+$('notice').querySelector('button').onclick = () => { notice(''); state.playAfterRom = 0; };
 
 // ── lobby connection ─────────────────────────────────────────────────────────
 function send(o) {
@@ -111,11 +111,15 @@ function connect() {
       setConn('chat offline', 'warn');
       $('chat-input').disabled = true;
       $('chat-input').placeholder = 'Chat is offline (lost the server connection)';
+      renderNextMatch();   // its button needs this connection
       return;
     }
     setConn('reconnecting…', 'warn');
     direct.closeAll(false);
     state.pendingJoin = null;
+    // A create or join that was never answered: no later room starts or readies by itself.
+    state.quickStart = false;
+    state.autoReady = false;
     if (state.lobby) {
       showLobby();
       notice('The connection to the server dropped, so you left the room. Join it again when it reconnects.');
@@ -140,9 +144,11 @@ function onMessage(m) {
       state.playerId = m.player_id;
       // Whether this server can host a room's match itself (a headless authority).
       state.serverHost = !!m.server_host;
+      state.welcomed = true;
       // Whether it passes custom ROMs on (rom_cache.rs): without it, rooms are on the original only.
       state.customRoms = !!m.custom_roms;
       $('host-row').hidden = !state.serverHost;
+      $('quick-play').hidden = !state.serverHost;
       $('open-create').disabled = !state.rom && !(state.customRoms && state.library.length);
       send({ op: 'hello', display_name: myName(), ...GAME });
       break;
@@ -157,11 +163,15 @@ function onMessage(m) {
       renderServerStatus();
       renderRoomControl();
       followInvite();
+      rejoinAfterNewMatch();
       break;
     case 'created':
     case 'joined':
       state.mySlot = m.local_slot;
-      state.wantReady = false;
+      // Back in the room after "New match with …": ready at once, the new leader starts it.
+      state.wantReady = !!state.autoReady;
+      state.autoReady = false;
+      state.wasWaiting = false;
       state.p2pConsent = false;   // per room: a guest opts in to direct connections
       state.handOver = false;
       state.roomError = null;
@@ -179,6 +189,11 @@ function onMessage(m) {
       syncRoomRom();          // before the first render: Ready waits for the ROM from the start
       renderRoom();
       syncRoom();
+      // "Play the CPU now": the room is ours, start it (the room's own checks still apply).
+      if (state.quickStart && m.op === 'created') {
+        setTimeout(() => { if (state.lobby && isLeader() && !state.launched && !$('start').disabled) $('start').click(); }, 400);
+      }
+      state.quickStart = false;
       break;
     case 'lobby_update': {
       const prev = state.lobby;
@@ -188,6 +203,7 @@ function onMessage(m) {
       if (prev.host_player_id !== m.host_player_id) onLeaderChange(prev);
       renderRoom();
       syncRoom();
+      renderNextMatch();
       break;
     }
     case 'pong':
@@ -216,6 +232,7 @@ function onMessage(m) {
       if (!state.launched) direct.closeAll(false);
       // In a match: the game stays up (only the page can end it); say so.
       if (state.launched) {
+        renderNextMatch();
         if (m.op !== 'left') {
           addChat(null, m.op === 'kicked'
             ? 'You were removed from the room. Press Esc to go back to the lobby.'
@@ -303,6 +320,8 @@ function onError(m) {
   }
   const why = ERRORS[m.code] || m.reason || m.code;
   state.pendingJoin = null;
+  // A quick play or a rejoin that was refused: never start or ready a later room by itself.
+  if (!state.lobby) { state.quickStart = false; state.autoReady = false; }
   if (state.lobby) {
     // Kept on screen a while: the room's status line is redrawn every second.
     state.roomError = { text: why, until: Date.now() + 10000 };
@@ -326,9 +345,16 @@ function renderRooms() {
       t.title = t.textContent;
       name.append(t);
     }
+    // A match the server hosts with a seat free: join now, play from the room's next match.
+    const next = !!r.next_match_join;
+    if (next) {
+      const t = tagEl('playing now · join for the next match');
+      t.classList.add('live');
+      name.append(t);
+    }
     tr.append(name, td(tag), td(`${r.player_count} / ${r.max_slots}`));
     const b = document.createElement('button');
-    const busy = r.in_progress || r.playing, full = r.player_count >= r.max_slots;
+    const busy = (r.in_progress || r.playing) && !next, full = r.player_count >= r.max_slots;
     // playing: a match is running there (its seats are taken until it ends).
     b.textContent = busy ? 'In match' : full ? 'Full' : 'Join';
     // A custom ROM room: the ROM comes from the room when this browser lacks it.
@@ -369,7 +395,7 @@ async function joinRoom(r, password) {
         + 'Joining downloads it from this server and keeps it in this browser (you can remove it under step 1).',
       ok: 'Download and join', cancel: 'Cancel',
     });
-    if (!ok || state.lobby) return;
+    if (!ok || state.lobby) { state.autoReady = false; return; }
   }
   state.pendingJoin = r;
   state.roomName = r.name;
@@ -383,7 +409,7 @@ async function askPassword(r, wrong) {
     input: { type: 'password', placeholder: 'Password', maxLength: 32 }, ok: 'Join', cancel: 'Cancel',
   });
   if (pw && !state.lobby) joinRoom(r, pw);
-  else state.pendingJoin = null;
+  else { state.pendingJoin = null; state.autoReady = false; }
 }
 // An invite link (?room=<id>): join that room once the list and the ROM are here.
 function followInvite() {
@@ -399,7 +425,7 @@ function followInvite() {
   state.invite = null;
   history.replaceState(null, '', location.pathname + (DEV_HOST && params.get('lobby') ? `?lobby=${encodeURIComponent(params.get('lobby'))}` : ''));
   if (!r) notice('The room you were invited to is no longer open. Create a new one or pick one below.');
-  else if (r.in_progress || r.playing) notice('The room you were invited to is already playing a match.');
+  else if ((r.in_progress || r.playing) && !r.next_match_join) notice('The room you were invited to is already playing a match.');
   else if (r.player_count >= r.max_slots) notice('The room you were invited to is full.');
   else joinRoom(r);
 }
@@ -495,6 +521,21 @@ $('open-create').onclick = () => {
   $('create-dlg').showModal();
 };
 $('create-cancel').onclick = () => $('create-dlg').close();
+// One click to a game: a Classic room (4 seats, CPU in the empty ones) this server hosts, started at once
+// against the CPU. It stays in the list; whoever joins waits in a seat and the leader is offered a new match.
+$('quick-play').onclick = () => {
+  if (state.lobby || state.pendingJoin) return;
+  if (!state.rom) { notice('Add your game file first (step 1): then one click starts a game.'); return; }
+  const mode = '2v2', M = MODES[mode];
+  state.roomName = `${`${myName()}’s room`.slice(0, 40)} [${mode}]`;
+  const nhl94 = { mode, format: M.format, control: M.control, seats: M.seats, timing: 'smooth', rosters: rosterSet({ rosters: 'original' }) };
+  const caps = { v: 1, relay_via: 'server', host: 'server', nhl94, local_players: Math.min(LOCAL_MAX, M.seats - 1) };
+  state.quickStart = true;
+  send({ op: 'hello', display_name: myName(), ...GAME });
+  if (!sendOrSay({ op: 'create', name: state.roomName, ...GAME, disc_fp: state.romFp, max_slots: M.seats, match_caps: caps, display_name: myName() })) {
+    state.quickStart = false;
+  }
+};
 $('create-form').addEventListener('submit', (e) => {
   if (e.submitter?.value !== 'ok') return;
   const f = e.target;
@@ -1013,8 +1054,6 @@ function renderRoom() {
     if (el) el.focus();
   }
   renderPaths();
-  // The server clears ready on every join, move and kick: re-arm what the player chose.
-  if (mine && state.wantReady && !mine.ready) send({ op: 'set_ready', ready: true });
   renderRoomControl();
 }
 // A button in the seat table; `act` names it so the focus survives the table being rebuilt.
@@ -1124,8 +1163,15 @@ function renderRoomControl() {
     : `${isHost ? 'Your' : `${leaderName()}’s`} browser hosts the match: if ${isHost ? 'you leave' : 'they leave'} `
       + `or ${isHost ? 'your' : 'their'} connection drops, the match ends for everyone.`;
   let busy = '', startable = true;
+  // One computer in a room this server hosts: the match can start against the CPU (the server is the
+  // other peer), and whoever joins meanwhile waits in a free seat for the next match.
+  const solo = srv && !!state.serverHost && computers().filter((s) => s.player_id !== l.host_player_id).length < 1;
   if (state.capacity && !l.playing) {
-    if (srv && !fits('server', n, !!customRom(c))) {
+    if (solo && !fits('server', n, !!customRom(c))) {
+      startable = false;
+      busy = isHost ? 'The server is busy right now: play on this computer, or wait a moment.'
+        : 'The server is busy: the match can start when another one ends.';
+    } else if (srv && !fits('server', n, !!customRom(c))) {
       if (fits('player', n)) {
         busy = isHost ? 'The server is busy: at Start you can host from your browser instead, or wait.'
           : 'The server is busy: the leader can wait or host from their browser.';
@@ -1157,21 +1203,41 @@ function renderRoomControl() {
   const me = (l.slots || []).find((s) => s && s.player_id === state.playerId);
   const others = computers().filter((s) => s.player_id !== l.host_player_id);
   const waiting = others.filter((s) => !s.ready).length;
-  $('ready').hidden = isHost;
+  // A match is on (the leader playing the CPU): a joiner waits for the next one, which needs no Ready.
+  $('ready').hidden = isHost || !!l.playing;
   $('ready').setAttribute('aria-pressed', String(!!(me && me.ready)));
   $('ready').textContent = me && me.ready ? '✓ Ready' : 'I’m ready';
   $('ready').disabled = !!romErr && !(me && me.ready);
+  // The server clears ready on every join, move and kick: re-arm what the player chose, once this room's
+  // ROM is here (as the Ready button would).
+  if (me && state.wantReady && !me.ready && !isHost && !l.playing && !(state.roomRom && !state.roomRom.bytes)
+      && Date.now() - (state.readySentAt || 0) > 1500) {
+    state.readySentAt = Date.now();
+    send({ op: 'set_ready', ready: true });
+  }
   $('rom-retry').hidden = !(state.roomRom && state.roomRom.phase === 'error') || !!l.playing;
   $('start').hidden = !isHost;
-  $('start').disabled = !(others.length >= 1 && waiting === 0 && startable);
-  // Only this computer in the room: a match needs a second one, so the leader may play it offline.
-  const alone = isHost && !l.playing && computers().length === 1;
+  $('start').disabled = !((others.length >= 1 || solo) && waiting === 0 && startable);
+  $('start').textContent = solo && others.length < 1 ? 'Start vs CPU' : 'Start match';
+  // Only this computer in the room: a match needs a second one unless this server hosts it, so the
+  // leader may play it offline instead (or when the server is too busy to host it).
+  const alone = isHost && !l.playing && computers().length === 1 && (!solo || !startable);
   $('play-here').hidden = !alone;   // the room note beside it says what it does
   $('play-here').disabled = !!rosterProblem() || !!(state.roomRom && !state.roomRom.bytes);
   const err = state.roomError && state.roomError.until > Date.now() ? state.roomError.text : '';
   const el = $('room-note');
   el.className = `hint ${err ? 'err' : busy ? 'warn' : ''}`;
-  el.textContent = err || busy || (isHost
+  // Waited through someone's match here: said again when the room becomes ours.
+  if (!isHost && l.playing) state.wasWaiting = true;
+  el.textContent = err || busy || (!isHost && l.playing
+    ? `A match is on in this room, and you have a seat in the next one. If ${leaderName()} is playing the CPU alone, `
+      + 'they get a button to start a new match with you. Otherwise the next match can start when this one ends.'
+    : isHost && solo && others.length < 1 && state.wasWaiting
+      ? 'You lead the room now. If the last leader ended their match to play you, they are back in a moment: '
+        + 'press “Start match” then. You can also start against the CPU right away.'
+    : isHost && solo && others.length < 1
+      ? 'Start now against the CPU. The room stays open: when someone joins, you get a button to end your match and play them in a new one.'
+    : isHost
     ? (others.length < 1 ? (humans().length > 1 ? 'A match needs a second computer. To play now with everyone here, use “Play on this computer” '
         + '(the same teams in Practice, offline: friends can’t join it).'
       : 'Waiting for someone to join: send them the invite link.')
@@ -1743,16 +1809,22 @@ function startGame(env, prepare, directBoot) {
     pacer: 'auto',
     onStatus: (t) => { $('game-status').textContent = t; },
     onReady: () => { gameBanner('Esc: leave the match · Chat: top right'); },
-    onExit: () => backToLobby(),
+    onExit: () => { comeBackForWaiters(); backToLobby(); },
     onMatchOver: (why) => {
       if (why) sessionStorage.setItem(MATCH_OVER_KEY, why);
+      comeBackForWaiters();
       backToLobby();
     },
     linkOk: () => !!state.ws && state.ws.readyState === 1,
     leave: {
       label: 'Leave match', question: 'Leave the match?',
       // Who keeps the match clock decides what leaving does to the others.
-      note: () => (state.launch.server_host || !state.lobby || state.lobby.host_player_id !== state.playerId
+      note: () => (soloMatch()
+        ? (waitingJoiners().length
+          ? `Your match against the CPU ends, and ${waitingJoiners().map((s) => s.display_name || 'Someone').join(', ')}, who `
+            + 'waited to play, gets the room without you. To play them, close this and use “New match with …” instead.'
+          : 'Your match against the CPU ends and its room closes. You go back to the lobby.')
+        : state.launch.server_host || !state.lobby || state.lobby.host_player_id !== state.playerId
         ? 'You go back to the lobby. The others keep playing; you can’t rejoin this match.'
         : 'Your browser hosts this match: leaving ends it for everyone and closes the room.'),
       onLeave: () => { send({ op: 'leave' }); backToLobby(); },
@@ -1799,6 +1871,87 @@ function initGameChat() {
     }, true);
   }
 }
+// ── a new match with whoever joined ──────────────────────────────────────────
+// The leader plays the CPU alone in a room this server hosts; someone who joins sits in a free seat and
+// waits (the lobby gives them no part in this match). The leader gets a bar over the game: "New match
+// with …" ends this match (match_state false stops the authority), leaves and reloads -- the only clean
+// reset of the game module -- and the fresh page joins the room again, ready. The joiner, now the room's
+// leader, starts the new match.
+const REJOIN_KEY = 'nhl94.rejoin';
+// The computers seated in the room that are not in the running match (they wait for the next one).
+function roomWaiters() {
+  const l = state.lobby, m = state.launch;
+  if (!l || !m || !state.launched || !m.server_host) return [];
+  const inMatch = new Set(seatTable(m.slots).filter(Boolean).map((s) => s.player_id));
+  return computers().filter((s) => !inMatch.has(s.player_id));
+}
+// A match this server hosts that this computer plays alone (against the CPU).
+function soloMatch() {
+  const m = state.launch;
+  return !!(m && state.launched && m.server_host && computerSlots(seatTable(m.slots)).filter(Boolean).length === 1);
+}
+function waitingJoiners() {
+  // Only a match this computer plays alone: ending it must not end anyone else's game. And only over a
+  // live lobby connection, which the button's messages need.
+  if (!isLeader() || !soloMatch() || !state.ws || state.ws.readyState !== 1) return [];
+  return roomWaiters();
+}
+// The match ended by itself while someone waits in the room for the next one: the fresh page goes back
+// to the room, ready, as after "New match with …" (not to the room list, leaving them alone).
+function comeBackForWaiters() {
+  if (!roomWaiters().length || !state.ws || state.ws.readyState !== 1) return;
+  try { sessionStorage.setItem(REJOIN_KEY, JSON.stringify({ lobby_id: state.lobby.lobby_id, at: Date.now() })); } catch (e) { /* by hand, then */ }
+}
+function renderNextMatch() {
+  const who = waitingJoiners();
+  const key = who.map((s) => s.player_id).join();
+  let bar = document.getElementById('next-match');
+  if (!who.length) { if (bar) bar.hidden = true; return; }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'next-match';
+    bar.setAttribute('role', 'status');
+    bar.innerHTML = '<p></p><div class="row"><button type="button" class="go"></button>'
+      + '<button type="button" class="secondary later">Keep playing</button></div>';
+    bar.querySelector('.go').onclick = newMatchWithJoiners;
+    // "Keep playing" folds the bar into one small button in the corner: the offer stays within reach.
+    bar.querySelector('.later').onclick = () => { state.nextMatchDismissed = bar.dataset.key; bar.classList.add('mini'); $('canvas').focus(); };
+    document.body.append(bar);
+  }
+  const names = who.map((s) => s.display_name || 'Someone');
+  bar.dataset.key = key;
+  bar.classList.toggle('mini', state.nextMatchDismissed === key);
+  bar.querySelector('p').textContent = `${names.join(', ')} joined your room and ${names.length === 1 ? 'is' : 'are'} waiting to play. `
+    + `A new match ends this one and takes you ${names.length === 1 ? 'both' : 'all'} back to the room.`;
+  bar.querySelector('.go').textContent = names.length === 1 ? `New match with ${names[0]}` : 'New match with them';
+  bar.hidden = false;
+}
+function newMatchWithJoiners() {
+  const l = state.lobby;
+  if (!l || !send({ op: 'match_state', running: false })) { renderNextMatch(); return; }
+  try { sessionStorage.setItem(REJOIN_KEY, JSON.stringify({ lobby_id: l.lobby_id, at: Date.now() })); } catch (e) { /* the room stays; join it by hand */ }
+  send({ op: 'leave' });
+  backToLobby();
+}
+// The fresh page after "New match with …": join that room again once the list (and the game file) is here.
+function rejoinAfterNewMatch() {
+  if (state.lobby || state.pendingJoin || !state.listed) return;
+  let r = null;
+  try { r = JSON.parse(sessionStorage.getItem(REJOIN_KEY) || 'null'); } catch (e) { r = null; }
+  if (!r) return;
+  const row = state.rows.find((x) => x.lobby_id === r.lobby_id);
+  // The game file (or the custom ROM library) is still loading: the next list tries again.
+  if (row && Date.now() - r.at <= 120000
+      && (row.rom ? !state.library.some((m) => m.sha === row.rom.sha) : !state.rom)) return;
+  // The room's match is still stopping (no seat to wait in either): the next list tries again.
+  if (row && Date.now() - r.at <= 120000 && (row.in_progress || row.playing) && !row.next_match_join) return;
+  sessionStorage.removeItem(REJOIN_KEY);
+  if (Date.now() - r.at > 120000) return;
+  if (!row) { notice('That room closed before you got back to it.'); return; }
+  state.autoReady = true;
+  joinRoom(row);
+}
+
 // Why the engine ended the match, shown once the fresh page is up (backToLobby reloads).
 const MATCH_OVER_KEY = 'nhl94.matchover';
 function backToLobby() {
@@ -1806,6 +1959,51 @@ function backToLobby() {
   state.leaving = true;
   location.reload();
 }
+
+// ── the front page ──────────────────────────────────────────────────────────
+// A phone or tablet (touch only, nothing to point with) can't play: say so first, and offer to send the
+// link on (the share sheet: mail, messages, notes) or copy it, so the visit isn't wasted.
+const touchOnly = matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches;
+if (touchOnly) {
+  $('phone-card').hidden = false;
+  const said = (t) => { $('phone-said').textContent = t; };
+  const link = `${location.origin}${location.pathname}`;
+  $('phone-share').hidden = !navigator.share;
+  $('phone-share').onclick = () => navigator.share({ title: 'NHL ’94 Online', text: 'NHL ’94 online in the browser: open this on a computer.', url: link })
+    .catch(() => {});
+  $('phone-copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(link); said('Copied. Paste it into a message or note to yourself.'); }
+    catch (e) { said(link); }
+  };
+}
+// The demo video. Until a click it is our own poster, so a visit sends nothing to YouTube; the click
+// swaps in YouTube's no-cookie player (the CSP's frame-src allows only that).
+const DEMO_VIDEO = 'qaYnTQPv9F0';
+$('video-play').onclick = () => {
+  const f = document.createElement('iframe');
+  f.src = `https://www.youtube-nocookie.com/embed/${DEMO_VIDEO}?autoplay=1&rel=0&playsinline=1`;
+  f.title = 'NHL ’94 Online: the demo';
+  f.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+  f.allowFullscreen = true;
+  f.referrerPolicy = 'strict-origin-when-cross-origin';
+  $('video-play').replaceWith(f);
+  f.focus();
+};
+// The big button: a game against the CPU now (the same as "Play the CPU now" by the rooms). Without the
+// game file yet, it points at step 1 and starts once the file is in.
+$('hero-play').onclick = () => {
+  if (!state.welcomed) { notice('Still connecting to the server: try again in a moment.'); return; }
+  if (!state.serverHost) { location.href = 'offline.html'; return; }
+  if (!state.rom) {
+    state.playAfterRom = Date.now();
+    notice('Add your game file (step 1): the game starts as soon as it’s in.');
+    $('me-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const pick = $('rom').querySelector('.rom-pick');
+    if (pick) pick.focus({ preventScroll: true });
+    return;
+  }
+  $('quick-play').click();
+};
 
 // ── boot ─────────────────────────────────────────────────────────────────────
 // A name of one's own from the start, so a room is not full of "Player"s.
@@ -1839,6 +2037,13 @@ const romUi = initRom($('rom'), (r) => {
   $('rooms-gate').hidden = !!state.rom;
   renderRooms();
   followInvite();
+  rejoinAfterNewMatch();
+  // Only soon after the button was pressed: a file added much later starts nothing by itself.
+  if (state.playAfterRom && state.rom) {
+    const soon = Date.now() - state.playAfterRom < 300000;
+    state.playAfterRom = 0;
+    if (soon && !state.lobby && !state.pendingJoin) { notice(''); $('quick-play').click(); }
+  }
 });
 
 // Keyboard keys (keys.js): edited here, written into the game's settings.ini at

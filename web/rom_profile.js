@@ -60,7 +60,7 @@ export function normalizeRom(file) {
 // File sizes as people read them.
 export const sizeText = (n) => (n < 0x100000 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${Math.round(n / 0x10000) / 16} MB`);
 // What to do with the files hacks are usually shared as.
-const UNPACK = 'If it is a .zip, unzip it first; if it is a patch (.ips, .bps), apply it to the ROM first';
+const UNPACK = 'If it is a patch (.ips, .bps), apply it to the ROM first';
 
 const be16 = (d, a) => (d[a] << 8) | d[a + 1];
 const be32 = (d, a) => ((d[a] << 24) | (d[a + 1] << 16) | (d[a + 2] << 8) | d[a + 3]) >>> 0;

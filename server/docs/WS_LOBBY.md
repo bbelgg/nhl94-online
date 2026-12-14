@@ -935,6 +935,52 @@ in `lobby_update`; not automatch, not ICE/host-hub rooms) the lead can move:
 * A gallery joiner (or leaver) of a late-join room does not touch
   `guest_endpoint` nor the guests' `path_report` proofs.
 
+## Playing the CPU while the room waits (2026-12-13)
+
+A room this server hosts (`match_caps.host: "server"`) may `start` with **one computer**: the
+server's authority is the second peer, and the empty seats are played by the CPU. Any other room
+still needs two computers (`need_players`).
+
+While such a match runs, a `join` takes a **free player seat** (not the gallery) and waits there
+for the room's next match. The room row and the room view say so with `next_match_join: true`
+(a server-hosted match runs, a player seat is free, the room is not a late-join room). The joiner
+is not part of the running match: `start` records the launch's players and their seats
+(`match_players`), and `relay_ticket` answers `not_in_match` to anyone not in their launch seat
+(a joiner, or a match player who left and sat down again elsewhere: that seat's wire slot is
+someone else's in this match).
+
+A waiting player may not take the lead while the match runs (`transfer_host`, `lead_request`);
+when the leader leaves, the lead passes to a player of the match first. A waiter that leads
+anyway (nobody of the match is left) cannot end the match with `match_state`: the authority or the
+idle relay ends it.
+
+When the leader ends the match (`match_state` with `running: false`) and nobody else is connected
+to that match's relay (counted on the relay, not by seats: a player whose lobby connection dropped
+may still be playing), the authority is stopped at once; the room may `start` again (with the
+waiting player). The web
+page does this from its "New match with …" bar: it ends the match, leaves, reloads and joins the
+room again (the joiner, now the leader, starts the new match).
+
+Rules added after the 2026-12-14 review:
+
+* **The last match player leaving ends the match.** When a member leaves (or its connection
+  drops) and no player of the running server-hosted match is left in a launch seat, and nobody
+  else is on that match's relay, the match is over at once and the authority is stopped. A
+  waiter who now leads the room can `start` right away instead of after `RELAY_IDLE_RELEASE`.
+* **A match player keeps its launch seat.** `move`, `seat_move` and seat swaps answer
+  `match_running` for a player in its launch seat while a relay or server-hosted match runs
+  (elsewhere it would have no wire slot, and a leader's `match_state` would stop counting).
+  Waiters may still change seats.
+* **A removed player is out of the match.** `kick` drops the player (and its local players) from
+  `match_players`, so it gets no ticket for its old wire slot if it joins again after the block.
+* **No next-match seat before the launch.** `start` clears `match_players` when it admits the
+  match and fills it at the launch; `next_match_join` is false in between, so a joiner there is
+  not seated into the match itself.
+* **`match_state` with `running: false`** stops the authority only when no other match player is
+  seated in the room either, sends a room update, and also applies to late-join rooms.
+* When the leader leaves, a member who asked for the lead but waits out the match is skipped,
+  like any other waiter.
+
 ## Local players (up to four people at one computer)
 
 A member of a room may seat up to three **local players**: further people at

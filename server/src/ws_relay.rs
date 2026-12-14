@@ -225,6 +225,20 @@ impl RelayHub {
         g.rooms.retain(|(l, s), _| !(l == lobby_id && *s != keep_session));
     }
 
+    /// Connected humans of one match (a session of a lobby) other than
+    /// `except`: the authority's connection does not count.
+    pub fn others_connected(&self, lobby_id: &str, session_id: u32, except: &str) -> usize {
+        let g = self.lock();
+        g.rooms
+            .get(&(lobby_id.to_string(), session_id))
+            .map_or(0, |room| {
+                room.members
+                    .values()
+                    .filter(|m| m.player_id != AUTHORITY && m.player_id != except)
+                    .count()
+            })
+    }
+
     /// Connected members per lobby (every session of it), for the lobby's
     /// match budget: a room counts as running while anybody relays.
     pub fn members_by_lobby(&self) -> HashMap<String, usize> {
